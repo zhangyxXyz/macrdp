@@ -177,12 +177,16 @@ for name, phase, outcome in [("correct password", good, "success"),
     code = phase["exit_code"]
     check(name + ": client ran without a timeout or launch error",
           not phase["timed_out"] and "launch_error" not in phase)
-    # Accept only documented SDL success/outer-loop codes or AUTH_FAILURE=132.
-    # Negative subprocess return codes mean signal termination, not rejection.
+    # Match SDL's process status to the explicit authentication result.
+    # CredSSP can report either generic authentication failure or logon
+    # failure. Never count a crash, timeout, or unrelated error as a rejection.
+    failures = {
+        132: ("ERRCONNECT_AUTHENTICATION_FAILED", 0x00020009),
+        134: ("ERRCONNECT_LOGON_FAILURE", 0x00020014),
+    }
     check(name + ": client exit status matches the expected verdict",
-          code in (0, 1) if outcome == "success" else code == 132)
-    expected_client = ("ERRBASE_SUCCESS", 0) if outcome == "success" else (
-        "ERRCONNECT_AUTHENTICATION_FAILED", 0x00020009)
+          code in (0, 1) if outcome == "success" else code in failures)
+    expected_client = ("ERRBASE_SUCCESS", 0) if outcome == "success" else failures.get(code)
     check(name + ": explicit client auth result matches the server verdict",
           bool(phase["client_auth"])
           and all(tuple(verdict) == expected_client for verdict in phase["client_auth"]))

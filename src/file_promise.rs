@@ -59,7 +59,7 @@ pub const EAGER_PARALLEL_CHUNKS: usize = 8;
 /// Serial (1) — the lazy path runs *while the user is interacting*
 /// (paste-time). Combined with `LAZY_CHUNK_SIZE = 128 KiB`, peak
 /// inbound in-flight is 128 KiB. The `dispatch_audio` carve-out in
-/// vendor/ironrdp-server fixed the per-connection `Mutex<Self>`
+/// ironrdp-server fixed the per-connection `Mutex<Self>`
 /// contention; at 2-in-flight 256 KiB we found TCP send-buffer
 /// pressure introduces audio/video stalls. Serial fetch keeps inbound
 /// pressure low enough that the shared writer / kernel buffer isn't
@@ -514,7 +514,7 @@ fn ready_signal() {
 }
 
 fn play_glass() {
-    if let Err(e) = std::process::Command::new("afplay")
+    if let Err(e) = std::process::Command::new("/usr/bin/afplay")
         .arg("/System/Library/Sounds/Glass.aiff")
         .spawn()
     {
@@ -633,17 +633,6 @@ pub fn publish_file_urls(
     true
 }
 
-/// Download a single file as a fan-out of RANGE chunks. Up to
-/// `max_parallel_chunks` requests are in flight at once; each completes
-/// independently and writes its slice into the pre-allocated destination
-/// at the matching offset. Returns `Ok(())` once every chunk has been
-/// written.
-///
-/// Each chunk task opens its own `File` handle and `seek`s to its
-/// position before writing. On Unix that's race-free: each open fd has
-/// its own offset, and `pwrite`-like behavior via `seek+write` works as
-/// long as no two tasks write the same byte range (which by construction
-/// they don't — chunks are disjoint by `position`).
 /// Download a single remote file's bytes into `dst`, parallelized as a
 /// fan-out of RANGE requests. The destination is pre-allocated to the
 /// final size so concurrent chunk writers don't race on extending it,
@@ -668,7 +657,19 @@ pub async fn fetch_one_file(
         Some(s) => s,
         None => fetch_size(index, router, sender).await?,
     };
+    // The size is the client's claim. Refuse one that can't fit before
+    // `set_len` makes a sparse file of that size.
+    if let Some(free) = free_bytes(dst.parent().unwrap_or(dst)) {
+        if total > free {
+            return Err(format!(
+                "{dst:?}: the client says the file is {total} bytes, more than the {free} bytes free"
+            ));
+        }
+    }
 
+    if total > 128 * 1024 * 1024 * 1024 {
+        return Err("remote file exceeds 128 GiB transfer limit".into());
+    }
     // Open + pre-allocate the file to its final size once, then share
     // the handle across all chunk tasks. `set_len` writes a sparse hole
     // on APFS; the actual blocks materialize as chunks land.
@@ -677,32 +678,27 @@ pub async fn fetch_one_file(
         .create_new(true)
         .open(dst)
         .map_err(|e| format!("create {dst:?}: {e}"))?;
-    if total > 128 * 1024 * 1024 * 1024 {
-        return Err("remote file exceeds 128 GiB transfer limit".into());
-    }
     file.set_len(total)
         .map_err(|e| format!("set_len {dst:?}: {e}"))?;
+    // Mark it as downloaded, so Gatekeeper checks a pasted app or script before
+    // it runs, as for AirDrop or a browser download. Finder carries the
+    // attribute along when it copies the file to where it was pasted.
+    quarantine(&file).map_err(|e| format!("quarantine {dst:?}: {e}"))?;
     let file = Arc::new(file);
 
     if total == 0 {
         return Ok(());
     }
 
-    // Build the chunk plan upfront so we know how many tasks to spawn.
-    let mut plan: Vec<(u64, u32)> = Vec::new();
-    let mut pos = 0u64;
-    while pos < total {
-        let req = (total - pos).min(u64::from(chunk_size)) as u32;
-        plan.push((pos, req));
-        pos += u64::from(req);
-    }
+    // Chunks are generated as the window drains, so memory follows the
+    // window, not the size the client claims.
+    let mut plan = chunk_ranges(total, chunk_size);
 
     let mut set: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
-    let mut next = 0usize;
 
     // Prime the in-flight window.
-    while next < plan.len() && set.len() < max_parallel_chunks {
-        let (p, sz) = plan[next];
+    while set.len() < max_parallel_chunks {
+        let Some((p, sz)) = plan.next() else { break };
         set.spawn(chunk_task(
             index,
             p,
@@ -711,7 +707,6 @@ pub async fn fetch_one_file(
             sender.clone(),
             file.clone(),
         ));
-        next += 1;
     }
 
     // As each chunk completes, refill the window until the plan is
@@ -728,8 +723,7 @@ pub async fn fetch_one_file(
                 return Err(format!("chunk task panicked: {join_err}"));
             }
         }
-        if next < plan.len() {
-            let (p, sz) = plan[next];
+        if let Some((p, sz)) = plan.next() {
             set.spawn(chunk_task(
                 index,
                 p,
@@ -738,10 +732,85 @@ pub async fn fetch_one_file(
                 sender.clone(),
                 file.clone(),
             ));
-            next += 1;
         }
     }
     Ok(())
+}
+
+/// Use only the descriptor of a new file. Never follow a path again or
+/// replace an existing quarantine decision. Both paste paths must verify the
+/// download marker before giving Finder a URL.
+pub(crate) fn quarantine(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let value = format!("0081;{secs:08x};macrdp;");
+    let name = c"com.apple.quarantine";
+    // SAFETY: the descriptor and input bytes stay live throughout the call.
+    let rc = unsafe {
+        libc::fsetxattr(
+            file.as_raw_fd(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            libc::XATTR_CREATE,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut readback = [0u8; 128];
+    // SAFETY: readback has the supplied writable capacity and file remains open.
+    let n = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            name.as_ptr(),
+            readback.as_mut_ptr().cast(),
+            readback.len(),
+            0,
+            0,
+        )
+    };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if &readback[..n as usize] != value.as_bytes() {
+        return Err(std::io::Error::other("quarantine marker mismatch"));
+    }
+    Ok(())
+}
+
+/// The `(position, size)` ranges that cover `total` bytes in chunks of at
+/// most `chunk_size`, generated lazily. A `chunk_size` of 0 is treated as 1.
+fn chunk_ranges(total: u64, chunk_size: u32) -> impl Iterator<Item = (u64, u32)> {
+    let chunk = u64::from(chunk_size.max(1));
+    let mut pos = 0u64;
+    std::iter::from_fn(move || {
+        if pos >= total {
+            return None;
+        }
+        let req = (total - pos).min(chunk);
+        let range = (pos, req as u32);
+        pos += req;
+        Some(range)
+    })
+}
+
+/// Bytes available to this user on the filesystem holding `dir`, or `None`
+/// when it can't be read (the caller then doesn't check).
+fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `statvfs` is plain old data, and `path` is a valid C string.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)] // the field types differ across platforms
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
 }
 
 async fn chunk_task(
@@ -752,39 +821,64 @@ async fn chunk_task(
     sender: EventSender,
     file: Arc<std::fs::File>,
 ) -> Result<(), String> {
+    fill_range(position, requested_size, &file, |pos, size| {
+        let (router, sender) = (router.clone(), sender.clone());
+        async move { fetch_range(index, pos, size, &router, &sender).await }
+    })
+    .await
+}
+
+/// Fills `size` bytes of `file` at `position` from `fetch(position, size)`
+/// answers. MS-RDPECLIP lets the client answer a RANGE request with fewer
+/// bytes than asked, so this asks again for the rest until the range is full:
+/// writing one short answer and moving on left the remainder as zeros in the
+/// pasted file, with no error. An empty answer (the file is shorter than its
+/// size said) fails, and so does an answer longer than asked for, which would
+/// otherwise be written over the next range.
+async fn fill_range<F, Fut>(
+    position: u64,
+    size: u32,
+    file: &std::fs::File,
+    mut fetch: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, u32) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
+{
     use std::os::unix::fs::FileExt;
-    let mut received = 0u32;
-    while received < requested_size {
-        let remaining = requested_size - received;
-        let bytes = fetch_range(
-            index,
-            position + u64::from(received),
-            remaining,
-            &router,
-            &sender,
-        )
-        .await?;
-        if bytes.is_empty() || bytes.len() > remaining as usize {
+    let end = position + u64::from(size);
+    let mut pos = position;
+    while pos < end {
+        // Each answer is non-empty and at most what's left, so `pos` advances
+        // and stays within the range.
+        let want = (end - pos) as u32;
+        let bytes = fetch(pos, want).await?;
+        if bytes.is_empty() {
             return Err(format!(
-                "invalid range read at {}: expected 1..={remaining}, got {}",
-                position + u64::from(received),
+                "short read at {pos}; expected {want} more bytes, got 0"
+            ));
+        }
+        if bytes.len() > want as usize {
+            return Err(format!(
+                "range at {pos}: asked for {want} bytes, got {}",
                 bytes.len()
             ));
         }
+        // pwrite (write_at) is positional — no shared offset on the fd, so
+        // concurrent chunk tasks writing to disjoint byte ranges are safe on
+        // the same file. It may write less than asked; loop until done.
         let mut written = 0usize;
         while written < bytes.len() {
+            let at = pos + written as u64;
             let n = file
-                .write_at(
-                    &bytes[written..],
-                    position + u64::from(received) + written as u64,
-                )
-                .map_err(|e| format!("write_at: {e}"))?;
+                .write_at(&bytes[written..], at)
+                .map_err(|e| format!("write_at @ {at}: {e}"))?;
             if n == 0 {
-                return Err("write_at returned zero".into());
+                return Err(format!("write_at @ {at} returned 0 bytes"));
             }
             written += n;
         }
-        received += bytes.len() as u32;
+        pos += bytes.len() as u64;
     }
     Ok(())
 }
@@ -962,6 +1056,142 @@ mod tests {
             std::fs::write(&probe, index.to_be_bytes()).unwrap();
             assert_eq!(std::fs::read(probe).unwrap(), index.to_be_bytes());
         }
+    }
+
+    #[test]
+    fn a_pasted_file_is_marked_as_downloaded() {
+        let path = std::env::temp_dir().join(format!("macrdp-quarantine-{}", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        quarantine(&file).unwrap();
+        assert_eq!(
+            quarantine(&file).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        let out = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let value = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            value.starts_with("0081;") && value.trim_end().ends_with(";macrdp;"),
+            "{value:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn chunk_ranges_cover_the_file_exactly() {
+        let ranges: Vec<_> = chunk_ranges(2 * 1024 + 500, 1024).collect();
+        assert_eq!(ranges, vec![(0, 1024), (1024, 1024), (2048, 500)]);
+        assert_eq!(chunk_ranges(0, 1024).count(), 0);
+        assert_eq!(
+            chunk_ranges(3, 0).count(),
+            3,
+            "a zero chunk size is treated as 1"
+        );
+    }
+
+    #[test]
+    fn chunk_ranges_are_generated_lazily() {
+        // A client-claimed size near u64::MAX must not be planned up front.
+        let first: Vec<_> = chunk_ranges(u64::MAX, LAZY_CHUNK_SIZE).take(2).collect();
+        assert_eq!(
+            first,
+            vec![
+                (0, LAZY_CHUNK_SIZE),
+                (u64::from(LAZY_CHUNK_SIZE), LAZY_CHUNK_SIZE)
+            ]
+        );
+        // The last range ends exactly at the size, with no overflow.
+        let total = (1u64 << 40) + 7;
+        let last = chunk_ranges(total, u32::MAX).last();
+        assert_eq!(last.map(|(p, s)| p + u64::from(s)), Some(total));
+    }
+
+    #[test]
+    fn a_claimed_size_beyond_the_free_space_is_refused() {
+        let dst = std::env::temp_dir().join(format!("macrdp-huge-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dst);
+        assert!(free_bytes(&std::env::temp_dir()).is_some_and(|f| f > 0));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let result = rt.block_on(fetch_one_file(
+            0,
+            Some(1 << 55),
+            &dst,
+            &DownloadRouter::default(),
+            &EventSender::default(),
+            EAGER_PARALLEL_CHUNKS,
+            EAGER_CHUNK_SIZE,
+        ));
+        let err = result.expect_err("a 32 PiB file is refused");
+        assert!(err.contains("free"), "{err}");
+        assert!(!dst.exists(), "nothing is created for a refused file");
+    }
+
+    /// A source file and a fake client that answers a RANGE request with at
+    /// most `cap` bytes from it.
+    fn short_answers(
+        source: &[u8],
+        cap: usize,
+    ) -> impl FnMut(u64, u32) -> std::future::Ready<Result<Vec<u8>, String>> + '_ {
+        move |pos, size| {
+            let start = pos as usize;
+            let end = (start + (size as usize).min(cap)).min(source.len());
+            std::future::ready(Ok(source[start..end].to_vec()))
+        }
+    }
+
+    fn temp_file(name: &str, len: u64) -> (std::path::PathBuf, std::fs::File) {
+        let path = std::env::temp_dir().join(format!("macrdp-fill-{name}-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(len).unwrap();
+        (path, file)
+    }
+
+    #[tokio::test]
+    async fn a_short_answer_is_completed_not_left_as_zeros() {
+        let source: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8 + 1).collect();
+        let (path, file) = temp_file("short", source.len() as u64);
+        // Two ranges, as the download splits a file; the client caps every
+        // answer at 1000 bytes.
+        let mut calls = 0;
+        let mut fetch = short_answers(&source, 1000);
+        let mut counting = |pos, size| {
+            calls += 1;
+            fetch(pos, size)
+        };
+        fill_range(0, 6000, &file, &mut counting).await.unwrap();
+        fill_range(6000, 4000, &file, &mut counting).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), source, "the file has holes");
+        assert_eq!(calls, 10, "one request per 1000-byte answer");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_over_long_answer_fails() {
+        let (path, file) = temp_file("bad", 100);
+        // The file is shorter than its announced size: the second request
+        // gets nothing back.
+        let source = vec![7u8; 60];
+        let err = fill_range(0, 100, &file, short_answers(&source, 1000))
+            .await
+            .unwrap_err();
+        assert!(err.contains("short read at 60"), "{err}");
+        // A client answering with more than asked for.
+        let err = fill_range(0, 10, &file, |_, _| std::future::ready(Ok(vec![1u8; 20])))
+            .await
+            .unwrap_err();
+        assert!(err.contains("asked for 10 bytes, got 20"), "{err}");
+        std::fs::remove_file(&path).ok();
     }
 
     fn entry(name: &str, rp: Option<&str>) -> RemoteEntry {

@@ -165,7 +165,22 @@ impl Document {
                     .push("PRIMARY_MODE must be none, detach, capture, or shield".into());
             }
         }
+        if let Some(value) = self.values.get("MULTI_MONITOR_MAX") {
+            if !value.parse::<u32>().is_ok_and(|v| (1..=16).contains(&v)) {
+                self.errors
+                    .push("MULTI_MONITOR_MAX must be an integer in 1..=16".into());
+            }
+        }
+        if let Some(value) = self.values.get("GUARD_MAX_PENDING") {
+            if !value.parse::<usize>().is_ok_and(|v| v > 0) {
+                self.errors
+                    .push("GUARD_MAX_PENDING must be a positive integer".into());
+            }
+        }
         if let Some(value) = self.values.get("STATS_PORT") {
+            self.warnings.push(
+                "STATS_PORT is ignored because statistics now use a per-user Unix socket".into(),
+            );
             if !value.is_empty() && !value.parse::<u16>().is_ok_and(|port| port != 0) {
                 self.errors
                     .push("STATS_PORT must be an integer in 1..=65535".into());
@@ -198,6 +213,14 @@ impl Document {
         for (key, flag) in [
             ("DISPLAY_WAKE_TIMEOUT_SECS", "--display-wake-timeout-secs"),
             ("NETWORK_AUTODETECT", "--network-autodetect"),
+            ("NETWORK_AUTODETECT", "--no-network-autodetect"),
+            ("LOSSLESS_TEXT", "--no-lossless-text"),
+            ("MULTI_MONITOR", "--multi-monitor"),
+            (
+                "MAIN_DISPLAY_WHILE_CONNECTED",
+                "--main-display-while-connected",
+            ),
+            ("ENABLE_H264", "--no-h264"),
             ("CAPTURE_NV12", "--capture-nv12"),
             ("H264_MAX_UNACKED_FRAMES", "--h264-max-unacked-frames"),
             ("MODIFIER_LAYOUT", "--modifier-layout"),
@@ -410,6 +433,13 @@ pub const SUPPORTED_KEYS: &[&str] = &[
     "MAX_CLIENT_SIZE",
     "MIC_DUMP",
     "MODIFIER_LAYOUT",
+    "ENABLE_MAC_POINTER_MOVES",
+    "GUARD_EXEMPT_LOOPBACK",
+    "LOSSLESS_TEXT",
+    "MAIN_DISPLAY_WHILE_CONNECTED",
+    "MULTI_MONITOR_MAX",
+    "GUARD_MAX_PENDING",
+    "MULTI_MONITOR",
     "NETWORK_AUTODETECT",
     "NO_REMAP_APPS",
     "PASSWORD_FILE",
@@ -456,6 +486,11 @@ const BOOL_KEYS: &[&str] = &[
     "HIDPI",
     "LOCK_ON_DISCONNECT",
     "MAP_CTRL_TO_CMD",
+    "ENABLE_MAC_POINTER_MOVES",
+    "GUARD_EXEMPT_LOOPBACK",
+    "LOSSLESS_TEXT",
+    "MAIN_DISPLAY_WHILE_CONNECTED",
+    "MULTI_MONITOR",
     "NETWORK_AUTODETECT",
     "RESTORE_WINDOWS_ON_DISCONNECT",
     "REVERSE_SCROLL",
@@ -468,6 +503,9 @@ const BOOL_KEYS: &[&str] = &[
 ];
 
 const ENV_BRIDGE: &[(&str, &str)] = &[
+    ("GUARD_EXEMPT_LOOPBACK", "MACRDP_GUARD_EXEMPT_LOOPBACK"),
+    ("GUARD_MAX_PENDING", "MACRDP_GUARD_MAX_PENDING"),
+    ("MULTI_MONITOR_MAX", "MACRDP_MULTI_MONITOR_MAX"),
     ("CONN_GUARD", "MACRDP_CONN_GUARD"),
     ("AUDIT_LOG", "MACRDP_AUDIT_LOG"),
     ("GUARD_RL_MAX", "MACRDP_GUARD_RL_MAX"),
@@ -580,10 +618,6 @@ const ENV_BRIDGE: &[(&str, &str)] = &[
         "LOCK_ON_DISCONNECT_DELAY_MS",
         "MACRDP_LOCK_ON_DISCONNECT_DELAY_MS",
     ),
-    // Loopback live-telemetry endpoint port (--stats-endpoint). Read via
-    // getenv() in stats::default_port(); bridged like the USB/camera knobs
-    // above so STATS_PORT can be set from config.env.
-    ("STATS_PORT", "MACRDP_STATS_PORT"),
 ];
 
 #[cfg(test)]

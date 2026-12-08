@@ -50,7 +50,15 @@
 #define kRingFrames        65536u
 
 #define kDeviceUID     "macrdpMicrophone_UID"
-#define kDeviceName    "macrdp Microphone"
+#define kDeviceName    "Remote Microphone"
+#define kNameStorageKey "DeviceDisplayName"
+// HAL clients see the standard display name as read-only. Publish a typed,
+// device-specific CFString property for the controller's rename operation.
+enum { kMacRDPMicPropertyDisplayName = 'mrnm' };
+static const AudioServerPlugInCustomPropertyInfo kNamePropertyInfo = {
+    kMacRDPMicPropertyDisplayName, kAudioServerPlugInCustomPropertyDataTypeCFString,
+    kAudioServerPlugInCustomPropertyDataTypeNone
+};
 #define kManufacturer  "macrdp"
 #define kBoxModelUID   "macrdpMicrophone_Model"
 
@@ -95,6 +103,10 @@ static os_log_t gLog = NULL;
 static UInt32 gRefCount = 0;
 
 static pthread_mutex_t gStateMutex = PTHREAD_MUTEX_INITIALIZER;
+// Serialize persistent name writes separately so the host can read the old
+// value during WriteToStorage without blocking StartIO or StopIO.
+static pthread_mutex_t gNameWriteMutex = PTHREAD_MUTEX_INITIALIZER;
+static CFStringRef gDeviceName = NULL;  // immutable, owned, guarded by gStateMutex
 static UInt32 gIOClientsRunning = 0;   // # of StartIO not yet balanced by StopIO
 static Boolean gDeviceRunning = false;
 
@@ -124,9 +136,22 @@ static void ensure_log(void) {
     }
 }
 
+// The console user (owner of /dev/console), or -1 at the login window. macrdp
+// runs in that user's session, so only a feed that user owns is macrdp's: the
+// segment name is global, and any account can create a well-formed one.
+static int console_uid(void) {
+    struct stat st;
+    if (stat("/dev/console", &st) != 0 || st.st_uid == 0) {
+        return -1;
+    }
+    return (int)st.st_uid;
+}
+
 // Read-only map of the segment the name currently refers to, or NULL. Rejects
 // anything that isn't a well-formed version-2 ring: wrong size, writable by
-// anyone but its owner, or a header whose sizes differ from this build's. The IO
+// anyone but its owner, not owned by the console user (another account could
+// otherwise feed audio into the device), or a header whose sizes differ from
+// this build's. The IO
 // path then indexes with the compile-time constants, never the header's values.
 // Runs on the feed queue — blocking syscalls are fine here.
 static MacrdpMicRing* feed_map(void) {
@@ -142,10 +167,12 @@ static MacrdpMicRing* feed_map(void) {
     }
     // Log a rejection once, not on every tick while it persists.
     static Boolean sLoggedReject = false;
-    if ((size_t)st.st_size < sizeof(MacrdpMicRing) || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+    int console = console_uid();
+    if ((size_t)st.st_size < sizeof(MacrdpMicRing) || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0 ||
+        console < 0 || st.st_uid != (uid_t)console) {
         if (!sLoggedReject) {
-            os_log(gLog, "macrdp-mic: ignoring a feed with size %lld / mode %o",
-                   (long long)st.st_size, (unsigned)(st.st_mode & 0777));
+            os_log(gLog, "macrdp-mic: ignoring a feed with size %lld / mode %o / owner %d (console %d)",
+                   (long long)st.st_size, (unsigned)(st.st_mode & 0777), (int)st.st_uid, console);
             sLoggedReject = true;
         }
         close(fd);
@@ -381,6 +408,39 @@ static ULONG MacRDPMic_Release(void* inDriver) {
     return gRefCount;
 }
 
+// The HAL owns this machine-wide setting, independent of the per-session PCM
+// ring. Validate both host storage and incoming CFStrings before publishing.
+static CFStringRef copy_valid_name(CFTypeRef value) {
+    if (value == NULL || CFGetTypeID(value) != CFStringGetTypeID()) return NULL;
+    CFStringRef name = (CFStringRef)value;
+    CFIndex first = 0, end = CFStringGetLength(name);
+    CFRange all = CFRangeMake(0, end);
+    if (CFStringFindCharacterFromSet(name, CFCharacterSetGetPredefined(kCFCharacterSetControl), all, 0, NULL) ||
+        CFStringFindCharacterFromSet(name, CFCharacterSetGetPredefined(kCFCharacterSetNewline), all, 0, NULL)) {
+        return NULL;
+    }
+    CFCharacterSetRef spaces = CFCharacterSetGetPredefined(kCFCharacterSetWhitespace);
+    while (first < end && CFCharacterSetIsCharacterMember(spaces, CFStringGetCharacterAtIndex(name, first))) ++first;
+    while (first < end && CFCharacterSetIsCharacterMember(spaces, CFStringGetCharacterAtIndex(name, end - 1))) --end;
+    if (end == first || end - first > 64) return NULL; // UTF-16 code units
+    return CFStringCreateWithSubstring(NULL, name, CFRangeMake(first, end - first));
+}
+
+static CFStringRef copy_device_name(void) {
+    pthread_mutex_lock(&gStateMutex);
+    CFStringRef name = CFRetain(gDeviceName != NULL ? gDeviceName : CFSTR(kDeviceName));
+    pthread_mutex_unlock(&gStateMutex);
+    return name;
+}
+
+static void load_device_name(AudioServerPlugInHostRef host) {
+    CFPropertyListRef stored = NULL;
+    if (host->CopyFromStorage(host, CFSTR(kNameStorageKey), &stored) == noErr && stored != NULL) {
+        gDeviceName = copy_valid_name(stored);
+        CFRelease(stored);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------
@@ -390,6 +450,7 @@ static OSStatus MacRDPMic_Initialize(AudioServerPlugInDriverRef inDriver, AudioS
     }
     ensure_log();
     gHost = inHost;
+    load_device_name(inHost);
 
     // Precompute host ticks per audio frame for the GetZeroTimeStamp clock.
     mach_timebase_info_data_t tb;
@@ -400,8 +461,7 @@ static OSStatus MacRDPMic_Initialize(AudioServerPlugInDriverRef inDriver, AudioS
 
     feed_start_timer();
 
-    os_log(gLog, "macrdp-mic: Initialize (device \"%{public}s\", %{public}.0f Hz, %u ch)",
-           kDeviceName, kSampleRate, kChannelsPerFrame);
+    os_log(gLog, "macrdp-mic: Initialize (%{public}.0f Hz, %u ch)", kSampleRate, kChannelsPerFrame);
     return noErr;
 }
 
@@ -460,6 +520,9 @@ static Boolean plugin_has_property(const AudioObjectPropertyAddress* a) {
 
 static Boolean device_has_property(const AudioObjectPropertyAddress* a) {
     switch (a->mSelector) {
+        case kAudioObjectPropertyCustomPropertyInfoList:
+        case kMacRDPMicPropertyDisplayName:
+            return a->mScope == kAudioObjectPropertyScopeGlobal && a->mElement == kAudioObjectPropertyElementMain;
         case kAudioObjectPropertyBaseClass:
         case kAudioObjectPropertyClass:
         case kAudioObjectPropertyOwner:
@@ -525,16 +588,13 @@ static Boolean MacRDPMic_HasProperty(AudioServerPlugInDriverRef inDriver, AudioO
 }
 
 static OSStatus MacRDPMic_IsPropertySettable(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID, pid_t inClientProcessID, const AudioObjectPropertyAddress* inAddress, Boolean* outIsSettable) {
-    (void)inDriver; (void)inClientProcessID;
     if (inAddress == NULL || outIsSettable == NULL) {
         return kAudioHardwareIllegalOperationError;
     }
-    // Nothing is client-settable — the format + rate are fixed. Stream
-    // "IsActive" could be settable, but we keep the single stream always active.
     if (!MacRDPMic_HasProperty(inDriver, inObjectID, inClientProcessID, inAddress)) {
         return kAudioHardwareUnknownPropertyError;
     }
-    *outIsSettable = false;
+    *outIsSettable = inObjectID == kObjectID_Device && inAddress->mSelector == kMacRDPMicPropertyDisplayName;
     return noErr;
 }
 
@@ -559,6 +619,12 @@ static OSStatus property_size(AudioObjectID inObjectID, const AudioObjectPropert
             }
         case kObjectID_Device:
             switch (a->mSelector) {
+                case kAudioObjectPropertyCustomPropertyInfoList:
+                case kMacRDPMicPropertyDisplayName:
+                    if (!device_has_property(a)) return kAudioHardwareUnknownPropertyError;
+                    *outSize = a->mSelector == kAudioObjectPropertyCustomPropertyInfoList
+                        ? sizeof(kNamePropertyInfo) : sizeof(CFStringRef);
+                    return noErr;
                 case kAudioObjectPropertyBaseClass:
                 case kAudioObjectPropertyClass:
                 case kAudioObjectPropertyOwner:
@@ -679,8 +745,11 @@ static OSStatus MacRDPMic_GetPropertyData(AudioServerPlugInDriverRef inDriver, A
                 case kAudioObjectPropertyBaseClass: *(AudioClassID*)outData = kAudioObjectClassID; break;
                 case kAudioObjectPropertyClass:     *(AudioClassID*)outData = kAudioDeviceClassID; break;
                 case kAudioObjectPropertyOwner:     *(AudioObjectID*)outData = kObjectID_PlugIn; break;
+                case kAudioObjectPropertyCustomPropertyInfoList:
+                    *(AudioServerPlugInCustomPropertyInfo*)outData = kNamePropertyInfo; break;
+                case kMacRDPMicPropertyDisplayName:
                 case kAudioObjectPropertyName:
-                    *(CFStringRef*)outData = CFStringCreateWithCString(NULL, kDeviceName, kCFStringEncodingUTF8); break;
+                    *(CFStringRef*)outData = copy_device_name(); break;
                 case kAudioObjectPropertyManufacturer:
                     *(CFStringRef*)outData = CFStringCreateWithCString(NULL, kManufacturer, kCFStringEncodingUTF8); break;
                 case kAudioDevicePropertyDeviceUID:
@@ -776,10 +845,42 @@ static OSStatus MacRDPMic_GetPropertyData(AudioServerPlugInDriverRef inDriver, A
 }
 
 static OSStatus MacRDPMic_SetPropertyData(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID, pid_t inClientProcessID, const AudioObjectPropertyAddress* inAddress, UInt32 inQualifierDataSize, const void* inQualifierData, UInt32 inDataSize, const void* inData) {
-    (void)inDriver; (void)inObjectID; (void)inClientProcessID; (void)inAddress;
-    (void)inQualifierDataSize; (void)inQualifierData; (void)inDataSize; (void)inData;
-    // Nothing settable.
-    return kAudioHardwareUnsupportedOperationError;
+    (void)inQualifierData;
+    Boolean writable = false;
+    OSStatus status = MacRDPMic_IsPropertySettable(inDriver, inObjectID, inClientProcessID, inAddress, &writable);
+    if (status != noErr) return status;
+    if (!writable) return kAudioHardwareUnsupportedOperationError;
+    if (inDataSize != sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
+    if (inData == NULL || inQualifierDataSize != 0) return kAudioHardwareIllegalOperationError;
+    if (gHost == NULL) return kAudioHardwareNotReadyError;
+    CFStringRef name = copy_valid_name(*(const CFStringRef*)inData);
+    if (name == NULL) return kAudioHardwareIllegalOperationError;
+
+    pthread_mutex_lock(&gNameWriteMutex);
+    CFStringRef current = copy_device_name();
+    Boolean changed = !CFEqual(current, name);
+    CFRelease(current);
+    if (changed) {
+        status = gHost->WriteToStorage(gHost, CFSTR(kNameStorageKey), name);
+        if (status == noErr) {
+            pthread_mutex_lock(&gStateMutex);
+            CFStringRef old = gDeviceName;
+            gDeviceName = name;
+            pthread_mutex_unlock(&gStateMutex);
+            if (old != NULL) CFRelease(old);
+        }
+    }
+    pthread_mutex_unlock(&gNameWriteMutex);
+    if (!changed || status != noErr) {
+        CFRelease(name);
+        return status;
+    }
+    // The notification can trigger an immediate read. Never call it under a lock.
+    const AudioObjectPropertyAddress changedAddresses[] = {
+        { kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+        *inAddress
+    };
+    return gHost->PropertiesChanged(gHost, kObjectID_Device, 2, changedAddresses);
 }
 
 // ===========================================================================

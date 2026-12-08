@@ -60,16 +60,20 @@ use ironrdp_egfx::pdu::{
     CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitiesV10Flags, CapabilitiesV81Flags,
     CapabilitySet, PixelFormat,
 };
-use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer, QoeMetrics, Surface};
+use ironrdp_egfx::server::{
+    GraphicsPipelineHandler, GraphicsPipelineServer, MixedTilePayload, QoeMetrics, Surface,
+};
 use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
+use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_server::{
-    EgfxServerMessage, GfxDvcBridge, GfxServerFactory, GfxServerHandle, ServerEvent,
+    EgfxServerMessage, GfxContext, GfxDvcBridge, GfxServerFactory, GfxServerHandle, ServerEvent,
     ServerEventSender,
 };
 use ironrdp_svc::ChannelFlags;
 use tokio::sync::mpsc;
 use tracing::{debug, info, trace, warn};
 
+use crate::refine::{self, Refine, RefineGate, Regions};
 use crate::videotoolbox::{EncodedFrame, Encoder};
 
 /// Minimum spacing between "trickle" frames let through the EGFX-on-UDP
@@ -167,10 +171,53 @@ impl WireFormat {
 
 /// Per-connection state, shared between the `Gfx` factory/handle (capture
 /// side) and the `GfxHandler` callbacks (protocol side) via `Arc<Mutex<>>`.
+/// A monitor's part of the link's bitrate target.
+fn share_bps(bps: u32, share: f64) -> u32 {
+    ((f64::from(bps) * share).round() as u32).max(1)
+}
+
+/// --multi-monitor: one non-primary monitor's EGFX surface and H.264 encoder
+/// (docs/multi-monitor-design.md). The primary monitor keeps using the
+/// connection's own `encoder` / `surface_id`; link-wide state (acks, RTT,
+/// adaptive bitrate, UDP) stays on `ConnectionContext` and is shared.
+struct ExtraSurface {
+    encoder: Option<Encoder>,
+    surface_id: u16,
+    dims: (u16, u16),
+    need_keyframe: bool,
+    /// Bitrate last applied to this encoder, to follow the link's target.
+    applied_bps: u32,
+    /// This monitor's share of the link's bitrate target (its area over the
+    /// desktop's monitors' total).
+    share: f64,
+    /// When the ack-lag throttle last let one of this monitor's frames through.
+    last_throttle_ship: Instant,
+    /// The keyframe interval (frames) last applied, to follow IDR backoff.
+    applied_keyframe_frames: Option<u32>,
+    submitted: Arc<AtomicU64>,
+    shipped: Arc<AtomicU64>,
+}
+
+/// Which surface a ship thread ships for.
+#[derive(Clone, Copy, Debug)]
+enum ShipTarget {
+    Primary,
+    Extra(usize),
+}
+
 struct ConnectionContext {
     server_handle: GfxServerHandle,
     encoder: Option<Encoder>,
     surface_id: Option<u16>,
+    /// --multi-monitor: the non-primary monitors' surfaces, in the layout's
+    /// order (primary skipped). Empty in a single-monitor session.
+    extras: Vec<ExtraSurface>,
+    /// The primary monitor's share of the link's bitrate target: 1.0 with one
+    /// monitor, its area share with several.
+    primary_share: f64,
+    /// The keyframe interval (frames) the adaptive controller last set (IDR
+    /// backoff), for the extra monitors' encoders to follow.
+    keyframe_frames_target: Option<u32>,
     is_ready: bool,
     epoch: Instant,
     /// True once the next shipped frame must be a forced keyframe (IDR):
@@ -188,6 +235,10 @@ struct ConnectionContext {
     /// macOS does, so its zero decode+render time doesn't mean "not presenting"
     /// and blank recovery stays off for this connection ([`advertises_egfx_beyond_mac_client`]).
     newer_egfx_client: bool,
+    /// The client's newest advertised EGFX version is V10.6 or older (mstsc),
+    /// see [`advertises_egfx_up_to_v10_6`]. Selects the count latch and the
+    /// fast-path lapse of the blank detector.
+    egfx_up_to_v10_6: bool,
     /// Channel-level decline, shared with this connection's `GfxDvcBridge`
     /// (`with_decline_flag`). Set true in `on_ready` when the client
     /// advertised EGFX but no AVC420 support: the bridge then discards ALL
@@ -287,6 +338,10 @@ struct ConnectionContext {
     /// never re-migrate to UDP in-session (no flapping); UDP is retried only on the
     /// next connection. Reset with the fresh context on reconnect.
     demigrated: bool,
+    /// When this connection's EGFX moved onto the reliable UDP tunnel (first seen
+    /// by the watchdog), so the watchdog doesn't count ack silence from before the
+    /// move. `None` until then.
+    egfx_udp_since: Option<Instant>,
     /// Adaptive-bitrate (congestion-responsive rate control) per-connection state.
     /// `adaptive_target_bps` is the controller's current target (starts at the
     /// configured `--bitrate` ceiling); `adaptive_last_control` rate-limits the AIMD
@@ -352,6 +407,13 @@ struct ConnectionContext {
     /// connection epoch, which also serves as the arm-delay baseline).
     blank_recovery_attempts: u32,
     last_blank_recovery_at: Instant,
+    /// When the first frame went to the client: the blank detector's clocks
+    /// start here, not at EGFX ready (see [`ConnectionContext::blank_clock`]).
+    first_frame_at: Option<Instant>,
+    /// When this connection's first frame shipped (see
+    /// [`ConnectionContext::note_ship`]): the adaptive controller's ack clocks
+    /// and its no-ack grace start here.
+    first_ship_at: Option<Instant>,
     /// Kernel-measured TCP RTT (ms) for this connection, sampled at accept by
     /// the vendored server (divergence 15) and frozen here at connection setup.
     /// 0 = unknown. Drives the blank-detector RTT gate ([`blank_rtt_gate`]) and
@@ -378,6 +440,10 @@ struct ConnectionContext {
     /// lines.
     legacy_hold_logged: bool,
     legacy_hold_expired_logged: bool,
+    /// Lossless text refinement state (see `crate::refine`; used with
+    /// `Gfx::lossless_text`). A leaf mutex: never held while taking another
+    /// lock.
+    refine: Arc<Mutex<Refine>>,
 }
 
 /// Capacity of [`ConnectionContext::post_attempt_zero_at`], and so the ceiling
@@ -398,6 +464,31 @@ fn post_attempt_zero_span(zeros: &VecDeque<Instant>, k: u64, now: Instant) -> Op
 }
 
 impl ConnectionContext {
+    /// Every monitor's next frame is a keyframe: for events that concern the
+    /// whole link (a tunnel recovery or move back to TCP, a resume, the end
+    /// of an IDR backoff), not one monitor.
+    fn keyframe_all(&mut self) {
+        self.need_keyframe = true;
+        self.extras.iter_mut().for_each(|e| e.need_keyframe = true);
+    }
+
+    /// The blank detector's time since the session started presenting:
+    /// zero at the first frame, which (re)starts the detector's clocks there.
+    /// Its clocks used to start at EGFX ready, but the first frame can come
+    /// seconds later (a capture slow to start after a re-mode: 6 s, live
+    /// 2026-11-25), and the detector then fired 0.2 s after the client began
+    /// presenting, adding a reactivation to an already slow connect.
+    fn blank_clock(&mut self, now: Instant) -> Duration {
+        let first = *self.first_frame_at.get_or_insert_with(|| {
+            if self.blank_recovery_attempts == 0 {
+                self.last_nonzero_qoe_at = now;
+                self.last_blank_recovery_at = now;
+            }
+            now
+        });
+        now.saturating_duration_since(first)
+    }
+
     /// Starts the connection's clocks at `now`, the moment the EGFX channel goes
     /// ready. The context is built when the server attaches channels, which is
     /// at TCP accept, before TLS and authentication. A slow login (a
@@ -421,8 +512,43 @@ impl ConnectionContext {
         self.last_floor_fps_pass = now;
         self.last_nonzero_qoe_at = now;
         self.last_blank_recovery_at = now;
+        self.first_ship_at = None;
+    }
+
+    /// Records a shipped frame. The first one restarts the ack clocks: nothing
+    /// can be acknowledged before it, and with fast connect the EGFX channel is
+    /// ready seconds before capture delivers a frame (ready at 1.2 s, first
+    /// frame at 5.7 s on a two-monitor mstsc connect, 2026-11-30), so the time
+    /// since the last ack counted the setup as silence and the no-ack fallback
+    /// read a 4.8 s queue: a false congestion episode right after connecting.
+    fn note_ship(&mut self, now: Instant) {
+        self.last_ship_at = now;
+        if self.first_ship_at.is_none() {
+            self.first_ship_at = Some(now);
+            self.last_ack_at = now;
+            self.last_ack_advance_at = now;
+        }
     }
 }
+
+/// Whether the adaptive controller's no-ack fallback counts as distress:
+/// frames outstanding, still shipping, past the warmup, and more than
+/// [`NO_ACK_GRACE`] since the first frame shipped (not since EGFX ready; see
+/// [`ConnectionContext::note_ship`]). Pure, unit-tested.
+fn no_ack_distress(
+    outstanding: bool,
+    actively_shipping: bool,
+    in_warmup: bool,
+    since_first_ship: Option<Duration>,
+) -> bool {
+    outstanding
+        && actively_shipping
+        && !in_warmup
+        && since_first_ship.is_some_and(|d| d > NO_ACK_GRACE)
+}
+
+/// See [`no_ack_distress`].
+const NO_ACK_GRACE: Duration = Duration::from_secs(3);
 
 /// Tunables for ack-driven IDR recovery (EGFX-on-lossy). See
 /// [`should_force_recovery_idr`] and `docs/rdp-udp-multitransport-feasibility.md`
@@ -507,6 +633,22 @@ fn should_demigrate_to_tcp(
         && !acks_suspended
         && since_ship <= active_window
         && since_ack >= wedge_timeout
+}
+
+/// How long acks have been silent, as the EGFX-over-UDP watchdog sees it: from
+/// the last ack, or from when EGFX moved onto the tunnel if that came later. An
+/// ack gap from before the move says nothing about the tunnel: a connection can
+/// go seconds without shipping a frame (so without an ack) before the Soft-Sync,
+/// and measuring from the last ack then declared the tunnel wedged on its first
+/// frame (seen live with two tunnels, 2026-11-24: `since_ack_ms=5062`, 19 ms after
+/// the Soft-Sync). Pure, unit-tested.
+fn udp_watchdog_since_ack(
+    now: Instant,
+    last_ack_at: Instant,
+    udp_since: Option<Instant>,
+) -> Duration {
+    let from = udp_since.map_or(last_ack_at, |moved| moved.max(last_ack_at));
+    now.saturating_duration_since(from)
 }
 
 /// Whether capture must hold back a legacy bitmap update because this
@@ -703,7 +845,26 @@ struct BlankRecoveryParams {
     /// `qoe_render_seen`, ~1-2 s on LAN) is conclusive on a trustworthy-RTT
     /// link. Raise it (`MACRDP_BLANK_RECOVERY_MIN_WALL_REPORTS`) if a
     /// slow-to-first-present client trips a spurious (cheap) reactivation.
+    /// This holds for a connection with no nonzero report so far; one with some
+    /// nonzero reports also needs the [`Self::lapse`].
     blank_min_reports: u64,
+    /// Lapse for the wall-clock fast path: `(zeros in a row, time since the
+    /// last nonzero report)`. A connection that has reported some nonzero
+    /// decode+render time but has not latched [`QoeEvidence::presented_clean`]
+    /// is a fast-path blank only once both hold. Windows 10 mstsc reports
+    /// `timeDiffEDR == 0` on 30-75 % of its QoE reports while it presents, also
+    /// on large frames, so only a long run of zeros is evidence; time alone is
+    /// not (on a static page the reports are sparse: a healthy session had 4
+    /// zeros over 9 s after a nonzero report). Before the latch, 168 recorded
+    /// healthy fresh connects had at most 13 zeros in a row. A frozen start
+    /// with one stray nonzero report is caught by the count path at about
+    /// 4.4 s on a moving screen (~5.7 reports/s), by this lapse at about 6.4 s
+    /// at 2.5 reports/s, and at about 53 s on a static screen (~0.3 reports/s;
+    /// the count path alone: about 80 s). The time is RTT-scaled like
+    /// `blank_max_wait`. Default `(16, 6 s)`, no env knob. Only for a client
+    /// whose newest EGFX version is V10.6 or older ([`advertises_egfx_up_to_v10_6`]);
+    /// the capture loop sets `(0, 0)` (no lapse) for the others.
+    lapse: (u64, Duration),
     /// Reconnect-storm guard: if this many CONSECUTIVE connections all ended in
     /// a blank-recovery drop (no connection in between ever presented a frame),
     /// stop dropping — the client is truly stuck (mstsc retains surfaces for
@@ -810,16 +971,25 @@ fn blank_drop_capped(consecutive_drops: u32, cap: u32) -> bool {
 }
 
 /// Whether an in-flight connection should clear the reconnect-storm drop counter
-/// (see the call site + [`blank_drop_capped`]). Only a genuinely-ESTABLISHED
-/// connection resets it — a brief blip (a few post-reactivation frames that then
-/// relapse to black) does NOT, so a brief-present-then-drop still counts toward
-/// the cap. Reset only matters when the counter is non-zero. Pure, unit-tested.
+/// (see the call site + [`blank_drop_capped`]). A genuinely-ESTABLISHED
+/// connection resets it, and so does one that latched
+/// [`QoeEvidence::presented_clean`] (it presented on its own before any recovery
+/// attempt). A brief blip (a few post-reactivation frames that then relapse to
+/// black) does NOT, so a brief-present-then-drop still counts toward the cap.
+/// Reset only matters when the counter is non-zero. Pure, unit-tested.
+///
+/// Why `presented_clean` too: Windows 10 mstsc interleaves zero `timeDiffEDR`
+/// reports with nonzero ones while it presents, so it rarely reaches the
+/// ESTABLISHED run of consecutive nonzero reports. Healthy reconnects after a
+/// blank drop then never cleared the counter, and after `max_consecutive_drops`
+/// such drops in the server's lifetime the guard would withhold the drop for a
+/// later, real blank.
 fn storm_guard_should_reset(
     qoe: QoeEvidence,
     established_render_reports: u64,
     current_drops: u32,
 ) -> bool {
-    current_drops != 0 && qoe.established(established_render_reports)
+    current_drops != 0 && (qoe.established(established_render_reports) || qoe.presented_clean)
 }
 
 /// Raw QoE decode+render-time counters for the blank detector — pure tallies,
@@ -871,8 +1041,9 @@ struct QoeEvidence {
     /// `max_nonzero_streak` which spans the whole connection.
     nonzero_max_since_reset: u64,
     /// Durable "this connection genuinely presented at connect" latch (v0.9.2).
-    /// Set by the caller (`on_qoe_metrics`) the moment a sustained nonzero-EDR
-    /// run appears **while no recovery attempt has yet fired**, and never
+    /// Set by the caller (`on_qoe_metrics`, see [`should_latch_presented_clean`])
+    /// once `min_render_reports` nonzero-EDR reports have arrived (in total, not
+    /// in a row) **while no recovery attempt has yet fired**, and never
     /// cleared for the connection. When set, [`should_blank_recover`] returns
     /// false unconditionally — the v0.9.0 one-shot-disarm behavior, restored.
     ///
@@ -881,8 +1052,8 @@ struct QoeEvidence {
     /// (the #172 reconnect-blank client that flickers nonzero *after* a
     /// reactivation), another reports zero-while-presenting (the client whose
     /// working 50 s sessions #172 began false-dropping). The one signal that
-    /// separates them is *when* the nonzero run occurs: a sustained run seen
-    /// **before** any recovery proves the client painted the desktop on its own
+    /// separates them is *when* the nonzero reports occur: several seen
+    /// **before** any recovery prove the client painted the desktop on its own
     /// (it is not the connect-time reconnect-blank, which is black from frame
     /// one); a run seen **after** a reactivation may be the blank client's
     /// post-reactivation flicker and must not disarm. So the latch requires the
@@ -931,6 +1102,46 @@ impl QoeEvidence {
     fn established(&self, established_render_reports: u64) -> bool {
         self.max_nonzero_streak >= established_render_reports
     }
+
+    /// Nonzero reports in the current evidence window (a count, not a run).
+    /// Before any recovery attempt the window is the whole connection.
+    fn nonzero_since_reset(&self) -> u64 {
+        self.reports_since_reset
+            .saturating_sub(self.zeros_since_reset)
+    }
+}
+
+/// Whether to set the durable [`QoeEvidence::presented_clean`] latch now.
+/// Pure, unit-tested.
+///
+/// Only before any recovery attempt (see the field doc), and on
+/// `min_render_reports` nonzero reports in total since connect, NOT a run of
+/// consecutive ones. Windows 10 mstsc interleaves zero `timeDiffEDR` reports
+/// with nonzero ones while it presents (e.g. `0, 5, 0, 2, 18, 0, 16, 0, 18`),
+/// so 3 consecutive nonzero reports often do not occur before the 4 s
+/// wall-clock fast path, which then fired on the next zero report: live
+/// 2026-12-02 on Windows 10 22H2 mstsc, 10 of 40 healthy fresh connects were
+/// reactivated and 1 of them was dropped. A frozen or blank session reports
+/// zero on every frame, so a count of nonzero reports separates the two as
+/// well as a run does.
+///
+/// The count applies only to a client whose newest advertised EGFX version is
+/// V10.6 or older (`count_nonzero`, mstsc: [`advertises_egfx_up_to_v10_6`]).
+/// Other clients still need a run: Windows App for macOS can send stray
+/// nonzero reports while its window is black (2 before the first attempt on
+/// 2026-07-23), so a count could latch a real blank.
+fn should_latch_presented_clean(
+    qoe: &QoeEvidence,
+    attempts: u32,
+    min_render_reports: u64,
+    count_nonzero: bool,
+) -> bool {
+    let nonzero = if count_nonzero {
+        qoe.nonzero_since_reset()
+    } else {
+        qoe.nonzero_streak
+    };
+    !qoe.presented_clean && attempts == 0 && nonzero >= min_render_reports
 }
 
 /// Decide whether to run a blank-recovery attempt. Pure (counters + Durations,
@@ -981,8 +1192,8 @@ fn should_blank_recover(
     if !p.enabled {
         return false;
     }
-    // Durable clean-presentation latch (v0.9.2): a connection that produced a
-    // sustained nonzero-EDR run BEFORE any recovery attempt genuinely presented
+    // Durable clean-presentation latch (v0.9.2): a connection that produced
+    // `min_render_reports` nonzero-EDR reports BEFORE any recovery attempt presented
     // the desktop at connect, so it is not the reconnect-blank (which is black
     // from frame one) — never recover it. This is the v0.9.0 one-shot disarm,
     // restored: it fixes a client that presents fine but reports zero EDR
@@ -1090,6 +1301,17 @@ fn should_blank_recover(
     // also withheld once the session is established: with `blank_min_reports`
     // as low as 1, a single stray zero from a healthy long-running session
     // would otherwise satisfy it.
+    // One zero report is enough only for a connection that has not reported a
+    // single nonzero decode+render time (the connect-time blank is zero from
+    // the first report). A connection with some nonzero reports must also show
+    // a lapse (`lapse`): enough zeros in a row, long enough after its last
+    // nonzero report. Live 2026-12-02, Windows 10 mstsc: healthy sessions with
+    // 1-3 nonzero reports in their first seconds (never 3 in a row) were
+    // reactivated by the fast path on the next zero report, and one was then
+    // dropped while its picture moved. For clients that are not mstsc the
+    // caller sets the lapse to (0, 0), which always holds.
+    let lapsed = qoe.nonzero_since_reset() == 0
+        || (qoe.zero_streak >= p.lapse.0 && since_last_nonzero >= p.lapse.1);
     let blank_evidence = qoe.zero_streak >= count_threshold
         || established_blackout
         || post_attempt_silent
@@ -1097,6 +1319,7 @@ fn should_blank_recover(
         || (attempts == 0
             && since_connect >= p.blank_max_wait
             && qoe.zero_streak >= p.blank_min_reports
+            && lapsed
             && !established);
     blank_evidence
         && !presenting_now
@@ -1150,6 +1373,24 @@ fn advertises_egfx_beyond_mac_client(versions: impl IntoIterator<Item = u32>) ->
         .any(|v| v > MAC_WINDOWS_APP_NEWEST_EGFX)
 }
 
+/// Whether the newest EGFX version the client advertised is V10.6
+/// (0x000A0600) or older, as mstsc on Windows 10 and 11 does. These clients
+/// mix zero `timeDiffEDR` reports with nonzero ones while they present, so the
+/// blank detector counts their nonzero reports ([`should_latch_presented_clean`])
+/// and needs a lapse ([`BlankRecoveryParams::lapse`]) before the wall-clock fast
+/// path. Windows App for macOS advertises 0x000B0101 and keeps the run rule.
+/// An empty list is false. Pure, unit-tested.
+fn advertises_egfx_up_to_v10_6(versions: impl IntoIterator<Item = u32>) -> bool {
+    let mut any = false;
+    for v in versions {
+        if v > 0x000A_0600 {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 /// The blank detector's per-connection gate: [`blank_rtt_gate`], except that a
 /// client whose zero decode+render time doesn't mean "not presenting"
 /// ([`advertises_egfx_beyond_mac_client`]) is never evaluated. `None` = disarmed
@@ -1173,6 +1414,7 @@ fn blank_params_scaled(p: &BlankRecoveryParams, mult: f64) -> BlankRecoveryParam
         established_max_wait: p.established_max_wait.mul_f64(mult),
         // mul_f64 of zero stays zero, so "0 = disabled" survives scaling.
         heal_confirm_deadline: p.heal_confirm_deadline.mul_f64(mult),
+        lapse: (p.lapse.0, p.lapse.1.mul_f64(mult)),
         ..*p
     }
 }
@@ -1304,6 +1546,26 @@ fn delay_trend(samples: &VecDeque<f64>, rise_ms: f64) -> DelayTrend {
         DelayTrend::Falling
     } else {
         DelayTrend::Flat
+    }
+}
+
+/// The trend the controller acts on, from [`delay_trend`]'s. Before there are
+/// enough samples for a trend (`Unknown`), [`delay_pressure`] falls back to the
+/// level rule, so a thin VPN that is congested from its first second is backed
+/// off at once. On a fast link (kernel RTT known and below `fast_below_ms`, the
+/// adaptive seed's threshold) that level is the start-up burst instead: live on
+/// the mini 2026-11-30 (mstsc, two monitors, 1 ms LAN), ~3 s after the first
+/// frame, with the warm-up over and fewer than 6 samples, the start-up
+/// keyframes held mstsc's queue at 235-250 ms (EWMA 125-133 ms), and the level
+/// rule backed off the keyframes and bitrate of a healthy session. So a fast
+/// link's `Unknown` counts as `Flat`: only the hard ceiling backs it off until a
+/// trend exists. Pure, unit-tested.
+fn startup_trend(trend: DelayTrend, link_rtt_ms: u32, fast_below_ms: u32) -> DelayTrend {
+    let fast_link = fast_below_ms > 0 && link_rtt_ms > 0 && link_rtt_ms < fast_below_ms;
+    if trend == DelayTrend::Unknown && fast_link {
+        DelayTrend::Flat
+    } else {
+        trend
     }
 }
 
@@ -1609,6 +1871,9 @@ pub struct Gfx {
     /// surface + encoder are created, so the H.264 pipeline tracks the
     /// client-resolution auto-adopt without rebuilding the factory.
     desktop_size: crate::capture::SharedDesktopSize,
+    /// --multi-monitor: the connection's adopted layout, announced in
+    /// `RESET_GRAPHICS` instead of one monitor spanning the desktop.
+    session_layout: crate::multi_monitor::SessionLayout,
     fps: u32,
     bitrate_bps: u32,
     /// Periodic keyframe (IDR) interval in seconds (from `--keyframe-interval`).
@@ -1766,17 +2031,93 @@ pub struct Gfx {
     /// deactivation–reactivation. Shared across `Gfx` clones (the capture loop
     /// holds one).
     reactivate_request: Arc<AtomicU32>,
+    /// Lossless text refinement (`--no-lossless-text` turns it off): in a
+    /// single-monitor BGRA session, H.264 frames update only the changed
+    /// tiles, and a quiet screen's text tiles are sent again with ClearCodec.
+    /// See `crate::refine`.
+    lossless_text: bool,
+    /// The refinement frame that is being ZGFX-compressed and not sent yet.
+    /// Lock order: this, then ctx (released again), then a pipeline.
+    refine_job: Arc<Mutex<Option<RefineJob>>>,
 }
+
+/// A ClearCodec refinement frame taken from the pipeline and not sent yet.
+///
+/// Its tiles show the H.264 frame sent before it, so no other EGFX frame may
+/// go out before it: `submit_frame` sends it (uncompressed if the compression
+/// is not done) before it encodes the next frame.
+struct RefineJob {
+    /// Pipeline of the connection the frame belongs to
+    handle: GfxServerHandle,
+    channel_id: u32,
+    /// The ZGFX-wrapped, uncompressed PDUs and their names
+    pdus: Arc<Vec<(Vec<u8>, &'static str)>>,
+    frame_id: u32,
+    /// ClearCodec bytes in the frame
+    bytes: usize,
+    /// Pending tiles looked at, and of those sent lossless (for the log)
+    tiles: (usize, usize),
+    /// Tells the compression to stop: the frame went out as it is
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    /// Surface and reset count when the frame was taken: it is dropped when
+    /// they changed (live resize, new surface, RESET_GRAPHICS)
+    tag: refine::JobTag,
+}
+
+/// A ZGFX-wrapped EGFX PDU, as bytes.
+struct ZgfxMessage {
+    bytes: Vec<u8>,
+    name: &'static str,
+}
+
+impl ironrdp_pdu::Encode for ZgfxMessage {
+    fn encode(&self, dst: &mut ironrdp_pdu::WriteCursor<'_>) -> ironrdp_pdu::EncodeResult<()> {
+        dst.write_slice(&self.bytes);
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn size(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+impl ironrdp_dvc::DvcEncode for ZgfxMessage {}
 
 /// One captured frame on its way to the encoder: BGRA bytes the encoder
 /// converts to NV12 itself, or an NV12 pixel buffer ScreenCaptureKit already
 /// converted on the GPU.
 enum FrameInput<'a> {
-    Bgra { bgra: &'a [u8], stride: usize },
+    Bgra {
+        bgra: &'a [u8],
+        stride: usize,
+        tiles: Option<FrameTiles<'a>>,
+    },
     Nv12(&'a screencapturekit::cv::CVPixelBuffer),
 }
 
+/// What the capture loop knows of a BGRA frame for the lossless text
+/// refinement (see [`Gfx::submit_bgra_tiles`]).
+#[derive(Clone, Copy)]
+struct FrameTiles<'a> {
+    /// The frame size in pixels
+    dims: (u16, u16),
+    /// The tiles in which the frame differs from the frame given before;
+    /// `None`: all of them
+    changed: Option<&'a refine::TileGrid>,
+}
+
 impl Gfx {
+    /// --multi-monitor: share the connection's adopted monitor layout.
+    pub fn with_session_layout(mut self, layout: crate::multi_monitor::SessionLayout) -> Self {
+        self.session_layout = layout;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         desktop_size: crate::capture::SharedDesktopSize,
@@ -1962,6 +2303,7 @@ impl Gfx {
             max_rtt_ms: env_u32_zero_ok("MACRDP_BLANK_RECOVERY_MAX_RTT_MS", 80),
             blank_max_wait: watchdog_ms("MACRDP_BLANK_RECOVERY_MAX_WAIT_MS", 4000),
             blank_min_reports: u64::from(env_u32("MACRDP_BLANK_RECOVERY_MIN_WALL_REPORTS", 1)),
+            lapse: (16, Duration::from_secs(6)),
             post_attempt_burst_zeros: u64::from(env_u32(
                 "MACRDP_BLANK_RECOVERY_POST_ATTEMPT_ZEROS",
                 3,
@@ -2013,6 +2355,7 @@ impl Gfx {
             sender: Arc::new(Mutex::new(None)),
             ctx: Arc::new(Mutex::new(None)),
             desktop_size,
+            session_layout: Arc::default(),
             fps,
             bitrate_bps,
             keyframe_secs,
@@ -2048,7 +2391,38 @@ impl Gfx {
             link_rtt_ms,
             adaptive_seed_rtt_ms,
             reactivate_request: Arc::new(AtomicU32::new(0)),
+            lossless_text: false,
+            refine_job: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Turn the lossless text refinement on or off (see `crate::refine`).
+    pub fn with_lossless_text(mut self, on: bool) -> Self {
+        self.lossless_text = on;
+        self
+    }
+
+    /// Whether the connection keeps the tile state of the lossless text
+    /// refinement: the refinement is on and the session has one monitor (one
+    /// surface). Refinement of several surfaces is not done.
+    fn tracks_tiles(&self, ctx: &ConnectionContext) -> bool {
+        self.lossless_text && ctx.extras.is_empty()
+    }
+
+    /// The tiles `submit_bgra_tiles` need not compare (see
+    /// `Refine::compare_skip`), or `None` when it need not compare any:
+    /// the refinement is off, EGFX is not ready or is on the lossy UDP tunnel
+    /// (every frame repaints the whole surface there), or every tile goes into
+    /// the next frame anyway.
+    pub fn changed_tiles_wanted(&self) -> Option<refine::TileGrid> {
+        if !self.lossless_text || self.egfx_on_lossy.load(Ordering::Relaxed) {
+            return None;
+        }
+        let guard = self.ctx.lock().unwrap();
+        guard
+            .as_ref()
+            .filter(|c| c.is_ready && self.tracks_tiles(c))
+            .and_then(|c| c.refine.lock().unwrap().compare_skip())
     }
 
     /// Proactively de-migrate EGFX off the reliable UDP tunnel back onto TCP when
@@ -2078,7 +2452,7 @@ impl Gfx {
         if ctx.demigrated {
             return; // already on TCP for this session
         }
-        ctx.need_keyframe = true;
+        ctx.keyframe_all();
         ctx.last_acked_frame_id.store(
             ctx.last_shipped_frame_id.load(Ordering::Relaxed),
             Ordering::Relaxed,
@@ -2159,12 +2533,185 @@ impl Gfx {
         request_keyframe: bool,
         flush: bool,
     ) -> Result<bool> {
-        self.submit_frame(FrameInput::Bgra { bgra, stride }, request_keyframe, flush)
+        self.submit_frame(
+            FrameInput::Bgra {
+                bgra,
+                stride,
+                tiles: None,
+            },
+            request_keyframe,
+            flush,
+        )
+    }
+
+    /// [`Self::submit_bgra`] with what the lossless text refinement needs:
+    /// `dims` is the frame size in pixels, and `changed` the tiles in which
+    /// the frame differs from the one given before (see
+    /// `crate::refine::diff_frames`; `None`: all of them). An empty grid is
+    /// the same frame again (a flush re-submit). Same return contract.
+    pub fn submit_bgra_tiles(
+        &self,
+        bgra: &[u8],
+        stride: usize,
+        dims: (u16, u16),
+        changed: Option<&refine::TileGrid>,
+        request_keyframe: bool,
+        flush: bool,
+    ) -> Result<bool> {
+        self.submit_frame(
+            FrameInput::Bgra {
+                bgra,
+                stride,
+                tiles: Some(FrameTiles { dims, changed }),
+            },
+            request_keyframe,
+            flush,
+        )
     }
 
     /// [`Self::submit_bgra`] for a capture-owned full-range NV12 pixel buffer
     /// (`--capture-nv12`): VideoToolbox encodes it as-is, with no CPU colour
     /// conversion and no copy. Same return contract.
+    /// --multi-monitor: submit one monitor's frame (`monitor` in the layout's
+    /// order) to that monitor's surface. The primary monitor goes through the
+    /// single-monitor path ([`submit_bgra`](Self::submit_bgra)); the others
+    /// through [`submit_extra`](Self::submit_extra). Same return contract.
+    pub fn submit_bgra_monitor(
+        &self,
+        monitor: usize,
+        primary: usize,
+        bgra: &[u8],
+        stride: usize,
+        request_keyframe: bool,
+        flush: bool,
+    ) -> Result<bool> {
+        if monitor == primary {
+            return self.submit_bgra(bgra, stride, request_keyframe, flush);
+        }
+        let extra = if monitor > primary {
+            monitor - 1
+        } else {
+            monitor
+        };
+        self.submit_extra(extra, bgra, stride, request_keyframe)
+    }
+
+    /// Encode a frame for extra surface `index`. Before the primary monitor's
+    /// first frame has set the surfaces up, reports "not ready".
+    fn submit_extra(
+        &self,
+        index: usize,
+        bgra: &[u8],
+        stride: usize,
+        request_keyframe: bool,
+    ) -> Result<bool> {
+        let mut guard = self.ctx.lock().unwrap();
+        let Some(ctx) = guard.as_mut() else {
+            return Ok(false);
+        };
+        if !ctx.is_ready || ctx.surface_id.is_none() {
+            return Ok(false);
+        }
+        // Flow control shared with the primary (submit_frame), applied to this
+        // monitor's frames too, since every monitor's frames load the link.
+        // A manual resync drain: hold until the primary's drain finishes, so
+        // every monitor resumes from its IDR together (keyframe_all armed it).
+        if ctx.resync_drain_until.is_some() {
+            return Ok(true);
+        }
+        let now = Instant::now();
+        if self.adaptive_enabled
+            && frame_drop_at_floor(
+                ctx.adaptive_target_bps <= self.adaptive_floor_bps,
+                ctx.adaptive_congested,
+                now.duration_since(ctx.last_floor_fps_pass),
+                self.adaptive_min_fps_interval,
+            )
+        {
+            return Ok(true);
+        }
+        let lag_limit = ack_lag_limit(
+            self.egfx_on_udp.load(Ordering::Relaxed),
+            self.max_frame_lag,
+            self.tcp_max_frame_lag,
+            false,
+        );
+        let lagging = lag_limit > 0
+            && ctx.egfx_acks_seen
+            && !ctx.acks_suspended
+            && ctx
+                .last_shipped_frame_id
+                .load(Ordering::Relaxed)
+                .saturating_sub(ctx.last_acked_frame_id.load(Ordering::Relaxed))
+                > lag_limit;
+        let target_bps = ctx.adaptive_target_bps;
+        let keyframe_frames = ctx.keyframe_frames_target;
+        let Some(extra) = ctx.extras.get_mut(index) else {
+            return Ok(false);
+        };
+        if extra.encoder.is_none() {
+            let (w, h) = extra.dims;
+            let bps = share_bps(target_bps, extra.share);
+            let mut encoder = Encoder::new(w, h, self.fps, bps, self.keyframe_secs)?;
+            let rx = encoder
+                .take_receiver()
+                .ok_or_else(|| anyhow!("EGFX: encoder receiver already taken"))?;
+            extra.encoder = Some(encoder);
+            extra.applied_bps = bps;
+            extra.submitted.store(0, Ordering::Relaxed);
+            extra.shipped.store(0, Ordering::Relaxed);
+            let gfx = self.clone();
+            let shipped = extra.shipped.clone();
+            std::thread::Builder::new()
+                .name("egfx-ship-extra".into())
+                .spawn(move || gfx.ship_loop(rx, shipped, ShipTarget::Extra(index)))
+                .map_err(|e| anyhow!("EGFX: failed to spawn ship thread: {e}"))?;
+            info!(
+                monitor_extra = index,
+                w,
+                h,
+                bitrate_bps = bps,
+                "EGFX encoder for an extra monitor initialized + ship thread started"
+            );
+        }
+        if lagging {
+            if now.duration_since(extra.last_throttle_ship) < UDP_THROTTLE_FLOOR {
+                return Ok(true);
+            }
+            extra.last_throttle_ship = now;
+        }
+        // Drop-to-latest, per encoder, as for the primary.
+        let outstanding = extra
+            .submitted
+            .load(Ordering::Relaxed)
+            .saturating_sub(extra.shipped.load(Ordering::Relaxed));
+        if outstanding >= u64::from(self.max_in_flight) {
+            extra.need_keyframe = true;
+            return Ok(true);
+        }
+        let force_keyframe = std::mem::replace(&mut extra.need_keyframe, false) || request_keyframe;
+        let Some(encoder) = extra.encoder.as_mut() else {
+            return Ok(true);
+        };
+        if keyframe_frames.is_some() && extra.applied_keyframe_frames != keyframe_frames {
+            if let Some(frames) = keyframe_frames {
+                encoder.set_keyframe_interval(frames);
+            }
+            extra.applied_keyframe_frames = keyframe_frames;
+        }
+        // Follow the link's adaptive target: this monitor's share of it.
+        let bps = share_bps(target_bps, extra.share);
+        if extra.applied_bps != bps {
+            if let Err(e) = encoder.set_bitrate(bps) {
+                trace!(error = ?e, bps, "extra monitor set_bitrate failed");
+            }
+            extra.applied_bps = bps;
+        }
+        encoder.encode_bgra(bgra, stride, force_keyframe)?;
+        extra.submitted.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
     pub fn submit_nv12(
         &self,
         pixel_buffer: &screencapturekit::cv::CVPixelBuffer,
@@ -2191,13 +2738,23 @@ impl Gfx {
         // `server_handle`, which is never taken while holding ctx — the ship/ack
         // lock-order invariant). The decision extracts what the action needs here.
         let mut blank_recovery: Option<(BlankAction, GfxServerHandle, u16, u16, u32)> = None;
-        let force_keyframe = {
+        let force_keyframe = 'ctx_step: {
             let mut guard = self.ctx.lock().unwrap();
             let Some(ctx) = guard.as_mut() else {
                 return Ok(false); // no active connection
             };
             if !ctx.is_ready {
                 return Ok(false); // channel not negotiated yet (or non-EGFX client)
+            }
+            // Lossless text refinement: the tiles this frame changed stay
+            // marked until a frame is encoded, also when this one is dropped
+            // below.
+            if self.tracks_tiles(ctx) {
+                let changed = match &frame {
+                    FrameInput::Bgra { tiles: Some(t), .. } => t.changed,
+                    _ => None,
+                };
+                ctx.refine.lock().unwrap().on_captured(changed);
             }
             // Arm the keyframe BEFORE the throttle check so a large change that
             // lands on a dropped frame still forces the IDR on the next encoded
@@ -2223,7 +2780,7 @@ impl Gfx {
                     self.egfx_on_lossy.load(Ordering::Relaxed),
                     &self.recovery_params,
                 ) {
-                    ctx.need_keyframe = true;
+                    ctx.keyframe_all();
                     ctx.last_recovery_at = now;
                     info!(
                         since_ack_ms = since_ack.as_millis() as u64,
@@ -2244,18 +2801,22 @@ impl Gfx {
             // EGFX is on the reliable UDP tunnel → default path unchanged.
             if self.watchdog_enabled {
                 let now = Instant::now();
-                let since_ack = now.saturating_duration_since(ctx.last_ack_at);
+                let on_udp = self.egfx_on_udp.load(Ordering::Relaxed);
+                if on_udp && ctx.egfx_udp_since.is_none() {
+                    ctx.egfx_udp_since = Some(now);
+                }
+                let since_ack = udp_watchdog_since_ack(now, ctx.last_ack_at, ctx.egfx_udp_since);
                 if should_demigrate_to_tcp(
                     now.saturating_duration_since(ctx.last_ship_at),
                     since_ack,
                     ctx.acks_suspended,
-                    self.egfx_on_udp.load(Ordering::Relaxed),
+                    on_udp,
                     self.egfx_on_lossy.load(Ordering::Relaxed),
                     ctx.demigrated,
                     self.watchdog_active_window,
                     self.watchdog_wedge_timeout,
                 ) {
-                    ctx.need_keyframe = true;
+                    ctx.keyframe_all();
                     ctx.last_acked_frame_id.store(
                         ctx.last_shipped_frame_id.load(Ordering::Relaxed),
                         Ordering::Relaxed,
@@ -2279,6 +2840,11 @@ impl Gfx {
             // to remap/reactivate or drop a connection.
             // Decision here (under ctx), action after the guard drops.
             // `qoe_reports` resets so a re-fire needs a fresh all-zero window.
+            // With several monitors too (live 2026-11-25: mstsc reconnected
+            // blank after a drop and nothing healed it), but only with the
+            // connection-wide levers (reactivate, drop): the re-map acts on the
+            // primary surface alone. QoE names a frame, not a surface, so a
+            // blank client is one that presents none of them.
             if self.blank_params.enabled && ctx.surface_id.is_some() {
                 // A GENUINELY-ESTABLISHED connection clears the reconnect-storm
                 // guard: the consecutive-drop counter only tracks UNBROKEN runs
@@ -2347,8 +2913,16 @@ impl Gfx {
                         Some(_) => {} // LAN — nothing to say, keep checking cheaply
                     }
                 }
-                let effective_params = gate.map(|m| blank_params_scaled(&self.blank_params, m));
+                let effective_params = gate.map(|m| {
+                    let mut p = blank_params_scaled(&self.blank_params, m);
+                    if !ctx.egfx_up_to_v10_6 {
+                        // The lapse is for mstsc only; (0, 0) always holds.
+                        p.lapse = (0, Duration::ZERO);
+                    }
+                    p
+                });
                 let now = Instant::now();
+                let since_first_frame = ctx.blank_clock(now);
                 // `gate == None` (disarmed: link too slow) skips detection but
                 // never the frame path — this whole branch is decision-only.
                 if effective_params.as_ref().is_some_and(|p| {
@@ -2356,7 +2930,7 @@ impl Gfx {
                         ctx.qoe,
                         ctx.egfx_acks_seen,
                         ctx.acks_suspended,
-                        now.saturating_duration_since(ctx.epoch),
+                        since_first_frame,
                         now.saturating_duration_since(ctx.last_nonzero_qoe_at),
                         now.saturating_duration_since(ctx.last_blank_recovery_at),
                         ctx.blank_recovery_attempts,
@@ -2374,6 +2948,11 @@ impl Gfx {
                 }) {
                     let attempt_no = ctx.blank_recovery_attempts + 1;
                     let action = blank_recovery_action(attempt_no, &self.blank_params);
+                    let action = if action == BlankAction::Remap && !ctx.extras.is_empty() {
+                        BlankAction::Drop
+                    } else {
+                        action
+                    };
                     let drops_so_far = self.consecutive_blank_drops.load(Ordering::Relaxed);
                     if action == BlankAction::Drop
                         && blank_drop_capped(drops_so_far, self.blank_params.max_consecutive_drops)
@@ -2452,6 +3031,14 @@ impl Gfx {
                         );
                     }
                 }
+            }
+            // A recovery action is armed. The action below drops this capture
+            // anyway, so skip the drain and the throttles: their early returns
+            // would lose the action, and `blank_recovery_attempts` already
+            // counts it, so the detector would not fire it again. An armed
+            // `need_keyframe` stays set for the next capture.
+            if blank_recovery.is_some() {
+                break 'ctx_step false;
             }
             // Manual-resync drain (the Ctrl+Alt+Shift+R hotkey): hold new
             // captures until the client's decoder has emptied, then let the
@@ -2594,12 +3181,24 @@ impl Gfx {
             let result = match action {
                 BlankAction::Remap => self.perform_blank_remap(&server_handle, width, height),
                 BlankAction::Drop => self.perform_blank_drop(),
-                BlankAction::Reactivate => self.perform_blank_reactivate(width, height),
+                // The session's desktop, not the surface: with several
+                // monitors the surface is one monitor, and reactivating at its
+                // size told mstsc the desktop was that monitor (live 2026-11-25).
+                BlankAction::Reactivate => {
+                    let (w, h) = self.desktop_size.get();
+                    self.perform_blank_reactivate(w, h)
+                }
             };
             if let Err(e) = result {
                 warn!(error = ?e, ?action, attempt, "EGFX blank recovery failed");
             }
             return Ok(true);
+        }
+
+        // A refinement frame still being compressed goes out first, as it is:
+        // its tiles show the frame before this one.
+        if self.lossless_text {
+            self.flush_refine_job();
         }
 
         // Submit to VideoToolbox (async). The ship thread delivers + ships the
@@ -2614,26 +3213,384 @@ impl Gfx {
             // BEFORE borrowing the encoder, then apply them live. No-op unless
             // adaptive is enabled AND EGFX is on a UDP tunnel.
             let adaptive = self.adaptive_bitrate_step(ctx);
+            let primary_share = ctx.primary_share;
             let Some(encoder) = ctx.encoder.as_mut() else {
                 return Ok(true);
             };
             if let Some(bps) = adaptive.bitrate_bps {
+                let bps = share_bps(bps, primary_share);
                 if let Err(e) = encoder.set_bitrate(bps) {
                     trace!(error = ?e, bps, "adaptive set_bitrate failed");
                 }
             }
             if let Some(frames) = adaptive.keyframe_frames {
                 encoder.set_keyframe_interval(frames);
+                ctx.keyframe_frames_target = Some(frames);
             }
+            // Lossless text refinement: the frame updates only the changed
+            // tiles and those still shown from H.264 (see `crate::refine`). A
+            // forced keyframe, a frame of another size than the surface, an
+            // NV12 frame and a frame on the lossy UDP tunnel repaint the whole
+            // surface. A frame that changes nothing on the client is not
+            // encoded (the client already shows it).
+            let regions = if self.lossless_text && ctx.extras.is_empty() {
+                let tiles = match &frame {
+                    FrameInput::Bgra { tiles, .. } => *tiles,
+                    FrameInput::Nv12(_) => None,
+                };
+                let surface_dims = ctx.dims;
+                let whole = force_keyframe
+                    || self.egfx_on_lossy.load(Ordering::Relaxed)
+                    || tiles.is_none_or(|t| t.dims != surface_dims);
+                let mut r = ctx.refine.lock().unwrap();
+                match r.regions(whole) {
+                    Some(regions) => Some(regions),
+                    None => {
+                        r.on_unchanged();
+                        trace!("EGFX frame changes no tile; not encoded");
+                        return Ok(true);
+                    }
+                }
+            } else {
+                None
+            };
+            let pts = encoder.next_pts();
             match frame {
-                FrameInput::Bgra { bgra, stride } => {
+                FrameInput::Bgra { bgra, stride, .. } => {
                     encoder.encode_bgra(bgra, stride, force_keyframe)?
                 }
                 FrameInput::Nv12(pb) => encoder.encode_pixel_buffer(pb, force_keyframe)?,
             }
+            if let Some(regions) = regions {
+                ctx.refine.lock().unwrap().on_encoded(pts, regions);
+            }
             ctx.submitted.fetch_add(1, Ordering::Relaxed);
         }
         Ok(true)
+    }
+
+    /// When the capture loop should call [`Self::refine_step`] (None: no
+    /// refinement to do). While encoded frames are still on their way, the
+    /// loop checks every `poll` (their shipping sets the quiet time). Nothing
+    /// is due on the lossy UDP tunnel: the pending tiles wait there.
+    pub fn refine_due(&self, poll: Duration) -> Option<Instant> {
+        if !self.lossless_text || self.egfx_on_lossy.load(Ordering::Relaxed) {
+            return None;
+        }
+        let guard = self.ctx.lock().unwrap();
+        let ctx = guard
+            .as_ref()
+            .filter(|c| c.is_ready && self.tracks_tiles(c))?;
+        let due = ctx.refine.lock().unwrap().due();
+        let in_pipeline =
+            ctx.submitted.load(Ordering::Relaxed) > ctx.shipped.load(Ordering::Relaxed);
+        match (due, in_pipeline) {
+            (Some(d), _) => Some(d),
+            (None, true) => Some(Instant::now() + poll),
+            (None, false) => None,
+        }
+    }
+
+    /// The screen is quiet: send the tiles that the client shows from H.264
+    /// and that have few colors (text, UI) again with ClearCodec (lossless).
+    ///
+    /// `frame` is the last frame given to `submit_bgra_tiles` (`dims` pixels,
+    /// `stride` bytes per row); it is used only when that frame was encoded,
+    /// so it is the picture the client has. The tiles go in chunks of about
+    /// `refine::REFINE_CHUNK_BYTES`, one at a time (the next after the client
+    /// acknowledged the last one), so that a new H.264 frame waits behind one
+    /// chunk at most. ZGFX compression of the chunk runs on a blocking thread.
+    pub fn refine_step(&self, frame: &[u8], stride: usize, dims: (u16, u16), color_share: usize) {
+        if !self.lossless_text || self.egfx_on_lossy.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        let Some((
+            refine,
+            handle,
+            surface_id,
+            ready,
+            pipeline_empty,
+            h264_in_flight,
+            epoch,
+            acks_suspended,
+        )) = ({
+            let guard = self.ctx.lock().unwrap();
+            guard
+                .as_ref()
+                .filter(|ctx| self.tracks_tiles(ctx))
+                .map(|ctx| {
+                    let ready = ctx.is_ready && ctx.encoder.is_some() && ctx.dims == dims;
+                    // `>=`: frames of a replaced encoder can still count as
+                    // shipped after the counters were reset.
+                    let pipeline_empty = ctx.shipped.load(Ordering::Relaxed)
+                        >= ctx.submitted.load(Ordering::Relaxed);
+                    // H.264 frames sent and not acknowledged (refinement
+                    // frames are in neither id), 0 when the client does not
+                    // acknowledge.
+                    let h264_in_flight = if ctx.egfx_acks_seen && !ctx.acks_suspended {
+                        let lag = ctx
+                            .last_shipped_frame_id
+                            .load(Ordering::Relaxed)
+                            .saturating_sub(ctx.last_acked_frame_id.load(Ordering::Relaxed));
+                        u32::try_from(lag).unwrap_or(u32::MAX)
+                    } else {
+                        0
+                    };
+                    (
+                        ctx.refine.clone(),
+                        ctx.server_handle.clone(),
+                        ctx.surface_id,
+                        ready,
+                        pipeline_empty,
+                        h264_in_flight,
+                        ctx.epoch,
+                        ctx.acks_suspended,
+                    )
+                })
+        })
+        else {
+            return;
+        };
+        let Some(surface_id) = surface_id.filter(|_| ready) else {
+            refine.lock().unwrap().give_up();
+            return;
+        };
+        if self.refine_job.lock().unwrap().is_some() {
+            // The last chunk is not sent yet.
+            refine.lock().unwrap().poll_later(now);
+            return;
+        }
+        let (mut pending, first_seq, tag) = {
+            let mut r = refine.lock().unwrap();
+            if r.due().is_none_or(|d| d > now) {
+                return;
+            }
+            if acks_suspended {
+                // The client suspended acknowledgements: none comes for the
+                // last chunk, so do not wait for it (1 s per chunk otherwise).
+                r.on_ack(0, true);
+            }
+            match r.gate(true, pipeline_empty, h264_in_flight, now) {
+                RefineGate::Go => {}
+                RefineGate::Wait => {
+                    r.poll_later(now);
+                    return;
+                }
+                RefineGate::Idle => return,
+                RefineGate::GiveUp => {
+                    r.give_up();
+                    return;
+                }
+            }
+            let need = stride * usize::from(dims.1).saturating_sub(1) + usize::from(dims.0) * 4;
+            if frame.len() < need || stride < usize::from(dims.0) * 4 {
+                r.give_up();
+                return;
+            }
+            (r.take_pending(), r.next_seq(), r.job_tag(surface_id))
+        };
+        // ClearCodec encoding takes some milliseconds: outside the lock (the
+        // frame-ack handler takes it).
+        let chunk = refine::take_refine_chunk(&mut pending, frame, stride, color_share);
+        refine
+            .lock()
+            .unwrap()
+            .return_pending(&pending, Instant::now());
+        let encode_ms = now.elapsed().as_secs_f64() * 1000.0;
+        if chunk.tiles.is_empty() {
+            trace!(
+                tiles = chunk.total,
+                "Refine: no text-like tile in this chunk"
+            );
+            return;
+        }
+        let mut tiles = chunk.tiles;
+        refine::stamp_clear_seq(&mut tiles, first_seq);
+        let count = tiles.len();
+        let bytes: usize = tiles.iter().map(|(_, d)| d.len()).sum();
+        let payload: Vec<MixedTilePayload> = tiles
+            .into_iter()
+            .map(|(r, bitmap_data)| MixedTilePayload::ClearCodec {
+                destination: ExclusiveRectangle {
+                    left: r.x,
+                    top: r.y,
+                    right: r.x + r.w,
+                    bottom: r.y + r.h,
+                },
+                bitmap_data,
+            })
+            .collect();
+        // Queue the frame in the pipeline and take its PDUs out: from here it
+        // goes out (compressed or as it is) before the next H.264 frame.
+        let taken = {
+            let mut server = handle.lock().unwrap();
+            let ts_ms =
+                u32::try_from(epoch.elapsed().as_millis() % u128::from(u32::MAX)).unwrap_or(0);
+            // No channel: nothing is queued.
+            let channel_id = server.channel_id();
+            let frame_id =
+                channel_id.and_then(|_| server.send_mixed_frame(surface_id, payload, ts_ms));
+            match (channel_id, frame_id) {
+                (Some(channel_id), Some(frame_id)) => server
+                    .drain_output()
+                    .iter()
+                    .map(|m| {
+                        let mut out = vec![0u8; m.size()];
+                        m.encode(&mut ironrdp_pdu::WriteCursor::new(&mut out))
+                            .map(|()| (out, m.name()))
+                    })
+                    .collect::<Result<Vec<(Vec<u8>, &'static str)>, _>>()
+                    .map_err(|e| warn!(error = %e, "Refine: PDU encode failed"))
+                    .ok()
+                    .map(|pdus| (channel_id, frame_id, pdus)),
+                _ => None,
+            }
+        };
+        // A frame not taken is never sent: the ClearCodec sequence does not
+        // count it.
+        let Some((channel_id, frame_id, pdus)) = taken else {
+            debug!("Refine: the pipeline did not take the frame");
+            refine.lock().unwrap().give_up();
+            return;
+        };
+        refine
+            .lock()
+            .unwrap()
+            .on_chunk_queued(frame_id, count, Instant::now());
+        debug!(
+            frame_id,
+            tiles = chunk.total,
+            lossless = chunk.picked,
+            rects = count,
+            bytes,
+            encode_ms = format!("{encode_ms:.1}"),
+            "Refine: frame taken, compressing"
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pdus = Arc::new(pdus);
+        *self.refine_job.lock().unwrap() = Some(RefineJob {
+            handle: handle.clone(),
+            channel_id,
+            pdus: pdus.clone(),
+            frame_id,
+            bytes,
+            tiles: (chunk.total, chunk.picked),
+            cancel: cancel.clone(),
+            started: Instant::now(),
+            tag,
+        });
+        // ZGFX takes 10-30 ms per chunk: off the capture loop, so that a new
+        // frame does not wait for it.
+        let gfx = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::with_capacity(pdus.len());
+            for (wrapped, name) in pdus.iter() {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let bytes = refine::compress_wrapped(wrapped).unwrap_or_else(|e| {
+                    warn!(error = %e, "Refine: PDU not compressed");
+                    wrapped.clone()
+                });
+                out.push((bytes, *name));
+            }
+            let mut slot = gfx.refine_job.lock().unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|j| j.frame_id == frame_id && Arc::ptr_eq(&j.handle, &handle))
+            {
+                let job = slot.take().expect("checked");
+                // Held while sending: `submit_frame` cannot send a frame
+                // before it.
+                gfx.send_refine_job(&job, Some(out));
+            }
+        });
+    }
+
+    /// Send the refinement frame now, uncompressed, if its compression is not
+    /// done (called before a new frame is encoded).
+    fn flush_refine_job(&self) {
+        let mut slot = self.refine_job.lock().unwrap();
+        if let Some(job) = slot.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            self.send_refine_job(&job, None);
+        }
+    }
+
+    /// Send a refinement frame: `compressed` PDUs if given, else as it is. A
+    /// frame of an older connection, of a surface reset since it was taken,
+    /// or of a channel that closed after it was taken, is dropped. The caller
+    /// holds `refine_job`.
+    fn send_refine_job(&self, job: &RefineJob, compressed: Option<Vec<(Vec<u8>, &'static str)>>) {
+        let current = self.ctx.lock().unwrap().as_ref().map(|c| {
+            let tag = c
+                .surface_id
+                .map(|sid| c.refine.lock().unwrap().job_tag(sid));
+            (c.server_handle.clone(), tag)
+        });
+        let Some((handle, tag)) = current else {
+            return;
+        };
+        if !Arc::ptr_eq(&handle, &job.handle) {
+            debug!(
+                frame_id = job.frame_id,
+                "Refine: frame of an older connection dropped"
+            );
+            return;
+        }
+        if tag != Some(job.tag) {
+            debug!(
+                frame_id = job.frame_id,
+                "Refine: the surface was reset since the frame was taken, frame dropped"
+            );
+            return;
+        }
+        // Held until the PDUs are queued: the channel cannot close in between.
+        let server = job.handle.lock().unwrap();
+        if !server.is_ready() || server.channel_id() != Some(job.channel_id) {
+            debug!(
+                frame_id = job.frame_id,
+                "Refine: EGFX channel closed, frame dropped"
+            );
+            return;
+        }
+        let was_compressed = compressed.is_some();
+        let pdus = compressed.unwrap_or_else(|| job.pdus.as_ref().clone());
+        let wire: usize = pdus.iter().map(|(b, _)| b.len()).sum();
+        let msgs: Vec<ironrdp_dvc::DvcMessage> = pdus
+            .into_iter()
+            .map(|(bytes, name)| Box::new(ZgfxMessage { bytes, name }) as ironrdp_dvc::DvcMessage)
+            .collect();
+        let sent = encode_dvc_messages(job.channel_id, msgs, ChannelFlags::SHOW_PROTOCOL)
+            .map_err(|e| anyhow!("encode_dvc_messages failed: {e}"))
+            .and_then(|messages| {
+                let sender = self
+                    .sender
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or_else(|| anyhow!("server-event sender not set"))?;
+                sender
+                    .send(ServerEvent::Egfx(EgfxServerMessage::SendMessages {
+                        messages,
+                    }))
+                    .map_err(|_| anyhow!("ServerEvent send failed"))
+            });
+        drop(server);
+        match sent {
+            Ok(()) => debug!(
+                frame_id = job.frame_id,
+                tiles = job.tiles.0,
+                lossless = job.tiles.1,
+                bytes = job.bytes,
+                wire,
+                compressed = was_compressed,
+                wait_ms = format!("{:.1}", job.started.elapsed().as_secs_f64() * 1000.0),
+                "Refine: sent lossless tiles"
+            ),
+            Err(e) => warn!(error = ?e, "Refine: frame not sent"),
+        }
     }
 
     /// Congestion-responsive controller (P1 bitrate AIMD + P2a IDR backoff). Called
@@ -2762,10 +3719,12 @@ impl Gfx {
         // `actively_shipping` goes false. (A client that simply never sends
         // FrameAcknowledge converges to the floor bitrate under this rule —
         // with no feedback at all, conservatism beats flooding.)
-        let distress = outstanding
-            && actively_shipping
-            && !in_warmup
-            && now.saturating_duration_since(ctx.epoch) > Duration::from_secs(3);
+        let distress = no_ack_distress(
+            outstanding,
+            actively_shipping,
+            in_warmup,
+            ctx.first_ship_at.map(|t| now.saturating_duration_since(t)),
+        );
         let signal_usable = acks_usable || distress;
         // Only fold real samples into the EWMA — during warmup (and idle
         // no-ack periods) the delay is startup backlog / silence, not
@@ -2778,7 +3737,11 @@ impl Gfx {
             }
             ctx.adaptive_delay_samples.push_back(sample_ms);
         }
-        let trend = delay_trend(&ctx.adaptive_delay_samples, self.adaptive_queue_rise_ms);
+        let trend = startup_trend(
+            delay_trend(&ctx.adaptive_delay_samples, self.adaptive_queue_rise_ms),
+            ctx.link_rtt_ms,
+            self.adaptive_seed_rtt_ms,
+        );
         // Per-interval visibility even when the target doesn't change (the
         // adjusted-line below only logs on a change; Hold periods were opaque).
         trace!(
@@ -2899,13 +3862,27 @@ impl Gfx {
             IdrBackoff::Stretch => {
                 ctx.idr_backed_off = true;
                 actions.keyframe_frames = Some(self.stretched_keyframe_frames);
-                // info (not debug): fires at most once per congestion episode.
-                info!("EGFX IDR backoff: suppressing periodic keyframe under congestion");
+                // info (not debug): fires at most once per congestion episode,
+                // with what tripped it, so an episode explains itself in a
+                // default log (the per-interval values are trace-only).
+                info!(
+                    transport = if on_udp { "udp" } else { "tcp" },
+                    queue_ms = sample_ms.round(),
+                    ewma_queue_ms = ctx.adaptive_delay_ewma.round(),
+                    ?trend,
+                    ack_lag,
+                    acks_usable,
+                    distress,
+                    retransmit_delta,
+                    retransmit_lossy,
+                    target_bps = new_target,
+                    "EGFX IDR backoff: suppressing periodic keyframe under congestion"
+                );
             }
             IdrBackoff::Restore => {
                 ctx.idr_backed_off = false;
                 actions.keyframe_frames = Some(self.normal_keyframe_frames);
-                ctx.need_keyframe = true; // one clean recovery IDR now the link is clear
+                ctx.keyframe_all(); // one clean recovery IDR now the link is clear
                 info!(
                     "EGFX IDR backoff: link recovered — restoring periodic keyframe + forcing recovery IDR"
                 );
@@ -2932,7 +3909,12 @@ impl Gfx {
     /// capture tick. Bumps `shipped` per frame so the capture thread's
     /// drop-to-latest throttle can bound the pipeline depth. Exits when the
     /// channel closes (encoder dropped on connection teardown).
-    fn ship_loop(&self, rx: std::sync::mpsc::Receiver<EncodedFrame>, shipped: Arc<AtomicU64>) {
+    fn ship_loop(
+        &self,
+        rx: std::sync::mpsc::Receiver<EncodedFrame>,
+        shipped: Arc<AtomicU64>,
+        target: ShipTarget,
+    ) {
         while let Ok(frame) = rx.recv() {
             // Sweep up any others VT delivered alongside it (keeps order).
             let mut frames = vec![frame];
@@ -2940,7 +3922,7 @@ impl Gfx {
                 frames.push(f);
             }
             let n = frames.len() as u64;
-            if let Err(e) = self.ship_frames(&frames) {
+            if let Err(e) = self.ship_frames(&frames, target) {
                 warn!(error = ?e, "EGFX ship_frames failed");
             }
             shipped.fetch_add(n, Ordering::Relaxed);
@@ -2966,14 +3948,87 @@ impl Gfx {
             // + acked surface has nowhere to composite and the screen stays
             // blank. resize_with_monitors sets reset_graphics_sent=true so the
             // empty-monitor reset never fires. (reconnect-blank fix 2026-05-20.)
-            let monitor = Monitor {
-                left: 0,
-                top: 0,
-                right: i32::from(width).saturating_sub(1),
-                bottom: i32::from(height).saturating_sub(1),
-                flags: MonitorFlags::PRIMARY,
+            let monitors = match self
+                .session_layout
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                // --multi-monitor: the client's monitors, as it sent them
+                // (docs/multi-monitor-design.md, "Coordinates").
+                Some(layout) if layout.desktop() == (width, height) => {
+                    layout.client_monitors().to_vec()
+                }
+                _ => vec![Monitor {
+                    left: 0,
+                    top: 0,
+                    right: i32::from(width).saturating_sub(1),
+                    bottom: i32::from(height).saturating_sub(1),
+                    flags: MonitorFlags::PRIMARY,
+                }],
             };
-            server.resize_with_monitors(width, height, vec![monitor]);
+            server.resize_with_monitors(width, height, monitors);
+            // RESET_GRAPHICS: the client's ClearCodec sequence starts at 0 again.
+            ctx.refine.lock().unwrap().on_reset_graphics();
+            // --multi-monitor: one surface per monitor, each mapped at its
+            // monitor's desktop position (as xrdp does): mstsc never splits a
+            // single surface across its monitors (seen live 2026-11-25).
+            let layout = self
+                .session_layout
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .filter(|l| l.desktop() == (width, height));
+            if let Some(layout) = layout {
+                let primary = layout.primary();
+                ctx.extras.clear();
+                let area = |m: &crate::monitor_layout::SessionMonitor| {
+                    f64::from(m.width) * f64::from(m.height)
+                };
+                let total: f64 = layout.monitors().iter().map(area).sum::<f64>().max(1.0);
+                for (i, m) in layout.monitors().iter().enumerate() {
+                    let sid = server
+                        .create_surface_with_format(m.width, m.height, PixelFormat::XRgb)
+                        .ok_or_else(|| anyhow!("EGFX: create_surface failed (monitor {i})"))?;
+                    if !server.map_surface_to_output(sid, u32::from(m.x), u32::from(m.y)) {
+                        return Err(anyhow!("EGFX: map_surface_to_output failed (monitor {i})"));
+                    }
+                    info!(
+                        monitor = i,
+                        surface_id = sid,
+                        x = m.x,
+                        y = m.y,
+                        w = m.width,
+                        h = m.height,
+                        "EGFX surface created + mapped (multi-monitor)"
+                    );
+                    if i == primary {
+                        ctx.surface_id = Some(sid);
+                        ctx.dims = (m.width, m.height);
+                        ctx.primary_share = area(m) / total;
+                        ctx.refine
+                            .lock()
+                            .unwrap()
+                            .on_new_surface(u32::from(m.width), u32::from(m.height));
+                    } else {
+                        ctx.extras.push(ExtraSurface {
+                            encoder: None,
+                            surface_id: sid,
+                            dims: (m.width, m.height),
+                            need_keyframe: true,
+                            applied_bps: 0,
+                            share: area(m) / total,
+                            last_throttle_ship: Instant::now(),
+                            applied_keyframe_frames: None,
+                            submitted: Arc::new(AtomicU64::new(0)),
+                            shipped: Arc::new(AtomicU64::new(0)),
+                        });
+                    }
+                }
+            }
+        }
+        if ctx.surface_id.is_none() {
+            let mut server = ctx.server_handle.lock().unwrap();
             // Create the surface with upstream's auto-allocated id. mstsc retains
             // EGFX surfaces by id for its whole process lifetime and no-ops a
             // CreateSurface for an id it already holds, so a reconnect to the
@@ -2991,6 +4046,10 @@ impl Gfx {
                 return Err(anyhow!("EGFX: map_surface_to_output failed"));
             }
             ctx.surface_id = Some(sid);
+            ctx.refine
+                .lock()
+                .unwrap()
+                .on_new_surface(u32::from(width), u32::from(height));
             info!(
                 surface_id = sid,
                 w = width,
@@ -3013,7 +4072,7 @@ impl Gfx {
                 width,
                 height,
                 self.fps,
-                ctx.adaptive_target_bps,
+                share_bps(ctx.adaptive_target_bps, ctx.primary_share),
                 self.keyframe_secs,
             )?;
             // Hand VT's output channel to a dedicated ship thread (push model),
@@ -3024,6 +4083,7 @@ impl Gfx {
                 .take_receiver()
                 .ok_or_else(|| anyhow!("EGFX: encoder receiver already taken"))?;
             ctx.encoder = Some(encoder);
+            ctx.refine.lock().unwrap().on_new_encoder();
             // Fresh throttle counters for this connection.
             ctx.submitted.store(0, Ordering::Relaxed);
             ctx.shipped.store(0, Ordering::Relaxed);
@@ -3031,9 +4091,12 @@ impl Gfx {
             let shipped = ctx.shipped.clone();
             std::thread::Builder::new()
                 .name("egfx-ship".into())
-                .spawn(move || gfx.ship_loop(rx, shipped))
+                .spawn(move || gfx.ship_loop(rx, shipped, ShipTarget::Primary))
                 .map_err(|e| anyhow!("EGFX: failed to spawn ship thread: {e}"))?;
-            info!("EGFX VideoToolbox encoder initialized + ship thread started");
+            info!(
+                bitrate_bps = share_bps(ctx.adaptive_target_bps, ctx.primary_share),
+                "EGFX VideoToolbox encoder initialized + ship thread started"
+            );
         }
         // stats: publish the per-connection baseline (no-op unless --stats-endpoint).
         if let Some(s) = crate::stats::global() {
@@ -3111,6 +4174,10 @@ impl Gfx {
             Some(ctx) if Arc::ptr_eq(&ctx.server_handle, server_handle) => {
                 ctx.surface_id = Some(new_sid);
                 ctx.need_keyframe = true;
+                ctx.refine
+                    .lock()
+                    .unwrap()
+                    .on_new_surface(u32::from(width), u32::from(height));
                 info!(
                     new_surface_id = new_sid,
                     w = width,
@@ -3181,7 +4248,10 @@ impl Gfx {
             // encoder and resets the throttle counters).
             ctx.encoder = None;
             ctx.surface_id = None;
+            ctx.extras.clear();
             ctx.need_keyframe = true;
+            // A refinement frame still being compressed is for the old surface.
+            ctx.refine.lock().unwrap().drop_jobs();
             info!("EGFX live resize: connection surface/encoder state reset — the post-reactivation setup will rebuild at the new size");
         }
     }
@@ -3223,10 +4293,20 @@ impl Gfx {
     /// the client has acknowledged everything already shipped (at most
     /// [`RESYNC_DRAIN_MAX`]), so the IDR doesn't queue behind a video backlog.
     /// See [`resync_drain_step`].
+    /// Every monitor's next frame is a keyframe (no drain, no log): a
+    /// multi-monitor session resuming from a minimize.
+    pub(crate) fn request_keyframe_all(&self) {
+        if let Ok(mut guard) = self.ctx.lock() {
+            if let Some(ctx) = guard.as_mut() {
+                ctx.keyframe_all();
+            }
+        }
+    }
+
     pub(crate) fn force_keyframe(&self) {
         if let Ok(mut guard) = self.ctx.lock() {
             if let Some(ctx) = guard.as_mut() {
-                ctx.need_keyframe = true;
+                ctx.keyframe_all();
                 ctx.resync_drain_until = Some(Instant::now() + RESYNC_DRAIN_MAX);
             }
         }
@@ -3248,7 +4328,7 @@ impl Gfx {
         self.reactivate_request.store(packed, Ordering::Relaxed);
         if let Ok(mut guard) = self.ctx.lock() {
             if let Some(ctx) = guard.as_mut() {
-                ctx.need_keyframe = true;
+                ctx.keyframe_all();
             }
         }
         info!(
@@ -3301,7 +4381,7 @@ impl Gfx {
         Ok(())
     }
 
-    fn ship_frames(&self, frames: &[EncodedFrame]) -> Result<()> {
+    fn ship_frames(&self, frames: &[EncodedFrame], target: ShipTarget) -> Result<()> {
         let (dvc_messages, egfx_channel_id) = {
             // Phase 1: read what we need out of `ctx`, then DROP the ctx lock
             // before touching `server_handle`. The inbound EGFX frame-ack path
@@ -3315,22 +4395,36 @@ impl Gfx {
             // few seconds" stall, far more likely once acks ride the UDP tunnel).
             // Cloning the `server_handle` Arc and releasing `ctx` first keeps the
             // lock order consistent (server_handle is never nested under ctx).
-            let (surface_id, width, height, epoch, server_handle, last_shipped, ship_times) = {
+            let (surface_id, width, height, epoch, server_handle, last_shipped, ship_times, refine) = {
                 let mut guard = self.ctx.lock().unwrap();
                 let ctx = guard
                     .as_mut()
                     .ok_or_else(|| anyhow!("EGFX: ctx vanished mid-submit"))?;
-                let surface_id = ctx
-                    .surface_id
-                    .ok_or_else(|| anyhow!("EGFX: no surface_id"))?;
-                let (width, height) = ctx.dims;
+                let (surface_id, (width, height)) = match target {
+                    ShipTarget::Primary => (
+                        ctx.surface_id
+                            .ok_or_else(|| anyhow!("EGFX: no surface_id"))?,
+                        ctx.dims,
+                    ),
+                    ShipTarget::Extra(i) => {
+                        let extra = ctx
+                            .extras
+                            .get(i)
+                            .ok_or_else(|| anyhow!("EGFX: extra surface {i} gone"))?;
+                        (extra.surface_id, extra.dims)
+                    }
+                };
                 let epoch = ctx.epoch;
                 // Liveness for ack-driven IDR recovery: we're actively shipping.
-                ctx.last_ship_at = Instant::now();
+                ctx.note_ship(Instant::now());
                 // Clone the shipped-frame-id gauge + ship-time ring so we can
                 // bump them in Phase 2 (under server_handle) WITHOUT re-taking
                 // the ctx lock — preserving the never-hold-ctx-under-
                 // server_handle invariant.
+                // Lossless text refinement: the primary surface's frames take
+                // the regions recorded when they were encoded.
+                let refine = (matches!(target, ShipTarget::Primary) && self.tracks_tiles(ctx))
+                    .then(|| ctx.refine.clone());
                 (
                     surface_id,
                     width,
@@ -3339,8 +4433,20 @@ impl Gfx {
                     ctx.server_handle.clone(),
                     ctx.last_shipped_frame_id.clone(),
                     ctx.ship_times.clone(),
+                    refine,
                 )
             };
+            // The tiles each frame updates (lossless text refinement), or
+            // `None`: the whole frame.
+            let regions: Vec<Option<Regions>> = frames
+                .iter()
+                .map(|f| {
+                    refine
+                        .as_ref()
+                        .map(|r| r.lock().unwrap().take_regions(f.pts))
+                })
+                .collect();
+            let mut shipped_regions: Vec<Regions> = Vec::new();
 
             // Phase 2: lock `server_handle` ALONE (ctx already released).
             let mut server = server_handle.lock().unwrap();
@@ -3348,17 +4454,11 @@ impl Gfx {
                 .channel_id()
                 .ok_or_else(|| anyhow!("EGFX: channel_id not assigned"))?;
 
-            for f in frames {
-                // Region = full actual frame, inclusive bounds. QP 22 /
-                // quality 100 are first-light defaults; tuned in M3. Rebuilt
-                // per frame because `Avc420Region` isn't `Copy`.
-                let region = Avc420Region {
-                    left: 0,
-                    top: 0,
-                    right: width.saturating_sub(1),
-                    bottom: height.saturating_sub(1),
-                    quantization_parameter: 22,
-                    quality: 100,
+            for (f, frame_regions) in frames.iter().zip(regions) {
+                // Rebuilt per frame because `Avc420Region` isn't `Copy`.
+                let region = match &frame_regions {
+                    Some(r) => avc420_regions(r, width, height),
+                    None => vec![frame_region(width, height)],
                 };
                 let payload = self.frame_payload(f);
                 let ts_ms =
@@ -3372,19 +4472,24 @@ impl Gfx {
                 // the surface stays blank.
                 let ps_count = f.parameter_sets.len();
                 let ps_bytes: usize = f.parameter_sets.iter().map(Vec::len).sum();
-                let sent = server.send_avc420_frame(surface_id, &payload, &[region], ts_ms);
+                let sent = server.send_avc420_frame(surface_id, &payload, &region, ts_ms);
                 // Record the newest shipped frame id for the UDP frame-ack-lag
                 // backpressure gate (`submit_bgra`), and stamp the ship time
                 // into the RTT ring so `on_frame_ack` can time this frame's
                 // round trip for the queue-delay congestion signal.
                 if let Some(frame_id) = sent {
-                    last_shipped.store(u64::from(frame_id), Ordering::Relaxed);
+                    // Max, not store: with several monitors, ship threads can
+                    // record their frames out of order.
+                    last_shipped.fetch_max(u64::from(frame_id), Ordering::Relaxed);
                     // stats: no-op unless --stats-endpoint.
                     if let Some(s) = crate::stats::global() {
                         s.frames_sent.store(u64::from(frame_id), Ordering::Relaxed);
                     }
                     ship_times.lock().unwrap()[frame_id as usize % RTT_RING] =
                         (u64::from(frame_id), Instant::now());
+                    if let Some(r) = frame_regions {
+                        shipped_regions.push(r);
+                    }
                 }
                 match sent {
                     Some(frame_id) if f.is_keyframe => debug!(
@@ -3409,7 +4514,18 @@ impl Gfx {
                     ),
                 }
             }
-            (server.drain_output(), egfx_channel_id)
+            let out = (server.drain_output(), egfx_channel_id);
+            drop(server);
+            // The tiles these frames updated are now shown from H.264: they
+            // wait for refinement (after a quiet time).
+            if let Some(r) = refine.as_ref() {
+                let now = Instant::now();
+                let mut r = r.lock().unwrap();
+                for regions in &shipped_regions {
+                    r.on_shipped(regions, now);
+                }
+            }
+            out
         };
 
         if dvc_messages.is_empty() {
@@ -3478,26 +4594,10 @@ impl ServerEventSender for Gfx {
 }
 
 impl Gfx {
-    /// Identity of the connection whose context is active (the address of its
-    /// `GraphicsPipelineServer`), so a test can tell one connection's context
-    /// from another's.
-    #[cfg(test)]
-    pub(crate) fn active_connection(&self) -> Option<usize> {
-        self.ctx
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|c| Arc::as_ptr(&c.server_handle) as usize)
-    }
-}
-
-impl GfxServerFactory for Gfx {
-    fn build_gfx_handler(&self) -> Box<dyn GraphicsPipelineHandler> {
-        // We override build_server_with_handle, so this is only a safety stub.
-        Box::new(StubHandler)
-    }
-
-    fn build_server_with_handle(&self) -> Option<(GfxDvcBridge, GfxServerHandle)> {
+    /// Builds the connection's EGFX server and its context (see
+    /// [`GfxServerFactory::build_server_with_handle`]). Separate from the trait
+    /// method so tests can call it: they cannot build a `GfxContext`.
+    pub(crate) fn build_connection_server(&self) -> Option<(GfxDvcBridge, GfxServerHandle)> {
         let handler = Box::new(GfxHandler {
             ctx: self.ctx.clone(),
         });
@@ -3543,11 +4643,15 @@ impl GfxServerFactory for Gfx {
             server_handle: handle.clone(),
             encoder: None,
             surface_id: None,
+            extras: Vec::new(),
+            primary_share: 1.0,
+            keyframe_frames_target: None,
             is_ready: false,
             epoch: Instant::now(),
             need_keyframe: true,
             client_supports_avc: false,
             newer_egfx_client: false,
+            egfx_up_to_v10_6: false,
             egfx_declined: egfx_declined.clone(),
             submitted: Arc::new(AtomicU64::new(0)),
             shipped: Arc::new(AtomicU64::new(0)),
@@ -3567,6 +4671,7 @@ impl GfxServerFactory for Gfx {
             queue_delay_ms: 0.0,
             last_throttle_ship: Instant::now(),
             demigrated: false,
+            egfx_udp_since: None,
             adaptive_target_bps: initial_target_bps,
             adaptive_last_control: Instant::now(),
             adaptive_last_retransmits: self.congestion_retransmits.load(Ordering::Relaxed),
@@ -3585,6 +4690,8 @@ impl GfxServerFactory for Gfx {
             last_nonzero_qoe_at: Instant::now(),
             blank_recovery_attempts: 0,
             last_blank_recovery_at: Instant::now(),
+            first_frame_at: None,
+            first_ship_at: None,
             link_rtt_ms,
             blank_gate_logged: false,
             min_render_reports: self.blank_params.min_render_reports,
@@ -3592,11 +4699,35 @@ impl GfxServerFactory for Gfx {
             egfx_ever_ready: false,
             legacy_hold_logged: false,
             legacy_hold_expired_logged: false,
+            refine: Arc::new(Mutex::new(Refine::default())),
         });
-        Some((
-            GfxDvcBridge::with_decline_flag(handle.clone(), egfx_declined),
-            handle,
-        ))
+        Some((GfxDvcBridge::new(handle.clone()), handle))
+    }
+
+    /// Identity of the connection whose context is active (the address of its
+    /// `GraphicsPipelineServer`), so a test can tell one connection's context
+    /// from another's.
+    #[cfg(test)]
+    pub(crate) fn active_connection(&self) -> Option<usize> {
+        self.ctx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| Arc::as_ptr(&c.server_handle) as usize)
+    }
+}
+
+impl GfxServerFactory for Gfx {
+    fn build_gfx_handler(&self, _ctx: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
+        // We override build_server_with_handle, so this is only a safety stub.
+        Box::new(StubHandler)
+    }
+
+    fn build_server_with_handle(
+        &self,
+        _ctx: GfxContext,
+    ) -> Option<(GfxDvcBridge, GfxServerHandle)> {
+        self.build_connection_server()
     }
 }
 
@@ -3697,9 +4828,11 @@ impl GraphicsPipelineHandler for GfxHandler {
         );
         let newer_egfx_client =
             advertises_egfx_beyond_mac_client(pdu.0.iter().map(|raw| raw.version.0));
+        let egfx_up_to_v10_6 = advertises_egfx_up_to_v10_6(pdu.0.iter().map(|raw| raw.version.0));
         if let Some(ctx) = self.ctx.lock().unwrap().as_mut() {
             ctx.client_supports_avc = supports_avc;
             ctx.newer_egfx_client = newer_egfx_client;
+            ctx.egfx_up_to_v10_6 = egfx_up_to_v10_6;
         }
     }
 
@@ -3715,29 +4848,58 @@ impl GraphicsPipelineHandler for GfxHandler {
                 // re-advertise must not push detection back by an arm delay.
                 if !ctx.is_ready {
                     ctx.start_clocks(Instant::now());
+                } else {
+                    // A mid-session re-advertise: the client cleared its
+                    // surfaces before sending it, and upstream cleared its
+                    // surface table without a DeleteSurface. Nothing showed
+                    // until the surfaces were recreated: live on the mini
+                    // 2026-11-30, mstsc re-advertised 55 ms after a
+                    // DYNVC_SOFT_SYNC_REQUEST that came as the first frames
+                    // shipped, and the session had sound but a black desktop.
+                    // Forgetting the surface makes the next frame run
+                    // `setup_locked`'s full path: RESET_GRAPHICS with the
+                    // monitor layout, CreateSurface + MapSurfaceToOutput for
+                    // each monitor, then the keyframe requested below.
+                    ctx.surface_id = None;
+                    info!(
+                        "EGFX: the client re-advertised its capabilities — recreating the surfaces"
+                    );
                 }
                 ctx.is_ready = true;
                 ctx.egfx_ever_ready = true;
-                ctx.need_keyframe = true;
+                ctx.keyframe_all();
                 info!(?negotiated, "EGFX channel ready (H.264 active)");
             } else {
+                // `accept_capabilities` declines a client without AVC420, so
+                // upstream doesn't call `on_ready` for it; stay on legacy anyway.
                 ctx.is_ready = false;
-                // Decline at the CHANNEL level, not just skip-using-it: flag
-                // the bridge to discard this connection's EGFX output so the
-                // CapabilitiesConfirm upstream just queued is never sent.
-                // Confirming the pipeline and then shipping legacy bitmap
-                // updates anyway is a protocol violation Windows App for
-                // Android (EGFX advertised with AVC_DISABLED on every capset)
-                // hard-disconnects on; an unconfirmed pipeline is the normal
-                // "not yet active" state every client renders legacy in.
-                ctx.egfx_declined.store(true, Ordering::Relaxed);
-                warn!(
-                    ?negotiated,
-                    "EGFX client advertised no AVC420 support — declining the graphics \
-                     pipeline (no CapabilitiesConfirm) and serving legacy BitmapUpdate"
-                );
             }
         }
+    }
+
+    /// Decline the graphics pipeline for a client that can't decode AVC420, at
+    /// the CHANNEL level: upstream then sends no CapabilitiesConfirm and doesn't
+    /// call `on_ready`. Confirming the pipeline and then shipping legacy bitmap
+    /// updates anyway is a protocol violation Windows App for Android (EGFX
+    /// advertised with AVC_DISABLED on every capset) hard-disconnects on; an
+    /// unconfirmed pipeline is the normal "not yet active" state every client
+    /// renders legacy in.
+    fn accept_capabilities(&mut self, negotiated: &CapabilitySet) -> bool {
+        let mut guard = self.ctx.lock().unwrap();
+        let Some(ctx) = guard.as_mut() else {
+            return true;
+        };
+        if ctx.client_supports_avc {
+            return true;
+        }
+        ctx.is_ready = false;
+        ctx.egfx_declined.store(true, Ordering::Relaxed);
+        warn!(
+            ?negotiated,
+            "EGFX client advertised no AVC420 support — declining the graphics \
+             pipeline (no CapabilitiesConfirm) and serving legacy BitmapUpdate"
+        );
+        false
     }
 
     // `_total_frames_decoded` (the client's cumulative decoded-frame count, added to
@@ -3751,12 +4913,21 @@ impl GraphicsPipelineHandler for GfxHandler {
         if let Some(ctx) = self.ctx.lock().unwrap().as_mut() {
             ctx.last_ack_at = Instant::now();
             ctx.acks_suspended = queue_depth == 0xFFFF_FFFF;
+            // Lossless text refinement: an ack frees the next chunk.
+            let refine_frame = {
+                let mut r = ctx.refine.lock().unwrap();
+                r.on_ack(frame_id, ctx.acks_suspended);
+                r.is_refine_frame(frame_id)
+            };
             // Record decode progress for the UDP frame-ack-lag backpressure gate.
             // The client sends FrameAcknowledge after it DECODES a frame, so this
             // is the floor of its decode backlog. Only advance on a real ack (not
             // the suspend sentinel), and mark that we've seen at least one ack so
-            // `submit_bgra` doesn't false-drop during cold start.
-            if !ctx.acks_suspended {
+            // `submit_bgra` doesn't false-drop during cold start. An ack of a
+            // lossless refinement frame does not count: it is not H.264 decode
+            // progress (the blank detector and the resync drain read it so),
+            // and the frame has no ship time for the RTT sample.
+            if !ctx.acks_suspended && !refine_frame {
                 ctx.last_acked_frame_id
                     .store(u64::from(frame_id), Ordering::Relaxed);
                 ctx.egfx_acks_seen = true;
@@ -3834,6 +5005,11 @@ impl GraphicsPipelineHandler for GfxHandler {
     fn on_qoe_metrics(&mut self, metrics: QoeMetrics) {
         trace!(?metrics, "EGFX on_qoe_metrics");
         if let Some(ctx) = self.ctx.lock().unwrap().as_mut() {
+            // A lossless refinement frame has no H.264 to decode: its report
+            // says nothing about the blank presentation the detector looks for.
+            if ctx.refine.lock().unwrap().is_refine_frame(metrics.frame_id) {
+                return;
+            }
             let was = ctx.qoe;
             ctx.qoe.record(metrics.time_diff_dr);
             if metrics.time_diff_dr > 0 {
@@ -3861,20 +5037,26 @@ impl GraphicsPipelineHandler for GfxHandler {
                 );
             }
             // Durable clean-presentation latch (v0.9.2): once the connection has
-            // shown a sustained nonzero-EDR run WHILE no recovery attempt has yet
-            // fired, it genuinely presented at connect — latch the detector off
-            // for the connection (v0.9.0 behavior). Gated on `attempts == 0`
-            // because a nonzero run AFTER a reactivation can be the #172 blank
+            // shown `min_render_reports` nonzero-EDR reports (in total; see
+            // `should_latch_presented_clean` for why not a run) WHILE no
+            // recovery attempt has yet fired, it genuinely presented at connect
+            // — latch the detector off for the connection (v0.9.0 behavior).
+            // Gated on `attempts == 0` because nonzero reports AFTER a
+            // reactivation can be the #172 blank
             // client's post-reactivation flicker-while-black, which must NOT
             // disarm. `min_render_reports` is not RTT-scaled, so read it raw.
-            if !ctx.qoe.presented_clean
-                && ctx.blank_recovery_attempts == 0
-                && ctx.qoe.nonzero_streak >= ctx.min_render_reports
-            {
+            if should_latch_presented_clean(
+                &ctx.qoe,
+                ctx.blank_recovery_attempts,
+                ctx.min_render_reports,
+                ctx.egfx_up_to_v10_6,
+            ) {
                 ctx.qoe.presented_clean = true;
                 debug!(
+                    nonzero_reports = ctx.qoe.nonzero_since_reset(),
+                    reports = ctx.qoe.reports_since_reset,
                     nonzero_streak = ctx.qoe.nonzero_streak,
-                    "EGFX sustained nonzero QoE timing before recovery — experimental heuristic \
+                    "EGFX nonzero QoE timing before recovery — experimental heuristic \
                      latched off for this connection (presentation not independently verified)"
                 );
             }
@@ -3914,7 +5096,11 @@ impl GraphicsPipelineHandler for GfxHandler {
             ctx.is_ready = false;
             ctx.encoder = None;
             ctx.surface_id = None;
+            ctx.extras.clear();
             ctx.need_keyframe = true;
+            // The client no longer shows our tiles: no refinement is pending
+            // or in flight for the closed channel.
+            ctx.refine.lock().unwrap().give_up();
         } else {
             debug!("EGFX on_close: graphics channel closed (no active context)");
         }
@@ -3966,6 +5152,40 @@ fn avcc_to_annex_b(avcc: &[u8], parameter_sets: &[Vec<u8>], is_keyframe: bool) -
     out
 }
 
+/// The AVC420 region of a whole `width` x `height` frame. Its right and bottom
+/// edges are exclusive (`Avc420Region`, MS-RDPEGFX `RDPGFX_RECT16`),
+/// so they are the frame size: with `width - 1` / `height - 1` the client never
+/// paints the last pixel column and row. QP 22 / quality 100 are first-light
+/// defaults.
+fn frame_region(width: u16, height: u16) -> Avc420Region {
+    Avc420Region::full_frame(width, height, 22)
+}
+
+/// AVC420 region rectangles for a frame of `width` x `height`: the tiles of
+/// `regions` (lossless text refinement), or the whole frame
+/// ([`frame_region`]). Edges are exclusive, as in `frame_region`; a tile
+/// stops at the frame edge.
+fn avc420_regions(regions: &Regions, width: u16, height: u16) -> Vec<Avc420Region> {
+    match regions {
+        Regions::Tiles(grid) if grid.size() == (u32::from(width), u32::from(height)) => grid
+            .rects()
+            .into_iter()
+            .map(|r| {
+                Avc420Region::new(
+                    r.x,
+                    r.y,
+                    r.x.saturating_add(r.w).min(width),
+                    r.y.saturating_add(r.h).min(height),
+                    22,
+                    100,
+                )
+            })
+            .filter(|r| r.right > r.left && r.bottom > r.top)
+            .collect(),
+        _ => vec![frame_region(width, height)],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3994,6 +5214,88 @@ mod tests {
     }
 
     use super::*;
+
+    /// Multi-monitor: each encoder gets its monitor's area share of the link
+    /// target, so the link carries the target, not a multiple of it.
+    #[test]
+    fn each_monitor_gets_its_area_share_of_the_bitrate() {
+        // 1920x1080 + 1366x768: 2,073,600 + 1,049,088 pixels.
+        let total = 2_073_600.0 + 1_049_088.0;
+        let primary = share_bps(6_000_000, 2_073_600.0 / total);
+        let secondary = share_bps(6_000_000, 1_049_088.0 / total);
+        assert_eq!((primary, secondary), (3_984_260, 2_015_740));
+        assert!((primary + secondary).abs_diff(6_000_000) <= 1);
+        // One monitor keeps the whole target; a tiny share never reaches 0.
+        assert_eq!(share_bps(6_000_000, 1.0), 6_000_000);
+        assert_eq!(share_bps(1, 0.001), 1);
+    }
+
+    #[test]
+    fn the_frame_region_covers_the_last_column_and_row() {
+        let region = frame_region(1280, 720);
+        assert_eq!((region.left, region.top), (0, 0));
+        // Exclusive edges: the region includes column 1279 and row 719.
+        assert_eq!((region.right, region.bottom), (1280, 720));
+        let rect = region.to_rectangle();
+        assert_eq!((rect.right, rect.bottom), (1280, 720));
+    }
+
+    #[test]
+    fn avc420_tile_regions_reach_the_right_and_bottom_edges() {
+        // 1000 x 700: 31 x 21 tiles of about 32 px, the last ones ending at
+        // the frame edge.
+        let (w, h) = (1000u16, 700u16);
+        let mut all = refine::TileGrid::new(u32::from(w), u32::from(h));
+        all.mark_all();
+        let regions = avc420_regions(&Regions::Tiles(all), w, h);
+        assert_eq!(regions.len(), 21, "one run per tile row");
+        assert!(regions.iter().all(|r| r.left == 0 && r.right == w));
+        assert_eq!(regions.first().map(|r| r.top), Some(0));
+        assert_eq!(regions.last().map(|r| r.bottom), Some(h));
+        // Rows meet without a gap or an overlap.
+        for pair in regions.windows(2) {
+            assert_eq!(pair[0].bottom, pair[1].top);
+        }
+        assert!(regions
+            .iter()
+            .all(|r| (r.quantization_parameter, r.quality) == (22, 100)));
+    }
+
+    #[test]
+    fn avc420_regions_of_one_tile_or_the_whole_frame() {
+        let (w, h) = (1280u16, 720u16);
+        let mut one = refine::TileGrid::new(u32::from(w), u32::from(h));
+        let (cols, rows) = one.cols_rows();
+        one.mark_all();
+        for row in 0..rows {
+            for col in 0..cols {
+                if (col, row) != (cols - 1, rows - 1) {
+                    one.unset(col, row);
+                }
+            }
+        }
+        let regions = avc420_regions(&Regions::Tiles(one), w, h);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(
+            (
+                regions[0].left,
+                regions[0].top,
+                regions[0].right,
+                regions[0].bottom
+            ),
+            (1248, 687, 1280, 720)
+        );
+        // The whole frame, or a grid of another size: the frame region.
+        assert_eq!(
+            avc420_regions(&Regions::Whole, w, h),
+            vec![frame_region(w, h)]
+        );
+        let other = refine::TileGrid::new(640, 480);
+        assert_eq!(
+            avc420_regions(&Regions::Tiles(other), w, h),
+            vec![frame_region(w, h)]
+        );
+    }
 
     /// #211: the iOS client sends two capsets this build can't parse. The log
     /// line must say which versions they are, and the flags, without dumping
@@ -4148,6 +5450,71 @@ mod tests {
     // already_demigrated, active_window, wedge_timeout.
     const WD_ACTIVE: Duration = Duration::from_millis(1000);
     const WD_WEDGE: Duration = Duration::from_millis(3000);
+
+    /// The two-tunnel live case (2026-11-24): no frame (so no ack) for 5 s before
+    /// the Soft-Sync moved EGFX onto the reliable tunnel, then the first frame
+    /// 19 ms later. Ack silence counts from the move, so the watchdog stays quiet.
+    #[test]
+    fn watchdog_counts_ack_silence_from_the_move_onto_udp() {
+        let now = Instant::now();
+        let last_ack = now - Duration::from_millis(5062);
+        let moved = now - Duration::from_millis(19);
+        let since_ack = udp_watchdog_since_ack(now, last_ack, Some(moved));
+        assert_eq!(since_ack, Duration::from_millis(19));
+        assert!(!should_demigrate_to_tcp(
+            Duration::ZERO,
+            since_ack,
+            false,
+            true,
+            false,
+            false,
+            WD_ACTIVE,
+            WD_WEDGE
+        ));
+        // Measured from the last ack, as before, it would have fired.
+        assert!(should_demigrate_to_tcp(
+            Duration::ZERO,
+            now.saturating_duration_since(last_ack),
+            false,
+            true,
+            false,
+            false,
+            WD_ACTIVE,
+            WD_WEDGE
+        ));
+    }
+
+    #[test]
+    fn watchdog_ack_silence_still_grows_after_the_move() {
+        let now = Instant::now();
+        // An ack after the move counts from that ack.
+        let moved = now - Duration::from_millis(4000);
+        let acked = now - Duration::from_millis(500);
+        assert_eq!(
+            udp_watchdog_since_ack(now, acked, Some(moved)),
+            Duration::from_millis(500)
+        );
+        // No ack since the move: silence counts from the move, so a real wedge
+        // still trips the watchdog.
+        let stale_ack = now - Duration::from_millis(9000);
+        let since_ack = udp_watchdog_since_ack(now, stale_ack, Some(moved));
+        assert_eq!(since_ack, Duration::from_millis(4000));
+        assert!(should_demigrate_to_tcp(
+            Duration::ZERO,
+            since_ack,
+            false,
+            true,
+            false,
+            false,
+            WD_ACTIVE,
+            WD_WEDGE
+        ));
+        // Not on UDP yet: from the last ack, unchanged.
+        assert_eq!(
+            udp_watchdog_since_ack(now, acked, None),
+            Duration::from_millis(500)
+        );
+    }
 
     #[test]
     fn watchdog_fires_on_reliable_udp_wedge_while_shipping() {
@@ -5233,6 +6600,8 @@ mod tests {
             // 3 for the tests (the production default is a more aggressive 1);
             // the wall-clock test asserts against this value.
             blank_min_reports: 3,
+            // The production default.
+            lapse: (16, ms(6000)),
             // The production defaults (3 zeros within 10 s); the post-attempt
             // tests assert against these values.
             post_attempt_burst_zeros: 3,
@@ -6596,6 +7965,338 @@ mod tests {
         assert!(!blank_drop_capped(100, 0));
     }
 
+    /// The QoE evidence after `reports` (timeDiffEDR values) on a connection
+    /// with no recovery attempt yet.
+    fn qoe_from(reports: &[u16]) -> QoeEvidence {
+        let mut q = QoeEvidence::default();
+        for &dr in reports {
+            q.record(dr);
+        }
+        q
+    }
+
+    /// Windows 10 mstsc, full screen 1920x1080, moving picture (recorded
+    /// 2026-10-21): the first QoE reports of a healthy fresh connect.
+    const MSTSC_FS_HEALTHY: [u16; 18] =
+        [0, 5, 0, 2, 18, 0, 16, 0, 18, 4, 0, 13, 0, 24, 0, 20, 0, 0];
+
+    #[test]
+    fn presented_clean_latches_on_interleaved_nonzero_reports() {
+        // Healthy mstsc never has 3 nonzero reports in a row here, but its
+        // 3rd nonzero report (the 5th report, ~1 s in) latches.
+        assert!(qoe_from(&MSTSC_FS_HEALTHY).max_nonzero_streak < 3);
+        let first_latch = (1..=MSTSC_FS_HEALTHY.len())
+            .find(|&n| should_latch_presented_clean(&qoe_from(&MSTSC_FS_HEALTHY[..n]), 0, 3, true));
+        assert_eq!(first_latch, Some(5));
+        // A frozen session (zero on every report) never latches.
+        assert!(!should_latch_presented_clean(
+            &qoe_from(&[0; 70]),
+            0,
+            3,
+            true
+        ));
+        // Nonzero reports after a recovery attempt never latch (#172).
+        assert!(!should_latch_presented_clean(
+            &qoe_from(&MSTSC_FS_HEALTHY),
+            1,
+            3,
+            true
+        ));
+        // Already latched: nothing to do.
+        let mut q = qoe_from(&MSTSC_FS_HEALTHY);
+        q.presented_clean = true;
+        assert!(!should_latch_presented_clean(&q, 0, 3, true));
+        // Without the count (not mstsc), the same reports need a run of 3.
+        assert!(!should_latch_presented_clean(
+            &qoe_from(&MSTSC_FS_HEALTHY),
+            0,
+            3,
+            false
+        ));
+        assert!(should_latch_presented_clean(
+            &qoe_from(&[0, 4, 9, 6]),
+            0,
+            3,
+            false
+        ));
+    }
+
+    /// Replay recorded QoE reports `(ms since EGFX ready, timeDiffEDR)` through
+    /// the latch and the detector with the production fast-path values, as the
+    /// capture loop would (checked every 50 ms, no attempt yet). Returns the
+    /// time of the first recovery in ms, or `None` (latched, or no fire
+    /// before `end_ms`). The client is mstsc (EGFX V10.6 or older).
+    fn replay_first_fire(reports: &[(u64, u16)], end_ms: u64) -> Option<u64> {
+        replay_first_fire_as(reports, end_ms, true)
+    }
+
+    /// [`replay_first_fire`] for a client that is mstsc (`up_to_v10_6`) or
+    /// not; the capture loop drops the lapse for the latter.
+    fn replay_first_fire_as(reports: &[(u64, u16)], end_ms: u64, up_to_v10_6: bool) -> Option<u64> {
+        let mut p = BlankRecoveryParams {
+            min_qoe_reports: 24,
+            blank_max_wait: ms(4000),
+            blank_min_reports: 1,
+            ..blank_params()
+        };
+        if !up_to_v10_6 {
+            p.lapse = (0, Duration::ZERO);
+        }
+        let mut q = QoeEvidence::default();
+        let mut last_nonzero = 0;
+        let mut next = 0;
+        let mut t = 0;
+        while t <= end_ms {
+            while next < reports.len() && reports[next].0 <= t {
+                let (at, dr) = reports[next];
+                q.record(dr);
+                if dr > 0 {
+                    last_nonzero = at;
+                }
+                if should_latch_presented_clean(&q, 0, p.min_render_reports, up_to_v10_6) {
+                    q.presented_clean = true;
+                }
+                next += 1;
+            }
+            if should_blank_recover(
+                q,
+                true,
+                false,
+                ms(t),
+                ms(t - last_nonzero),
+                ms(60_000),
+                0,
+                false,
+                None,
+                &p,
+            ) {
+                return Some(t);
+            }
+            t += 50;
+        }
+        None
+    }
+
+    // Recorded on Windows 10 mstsc 10.0.19041, full screen 1920x1080,
+    // 2026-10-21. All were HEALTHY (picture shown, moving where the Mac screen
+    // moved), and each missed a latch on 3 nonzero reports in a row by 4 s.
+
+    /// AVC444, moving picture: reactivated at 4.0 s and dropped at 12 s live.
+    const HEALTHY_X45_09: [(u64, u16); 12] = [
+        (452, 1),
+        (762, 0),
+        (1073, 0),
+        (1377, 0),
+        (1873, 0),
+        (2204, 23),
+        (2532, 0),
+        (2836, 0),
+        (3174, 0),
+        (3816, 0),
+        (4240, 0),
+        (4800, 20),
+    ];
+    /// AVC444, moving picture: 2 nonzero reports in 4 s, latched at 5.3 s.
+    const HEALTHY_X46_08: [(u64, u16); 15] = [
+        (457, 0),
+        (784, 7),
+        (1092, 0),
+        (1359, 0),
+        (1836, 0),
+        (2145, 8),
+        (2392, 0),
+        (2692, 0),
+        (2975, 0),
+        (3285, 0),
+        (3825, 0),
+        (4097, 0),
+        (4520, 0),
+        (4811, 0),
+        (5305, 17),
+    ];
+    /// AVC444, static desktop: of 168 recorded healthy connects, the longest
+    /// pre-latch time after a nonzero report with 4 or more zeros in a row
+    /// (5.7 s, 10 zeros).
+    const HEALTHY_X46S_08: [(u64, u16); 21] = [
+        (458, 0),
+        (949, 0),
+        (1382, 0),
+        (1909, 1),
+        (2223, 0),
+        (2973, 0),
+        (3411, 0),
+        (3690, 0),
+        (4067, 0),
+        (4323, 24),
+        (5019, 0),
+        (5330, 0),
+        (6021, 0),
+        (6629, 0),
+        (7088, 0),
+        (7364, 0),
+        (7949, 0),
+        (8350, 0),
+        (8870, 0),
+        (9364, 0),
+        (10042, 6),
+    ];
+    /// AVC444, static desktop: the longest pre-latch time since a nonzero
+    /// report (18.9 s, with 2 zeros).
+    const HEALTHY_X46S_01: [(u64, u16); 6] = [
+        (760, 2),
+        (1072, 0),
+        (19660, 0),
+        (19997, 16),
+        (20461, 0),
+        (20864, 10),
+    ];
+    /// AVC420, moving picture: 13 zeros in a row, the 3rd nonzero report (the
+    /// latch) 3.6 s after the 2nd; the longest pre-latch zero run recorded.
+    const HEALTHY_H48_09: [(u64, u16); 19] = [
+        (131, 4),
+        (487, 6),
+        (811, 0),
+        (1026, 0),
+        (1251, 0),
+        (1468, 0),
+        (1642, 0),
+        (1938, 0),
+        (2134, 0),
+        (2382, 0),
+        (2595, 0),
+        (2803, 0),
+        (3027, 0),
+        (3272, 0),
+        (3875, 0),
+        (4102, 14),
+        (4330, 0),
+        (4908, 0),
+        (5114, 22),
+    ];
+    /// AVC420, static key-log page (typing test passed): 2 nonzero reports,
+    /// then 4 zeros over 9 s.
+    const HEALTHY_KB49B: [(u64, u16); 11] = [
+        (301, 0),
+        (475, 0),
+        (680, 5),
+        (878, 0),
+        (1467, 0),
+        (2881, 0),
+        (3070, 18),
+        (3322, 0),
+        (3524, 0),
+        (3750, 0),
+        (12_212, 0),
+    ];
+
+    /// A frozen start: zero on every report, one report every `interval_ms`.
+    /// `first` replaces the first reports.
+    fn frozen_start(first: &[u16], interval_ms: u64, count: u64) -> Vec<(u64, u16)> {
+        (0..count)
+            .map(|i| {
+                let dr = first.get(i as usize).copied().unwrap_or(0);
+                (121 + i * interval_ms, dr)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn healthy_mstsc_with_few_nonzero_reports_is_not_recovered() {
+        assert_eq!(replay_first_fire(&HEALTHY_X45_09, 4800), None);
+        assert_eq!(replay_first_fire(&HEALTHY_X46_08, 5305), None);
+        assert_eq!(replay_first_fire(&HEALTHY_X46S_08, 10_042), None);
+        assert_eq!(replay_first_fire(&HEALTHY_X46S_01, 20_864), None);
+        assert_eq!(replay_first_fire(&HEALTHY_H48_09, 5114), None);
+        // The static key-log page: no more reports for 9 s after the last
+        // zero; a (4 zeros, 10 s) rule reactivated it live at 13.4 s.
+        assert_eq!(replay_first_fire(&HEALTHY_KB49B, 30_000), None);
+    }
+
+    #[test]
+    fn frozen_starts_are_recovered_fast() {
+        // All zero from the first report: the fast path at 4 s.
+        assert_eq!(
+            replay_first_fire(&frozen_start(&[], 175, 200), 30_000),
+            Some(4000)
+        );
+        // One stray nonzero report, then zero on every report. At the frozen
+        // start's own cadence (~5.7 reports/s) the count path (24 zeros in a
+        // row) is first.
+        let stray = replay_first_fire(&frozen_start(&[1], 175, 200), 30_000).unwrap();
+        assert!((4000..=4500).contains(&stray), "{stray}");
+        // At 2.5 reports/s the count path would need ~9.7 s; the lapse
+        // (16 zeros, 6 s) fires at the 16th zero.
+        let stray = replay_first_fire(&frozen_start(&[1], 400, 100), 30_000).unwrap();
+        assert!((6500..=7000).contains(&stray), "{stray}");
+        // Presents twice, then freezes before 4 s.
+        let twice = replay_first_fire(&frozen_start(&[12, 7], 400, 100), 30_000).unwrap();
+        assert!((6900..=7400).contains(&twice), "{twice}");
+        // Static screen, one report every ~3.3 s: the 16th zero (~53 s), not
+        // the 24th of the count path (~79 s).
+        let stat = replay_first_fire(&frozen_start(&[1], 3300, 40), 120_000).unwrap();
+        assert!((52_900..=53_500).contains(&stat), "{stat}");
+    }
+
+    #[test]
+    fn windows_app_blank_with_stray_nonzero_reports_is_recovered() {
+        // Windows App for macOS can send stray nonzero reports while its window
+        // is black (2026-07-23: 2 before the first attempt). Here: 2 stray
+        // reports, zeros, and a third stray report before 4 s.
+        let shape = frozen_start(&[0, 9, 0, 0, 6, 0, 0, 0, 0, 0, 5], 300, 100);
+        // Not mstsc: no run of 3, so no latch, and the fast path fires at 4 s
+        // as on main.
+        assert_eq!(replay_first_fire_as(&shape, 30_000, false), Some(4000));
+        // As mstsc, the same reports latch (3 in total).
+        assert_eq!(replay_first_fire_as(&shape, 30_000, true), None);
+        // With only the first 2 stray reports, not mstsc: no lapse wait.
+        let two = frozen_start(&[0, 9, 0, 0, 6], 300, 100);
+        assert_eq!(replay_first_fire_as(&two, 30_000, false), Some(4000));
+    }
+
+    #[test]
+    fn egfx_up_to_v10_6_selects_mstsc() {
+        // mstsc on Windows 10 22H2 and Windows 11 (logged 2026-12-02).
+        let mstsc = [
+            0x0008_0004,
+            0x0008_0105,
+            0x000A_0002,
+            0x000A_0100,
+            0x000A_0200,
+            0x000A_0301,
+            0x000A_0400,
+            0x000A_0502,
+            0x000A_0600,
+        ];
+        assert!(advertises_egfx_up_to_v10_6(mstsc));
+        // Windows App for macOS: up to 0x000B0101.
+        assert!(!advertises_egfx_up_to_v10_6([
+            0x000A_0600,
+            0x000A_0701,
+            0x000B_0101
+        ]));
+        assert!(!advertises_egfx_up_to_v10_6([0x000A_0601]));
+        assert!(!advertises_egfx_up_to_v10_6([]));
+    }
+
+    #[test]
+    fn blank_params_scaled_stretches_the_lapse_time_only() {
+        let s = blank_params_scaled(&blank_params(), 2.0);
+        assert_eq!(s.lapse, (16, ms(12_000)));
+    }
+
+    #[test]
+    fn storm_guard_resets_on_a_clean_latch() {
+        // Windows 10 mstsc presents with interleaved zero reports, so it rarely
+        // reaches ESTABLISHED; its clean latch must still clear the counter.
+        let mut q = qoe_from(&MSTSC_FS_HEALTHY);
+        assert!(!q.established(50));
+        assert!(!storm_guard_should_reset(q, 50, 2));
+        q.presented_clean = true;
+        assert!(storm_guard_should_reset(q, 50, 2));
+        // Nothing to reset.
+        assert!(!storm_guard_should_reset(q, 50, 0));
+    }
+
     #[test]
     fn storm_guard_reset_needs_established_not_a_brief_present() {
         // The 2026-07-29 fix: a restart-while-connected reconnect-blank half-heals
@@ -6719,7 +8420,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU32::new(0)),
         );
-        assert!(gfx.build_server_with_handle().is_some());
+        assert!(gfx.build_connection_server().is_some());
         gfx
     }
 
@@ -6776,6 +8477,171 @@ mod tests {
         assert!(ctx.epoch.elapsed() < gfx.blank_params.arm_delay);
     }
 
+    /// The bug (live, 2026-12-01, Windows 10 mstsc): a drop was armed while the
+    /// drop-to-latest throttle was dropping captures. The throttle returned
+    /// first, so the drop never ran, and the counted attempt kept the detector
+    /// from firing it again.
+    #[test]
+    fn an_armed_blank_drop_runs_when_the_pipeline_is_full() {
+        let mut gfx = gfx_with_context();
+        gfx.blank_params.enabled = true;
+        gfx.blank_params.reactivate = false;
+        gfx.blank_params.max_attempts = 1; // the first fire is the drop
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *gfx.sender.lock().unwrap() = Some(tx);
+        let (w, h) = (64u16, 64u16);
+        {
+            let mut guard = gfx.ctx.lock().unwrap();
+            let ctx = guard.as_mut().unwrap();
+            ctx.is_ready = true;
+            ctx.client_supports_avc = true;
+            ctx.surface_id = Some(1);
+            ctx.dims = (w, h);
+            ctx.encoder = Some(Encoder::new(w, h, 30, 1_000_000, 2.0).unwrap());
+            // A blank client: acks flow, every QoE report is zero, past the
+            // wall-clock wait.
+            ctx.egfx_acks_seen = true;
+            ctx.qoe.zero_streak = 10;
+            ctx.qoe.reports_since_reset = 10;
+            ctx.qoe.zeros_since_reset = 10;
+            let ten_s_ago = Instant::now() - Duration::from_secs(10);
+            ctx.first_frame_at = Some(ten_s_ago);
+            ctx.last_nonzero_qoe_at = ten_s_ago;
+            ctx.last_blank_recovery_at = ten_s_ago;
+            // The VT/ship pipeline is full: the throttle drops this capture.
+            ctx.submitted
+                .store(u64::from(gfx.max_in_flight), Ordering::Relaxed);
+            ctx.shipped.store(0, Ordering::Relaxed);
+        }
+        let bgra = vec![0u8; usize::from(w) * usize::from(h) * 4];
+        let stride = usize::from(w) * 4;
+        assert!(gfx.submit_bgra(&bgra, stride, false, false).unwrap());
+        let attempts = gfx
+            .ctx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .blank_recovery_attempts;
+        assert_eq!(attempts, 1);
+        assert!(
+            matches!(rx.try_recv(), Ok(ServerEvent::Quit(_))),
+            "the armed drop did not run"
+        );
+    }
+
+    /// The bug (live, 2026-11-25): EGFX was ready 6 s before the first frame
+    /// (the capture was slow to start after a re-mode), so the detector's arm
+    /// delay and wall-clock window had run out and it fired 0.2 s after the
+    /// client began presenting. Its clocks start at the first frame.
+    /// Before a trend exists, a fast link's start-up burst isn't pressure
+    /// below the ceiling (the 2026-11-30 mini case: EWMA 125-133 ms on a 1 ms
+    /// LAN); a slow or unmeasured link keeps the level rule, and the ceiling
+    /// still backs off any link at once.
+    #[test]
+    fn a_fast_links_startup_burst_is_not_pressure_before_a_trend() {
+        let (high, ceiling) = (100.0, 400.0);
+        let pressure = |ewma: f64, rtt: u32| {
+            delay_pressure(
+                ewma,
+                high,
+                ceiling,
+                startup_trend(DelayTrend::Unknown, rtt, 50),
+            )
+        };
+        assert!(!pressure(130.0, 1), "LAN start-up burst: no back-off");
+        assert!(pressure(130.0, 120), "a slow link keeps the level rule");
+        assert!(
+            pressure(130.0, 0),
+            "an unmeasured link keeps the level rule"
+        );
+        assert!(
+            pressure(450.0, 1),
+            "above the ceiling: back off on any link"
+        );
+        // Once a trend exists it is used unchanged.
+        for trend in [DelayTrend::Rising, DelayTrend::Falling, DelayTrend::Flat] {
+            assert_eq!(startup_trend(trend, 1, 50), trend);
+        }
+        // A threshold of 0 (the seed disabled) keeps the level rule.
+        assert_eq!(
+            startup_trend(DelayTrend::Unknown, 1, 0),
+            DelayTrend::Unknown
+        );
+    }
+
+    /// The no-ack grace counts from the first shipped frame: a connection
+    /// whose EGFX channel was ready long before its first frame (fast
+    /// connect) isn't in distress just after that frame.
+    #[test]
+    fn no_ack_distress_counts_from_the_first_frame() {
+        let secs = Duration::from_secs;
+        // No frame yet: never distress, however long since EGFX ready.
+        assert!(!no_ack_distress(true, true, false, None));
+        // 1 s after the first frame: within the grace.
+        assert!(!no_ack_distress(true, true, false, Some(secs(1))));
+        // Past the grace, outstanding and shipping: distress.
+        assert!(no_ack_distress(true, true, false, Some(secs(4))));
+        // Nothing outstanding, not shipping, or in warmup: not distress.
+        assert!(!no_ack_distress(false, true, false, Some(secs(4))));
+        assert!(!no_ack_distress(true, false, false, Some(secs(4))));
+        assert!(!no_ack_distress(true, true, true, Some(secs(4))));
+    }
+
+    /// The first shipped frame restarts the ack clocks; later frames don't.
+    #[test]
+    fn the_first_ship_restarts_the_ack_clocks() {
+        let gfx = gfx_with_context();
+        let mut guard = gfx.ctx.lock().unwrap();
+        let ctx = guard.as_mut().unwrap();
+        let ready = Instant::now();
+        ctx.start_clocks(ready);
+        let first = ready + Duration::from_secs(5);
+        ctx.note_ship(first);
+        assert_eq!(ctx.first_ship_at, Some(first));
+        assert_eq!(ctx.last_ack_advance_at, first);
+        assert_eq!(ctx.last_ack_at, first);
+        let later = first + Duration::from_secs(1);
+        ctx.note_ship(later);
+        assert_eq!(ctx.first_ship_at, Some(first));
+        assert_eq!(
+            ctx.last_ack_advance_at, first,
+            "only the first ship resets it"
+        );
+        assert_eq!(ctx.last_ship_at, later);
+    }
+
+    #[test]
+    fn the_blank_detector_counts_from_the_first_frame() {
+        let gfx = gfx_with_context();
+        let mut guard = gfx.ctx.lock().unwrap();
+        let ctx = guard.as_mut().unwrap();
+        let ready = Instant::now() - Duration::from_secs(6);
+        ctx.start_clocks(ready);
+        let first = Instant::now();
+        assert_eq!(ctx.blank_clock(first), Duration::ZERO);
+        assert_eq!(ctx.last_nonzero_qoe_at, first);
+        assert_eq!(ctx.last_blank_recovery_at, first);
+        // Later frames count from the first one, without moving its clocks.
+        let later = first + Duration::from_secs(5);
+        assert_eq!(ctx.blank_clock(later), Duration::from_secs(5));
+        assert_eq!(ctx.last_blank_recovery_at, first);
+    }
+
+    /// After a recovery attempt the detector's own attempt clock is kept: the
+    /// first-frame start only applies to a connection that hasn't tried yet.
+    #[test]
+    fn the_first_frame_keeps_an_earlier_attempt_clock() {
+        let gfx = gfx_with_context();
+        let mut guard = gfx.ctx.lock().unwrap();
+        let ctx = guard.as_mut().unwrap();
+        let attempt = Instant::now() - Duration::from_secs(2);
+        ctx.blank_recovery_attempts = 1;
+        ctx.last_blank_recovery_at = attempt;
+        ctx.blank_clock(Instant::now());
+        assert_eq!(ctx.last_blank_recovery_at, attempt);
+    }
+
     /// A capabilities re-advertise on a live connection is not a new start:
     /// restarting the clocks then would push detection back by an arm delay.
     #[test]
@@ -6796,6 +8662,48 @@ mod tests {
 
         let guard = gfx.ctx.lock().unwrap();
         assert_eq!(clocks(guard.as_ref().unwrap()), [started; 11]);
+    }
+
+    /// After a mid-session re-advertise the client has no surfaces: the
+    /// context forgets its own so the next frame recreates them, with a
+    /// keyframe. The first ready leaves a (not yet created) surface alone.
+    #[test]
+    fn a_mid_session_readvertise_recreates_the_surfaces() {
+        let gfx = gfx_with_context();
+        {
+            let mut guard = gfx.ctx.lock().unwrap();
+            let ctx = guard.as_mut().unwrap();
+            ctx.client_supports_avc = true;
+            ctx.is_ready = true;
+            ctx.surface_id = Some(1);
+            ctx.need_keyframe = false;
+        }
+        GfxHandler {
+            ctx: gfx.ctx.clone(),
+        }
+        .on_ready(&avc_ready());
+        {
+            let guard = gfx.ctx.lock().unwrap();
+            let ctx = guard.as_ref().unwrap();
+            assert_eq!(ctx.surface_id, None, "the surfaces are recreated");
+            assert!(ctx.need_keyframe, "and the next frame is a keyframe");
+        }
+        // The first ready of a connection doesn't clear anything.
+        let gfx = gfx_with_context();
+        {
+            let mut guard = gfx.ctx.lock().unwrap();
+            let ctx = guard.as_mut().unwrap();
+            ctx.client_supports_avc = true;
+            ctx.surface_id = Some(1);
+        }
+        GfxHandler {
+            ctx: gfx.ctx.clone(),
+        }
+        .on_ready(&avc_ready());
+        assert_eq!(
+            gfx.ctx.lock().unwrap().as_ref().unwrap().surface_id,
+            Some(1)
+        );
     }
 
     /// A declined (no-AVC) client never goes ready, so its clocks are left alone.
@@ -6835,23 +8743,94 @@ mod tests {
             .as_mut()
             .unwrap()
             .client_supports_avc = true;
-        GfxHandler {
+        let mut handler = GfxHandler {
             ctx: gfx.ctx.clone(),
-        }
-        .on_ready(&avc_ready());
+        };
+        assert!(handler.accept_capabilities(&avc_ready()));
+        handler.on_ready(&avc_ready());
         assert!(gfx.pipeline_ready());
         assert!(!gfx.pipeline_pending());
 
+        // A client without AVC420 is declined before `on_ready`: upstream then
+        // sends no CapabilitiesConfirm and never calls `on_ready`.
         let declined = gfx_with_context();
-        GfxHandler {
+        let mut handler = GfxHandler {
             ctx: declined.ctx.clone(),
-        }
-        .on_ready(&avc_ready()); // no AVC
+        };
+        assert!(!handler.accept_capabilities(&avc_ready())); // no AVC
         assert!(!declined.pipeline_ready());
         assert!(!declined.pipeline_pending());
 
         *gfx.ctx.lock().unwrap() = None;
         assert!(!gfx.pipeline_ready());
         assert!(!gfx.pipeline_pending());
+    }
+
+    /// After the graphics channel closes the client no longer shows our
+    /// tiles: nothing is left to refine.
+    #[test]
+    fn a_closed_channel_has_nothing_to_refine() {
+        let gfx = gfx_with_context().with_lossless_text(true);
+        {
+            let mut guard = gfx.ctx.lock().unwrap();
+            let ctx = guard.as_mut().unwrap();
+            ctx.client_supports_avc = true;
+            let mut grid = refine::TileGrid::new(64, 64);
+            grid.mark_all();
+            ctx.refine
+                .lock()
+                .unwrap()
+                .on_shipped(&Regions::Tiles(grid), Instant::now());
+        }
+        let handler = || GfxHandler {
+            ctx: gfx.ctx.clone(),
+        };
+        handler().on_ready(&avc_ready());
+        assert!(gfx.refine_due(Duration::from_millis(4)).is_some());
+        handler().on_close();
+        assert!(gfx.refine_due(Duration::from_millis(4)).is_none());
+        let due = gfx
+            .ctx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .refine
+            .lock()
+            .unwrap()
+            .due();
+        assert!(due.is_none());
+    }
+
+    /// The ack of a lossless refinement frame frees the next chunk but is not
+    /// H.264 decode progress (the blank detector, the resync drain and the
+    /// ack-lag throttle read `last_acked_frame_id` so).
+    #[test]
+    fn a_refinement_ack_is_not_h264_decode_progress() {
+        let gfx = gfx_with_context();
+        gfx.ctx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .refine
+            .lock()
+            .unwrap()
+            .on_chunk_queued(7, 1, Instant::now());
+        let mut handler = GfxHandler {
+            ctx: gfx.ctx.clone(),
+        };
+        let acked = |gfx: &Gfx| {
+            let guard = gfx.ctx.lock().unwrap();
+            let ctx = guard.as_ref().unwrap();
+            (
+                ctx.last_acked_frame_id.load(Ordering::Relaxed),
+                ctx.egfx_acks_seen,
+            )
+        };
+        handler.on_frame_ack(7, 0, 0);
+        assert_eq!(acked(&gfx), (0, false));
+        handler.on_frame_ack(8, 0, 0);
+        assert_eq!(acked(&gfx), (8, true));
     }
 }

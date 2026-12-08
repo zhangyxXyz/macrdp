@@ -1,20 +1,20 @@
 use core::net::SocketAddr;
-use core::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::Arc;
 
 use ironrdp_pdu::codecs::rfx::Quant;
 use ironrdp_pdu::rdp::capability_sets::{BitmapCodecs, EntropyBits, server_codecs_capabilities};
 use ironrdp_pdu::rdp::session_info::ServerAutoReconnect;
 use tokio_rustls::TlsAcceptor;
+use tracing::warn;
 
 use super::clipboard::CliprdrServerFactory;
-use super::display::{DesktopSize, RdpServerDisplay};
+use super::display::{DesktopSize, DisplayContext, RdpServerDisplay};
 #[cfg(feature = "egfx")]
 use super::gfx::GfxServerFactory;
 use super::handler::{KeyboardEvent, MouseEvent, RdpServerInputHandler};
 use super::server::{
-    ConnectionHandler, ConnectionPolicy, CredentialValidator, MacrdpChannelFactories, RdpServer, RdpServerOptions,
-    RdpServerSecurity, StaticChannelFactory,
+    ConnectionBinder, ConnectionHandler, ConnectionPolicy, CredentialValidator, DynamicChannelFactory,
+    MacrdpChannelFactories, RdpServer, RdpServerOptions, RdpServerSecurity, StaticChannelFactory,
 };
 use crate::error::ServerResult;
 #[cfg(feature = "usb")]
@@ -42,9 +42,11 @@ pub struct BuilderDone {
     security: RdpServerSecurity,
     codecs: BitmapCodecs,
     max_request_size: u32,
+    remote_app: Option<ironrdp_acceptor::RemoteAppCapabilities>,
     handler: Box<dyn RdpServerInputHandler>,
     display: Box<dyn RdpServerDisplay>,
     static_channel_factories: Vec<Box<dyn StaticChannelFactory>>,
+    dynamic_channel_factories: Vec<Box<dyn DynamicChannelFactory>>,
     cliprdr_factory: Option<Box<dyn CliprdrServerFactory>>,
     sound_factory: Option<Box<dyn SoundServerFactory>>,
     rdpei_factory: Option<Box<dyn RdpeiServerFactory>>,
@@ -52,22 +54,25 @@ pub struct BuilderDone {
     rdpeai_factory: Option<Box<dyn RdpeaiServerFactory>>,
     connection_handler: Option<Box<dyn ConnectionHandler>>,
     credential_validator: Option<Arc<dyn CredentialValidator>>,
+    connection_binder: Option<Arc<dyn ConnectionBinder>>,
     #[cfg(feature = "egfx")]
     gfx_factory: Option<Box<dyn GfxServerFactory>>,
     #[cfg(feature = "usb")]
     usb_factory: Option<Box<dyn DeviceFactory>>,
-    display_suppressed: Option<Arc<AtomicBool>>,
-    autodetect_rtt: Option<Arc<AtomicU32>>,
-    autodetect_baseline_rtt: Option<Arc<AtomicU32>>,
-    autodetect_bandwidth: Option<Arc<AtomicU32>>,
-    autodetect_bandwidth_generation: Option<Arc<AtomicU32>>,
     honor_client_desktop_size: Option<DesktopSize>,
+    honor_client_monitor_layout: bool,
     auto_reconnect_cookie: Option<ServerAutoReconnect>,
+    auto_reconnect_on_request: bool,
+    logon_notification_on_request: bool,
+    #[cfg(feature = "egfx")]
+    egfx_core_frame_ack_limit: bool,
     connection_policy: ConnectionPolicy,
     remotefx_quant: Quant,
     remotefx_entropy_coder: Option<EntropyBits>,
     udp_bind_addr: Option<SocketAddr>,
-    /// (macrdp) macrdp's own channel factories; see `MacrdpChannelFactories`.
+    max_static_channel_message_size: Option<usize>,
+    max_dynamic_channel_message_size: Option<usize>,
+    /// (macrdp 11) macrdp's own channel factories; see `MacrdpChannelFactories`.
     macrdp_channels: MacrdpChannelFactories,
 }
 
@@ -153,6 +158,7 @@ impl RdpServerBuilder<WantsDisplay> {
     where
         D: RdpServerDisplay + 'static,
     {
+        let connection_policy = ConnectionPolicy::default_for(&self.state.security);
         RdpServerBuilder {
             state: BuilderDone {
                 addr: self.state.addr,
@@ -160,6 +166,7 @@ impl RdpServerBuilder<WantsDisplay> {
                 handler: self.state.handler,
                 display: Box::new(display),
                 static_channel_factories: Vec::new(),
+                dynamic_channel_factories: Vec::new(),
                 sound_factory: None,
                 cliprdr_factory: None,
                 rdpei_factory: None,
@@ -167,36 +174,43 @@ impl RdpServerBuilder<WantsDisplay> {
                 rdpeai_factory: None,
                 connection_handler: None,
                 credential_validator: None,
+                connection_binder: None,
                 codecs: server_codecs_capabilities(&[]).expect("can't panic for &[]"),
                 max_request_size: RdpServerOptions::DEFAULT_MAX_REQUEST_SIZE,
+                remote_app: None,
                 #[cfg(feature = "egfx")]
                 gfx_factory: None,
                 #[cfg(feature = "usb")]
                 usb_factory: None,
-                display_suppressed: None,
-                autodetect_rtt: None,
-                autodetect_baseline_rtt: None,
-                autodetect_bandwidth: None,
-                autodetect_bandwidth_generation: None,
                 honor_client_desktop_size: None,
-                connection_policy: ConnectionPolicy::default(),
+                honor_client_monitor_layout: false,
+                connection_policy,
                 auto_reconnect_cookie: None,
+                auto_reconnect_on_request: false,
+                logon_notification_on_request: false,
+                #[cfg(feature = "egfx")]
+                egfx_core_frame_ack_limit: false,
                 remotefx_quant: Quant::default(),
                 remotefx_entropy_coder: None,
                 udp_bind_addr: None,
+                max_static_channel_message_size: None,
+                max_dynamic_channel_message_size: None,
                 macrdp_channels: MacrdpChannelFactories::default(),
             },
         }
     }
 
     pub fn with_no_display(self) -> RdpServerBuilder<BuilderDone> {
+        let connection_policy = ConnectionPolicy::default_for(&self.state.security);
         RdpServerBuilder {
             state: BuilderDone {
                 addr: self.state.addr,
                 security: self.state.security,
                 handler: self.state.handler,
                 display: Box::new(NoopDisplay),
+                remote_app: None,
                 static_channel_factories: Vec::new(),
+                dynamic_channel_factories: Vec::new(),
                 sound_factory: None,
                 cliprdr_factory: None,
                 rdpei_factory: None,
@@ -204,23 +218,26 @@ impl RdpServerBuilder<WantsDisplay> {
                 rdpeai_factory: None,
                 connection_handler: None,
                 credential_validator: None,
+                connection_binder: None,
                 codecs: server_codecs_capabilities(&[]).expect("can't panic for &[]"),
                 max_request_size: RdpServerOptions::DEFAULT_MAX_REQUEST_SIZE,
                 #[cfg(feature = "egfx")]
                 gfx_factory: None,
                 #[cfg(feature = "usb")]
                 usb_factory: None,
-                display_suppressed: None,
-                autodetect_rtt: None,
-                autodetect_baseline_rtt: None,
-                autodetect_bandwidth: None,
-                autodetect_bandwidth_generation: None,
                 honor_client_desktop_size: None,
-                connection_policy: ConnectionPolicy::default(),
+                honor_client_monitor_layout: false,
+                connection_policy,
                 auto_reconnect_cookie: None,
+                auto_reconnect_on_request: false,
+                logon_notification_on_request: false,
+                #[cfg(feature = "egfx")]
+                egfx_core_frame_ack_limit: false,
                 remotefx_quant: Quant::default(),
                 remotefx_entropy_coder: None,
                 udp_bind_addr: None,
+                max_static_channel_message_size: None,
+                max_dynamic_channel_message_size: None,
                 macrdp_channels: MacrdpChannelFactories::default(),
             },
         }
@@ -228,9 +245,25 @@ impl RdpServerBuilder<WantsDisplay> {
 }
 
 impl RdpServerBuilder<BuilderDone> {
+    /// Offers RemoteApp to requesting clients.
+    /// The embedder must provide a `rail` static channel and window-order updates.
+    /// See MS-RDPERP 2.2.1.1, ["Capability Sets"].
+    ///
+    /// ["Capability Sets"]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/a399c109-e9db-4819-b2e8-89c4eb9001c0
+    pub fn with_remote_app(mut self, capabilities: Option<ironrdp_acceptor::RemoteAppCapabilities>) -> Self {
+        self.state.remote_app = capabilities;
+        self
+    }
+
     /// Add a factory that attaches a fresh static-channel processor per connection.
     pub fn with_static_channel_factory(mut self, factory: Box<dyn StaticChannelFactory>) -> Self {
         self.state.static_channel_factories.push(factory);
+        self
+    }
+
+    /// Add a factory that extends the built-in dynamic channels for each connection.
+    pub fn with_dynamic_channel_factory(mut self, factory: Box<dyn DynamicChannelFactory>) -> Self {
+        self.state.dynamic_channel_factories.push(factory);
         self
     }
 
@@ -255,6 +288,40 @@ impl RdpServerBuilder<BuilderDone> {
         self
     }
 
+    /// (macrdp 11) Configure macrdp's RDPDR drive + smart card channel.
+    /// The client's redirected devices are surfaced to the
+    /// [`RdpdrServerHandler`](crate::RdpdrServerHandler) backend. Don't combine
+    /// with [`Self::with_rdpdr_factory`]: both register the `RDPDR` channel, and
+    /// upstream's wins.
+    pub fn with_rdpdr_drive_factory(mut self, factory: Option<Box<dyn crate::RdpdrDriveServerFactory>>) -> Self {
+        self.state.macrdp_channels.rdpdr_drive = factory;
+        self
+    }
+
+    /// (macrdp 16) Configure macrdp's server-direction MS-RDPEUSB (USB
+    /// redirection) channel, driven through the
+    /// [`UrbdrcServerFactory`](crate::UrbdrcServerFactory)-built DVC processor.
+    /// Don't combine with the `usb` feature's `with_usb_factory`: both register `URBDRC`.
+    pub fn with_urbdrc_factory(mut self, factory: Option<Box<dyn crate::UrbdrcServerFactory>>) -> Self {
+        self.state.macrdp_channels.urbdrc = factory;
+        self
+    }
+
+    /// (macrdp 19) Configure server-direction MS-RDPECAM (camera
+    /// redirection). When set, the `RDCamera_Device_Enumerator` DVC is advertised.
+    pub fn with_camera_factory(mut self, factory: Option<Box<dyn crate::RdCameraServerFactory>>) -> Self {
+        self.state.macrdp_channels.camera = factory;
+        self
+    }
+
+    /// (macrdp 25) Configure macrdp's MS-RDPEAI audio-input (microphone)
+    /// channel. Don't combine with [`Self::with_rdpeai_factory`]: both register
+    /// `AUDIO_INPUT`.
+    pub fn with_audin_factory(mut self, factory: Option<Box<dyn crate::AudinServerFactory>>) -> Self {
+        self.state.macrdp_channels.audin = factory;
+        self
+    }
+
     /// Configure MS-RDPEAI (audio input / microphone redirection over a dynamic channel).
     pub fn with_rdpeai_factory(mut self, rdpeai_factory: Option<Box<dyn RdpeaiServerFactory>>) -> Self {
         self.state.rdpeai_factory = rdpeai_factory;
@@ -262,6 +329,13 @@ impl RdpServerBuilder<BuilderDone> {
     }
 
     /// Configure EGFX (Graphics Pipeline Extension) for H.264 video streaming.
+    ///
+    /// With a factory, the server advertises the graphics pipeline in its [\[MS-RDPBCGR\] 2.2.1.2.1] RDP Negotiation
+    /// Response (RDP_NEG_RSP).
+    /// A graphics pipeline registered through a [`DynamicChannelFactory`] isn't advertised, because that response goes
+    /// out before any channel is attached.
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.1.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/b2975bdc-6d56-49ee-9c57-f2ff3a0b6817
     #[cfg(feature = "egfx")]
     pub fn with_gfx_factory(mut self, gfx_factory: Option<Box<dyn GfxServerFactory>>) -> Self {
         self.state.gfx_factory = gfx_factory;
@@ -271,39 +345,6 @@ impl RdpServerBuilder<BuilderDone> {
     #[cfg(feature = "usb")]
     pub fn with_usb_factory(mut self, usb_factory: Option<Box<dyn DeviceFactory>>) -> Self {
         self.state.usb_factory = usb_factory;
-        self
-    }
-
-    /// (macrdp divergence 11) Configure macrdp's RDPDR drive + smart card channel.
-    /// The client's redirected devices are surfaced to the
-    /// [`RdpdrServerHandler`](crate::RdpdrServerHandler) backend. Don't combine
-    /// with [`Self::with_rdpdr_factory`]: both register the `RDPDR` channel.
-    pub fn with_rdpdr_drive_factory(mut self, factory: Option<Box<dyn crate::RdpdrDriveServerFactory>>) -> Self {
-        self.state.macrdp_channels.rdpdr_drive = factory;
-        self
-    }
-
-    /// (macrdp divergence 16) Configure macrdp's server-direction MS-RDPEUSB (USB
-    /// redirection) channel, driven through the
-    /// [`UrbdrcServerFactory`](crate::UrbdrcServerFactory)-built DVC processor.
-    /// Don't combine with the `usb` feature's `with_usb_factory`: both register `URBDRC`.
-    pub fn with_urbdrc_factory(mut self, factory: Option<Box<dyn crate::UrbdrcServerFactory>>) -> Self {
-        self.state.macrdp_channels.urbdrc = factory;
-        self
-    }
-
-    /// (macrdp divergence 19) Configure server-direction MS-RDPECAM (camera
-    /// redirection). When set, the `RDCamera_Device_Enumerator` DVC is advertised.
-    pub fn with_camera_factory(mut self, factory: Option<Box<dyn crate::RdCameraServerFactory>>) -> Self {
-        self.state.macrdp_channels.camera = factory;
-        self
-    }
-
-    /// (macrdp divergence 25) Configure macrdp's MS-RDPEAI audio-input (microphone)
-    /// channel. Don't combine with [`Self::with_rdpeai_factory`]: both register
-    /// `AUDIO_INPUT`.
-    pub fn with_audin_factory(mut self, factory: Option<Box<dyn crate::AudinServerFactory>>) -> Self {
-        self.state.macrdp_channels.audin = factory;
         self
     }
 
@@ -327,26 +368,6 @@ impl RdpServerBuilder<BuilderDone> {
     /// post-disconnect cleanup).
     pub fn with_connection_handler(mut self, handler: Option<Box<dyn ConnectionHandler>>) -> Self {
         self.state.connection_handler = handler;
-        self
-    }
-
-    /// Share the server's "display suppressed" flag with the display
-    /// backend before construction.
-    ///
-    /// The flag is `true` while the connected client has sent
-    /// `SuppressOutput { desktop_rect: None }` (e.g., mstsc minimized).
-    /// Display backends that want to skip frame emission while the
-    /// client is minimized create one `Arc<AtomicBool>` in the
-    /// application, hand a clone to the display, and pass the same
-    /// `Arc` here so the server's per-connection PDU handler writes to
-    /// the same instance the backend reads.
-    ///
-    /// When this is not called, the server allocates its own internal
-    /// flag (still readable via [`RdpServer::display_suppressed_handle`])
-    /// — useful when the backend can call `display_suppressed_handle()`
-    /// after construction to obtain a handle, rather than sharing one in.
-    pub fn with_display_suppressed_handle(mut self, handle: Arc<AtomicBool>) -> Self {
-        self.state.display_suppressed = Some(handle);
         self
     }
 
@@ -389,11 +410,26 @@ impl RdpServerBuilder<BuilderDone> {
         self
     }
 
+    /// (macrdp) Adopt a multi-monitor client's layout: with
+    /// [`with_honor_client_desktop_size`](Self::with_honor_client_desktop_size)
+    /// also set, a client that sends two or more monitors gets a desktop the
+    /// size of their bounding box and a Monitor Layout PDU listing them, and
+    /// the size maximum applies to each monitor. The adopted layout is reported
+    /// in [`ConnectionInfo::monitor_layout`](crate::ConnectionInfo::monitor_layout).
+    /// Off by default; the display handler must then serve every monitor.
+    pub fn with_honor_client_monitor_layout(mut self, on: bool) -> Self {
+        self.state.honor_client_monitor_layout = on;
+        self
+    }
+
     /// Choose what [`RdpServer::run`] does with a second connection that
     /// arrives while a session is already being served: leave it in the backlog
-    /// ([`ConnectionPolicy::Queue`], the default), close it immediately
+    /// ([`ConnectionPolicy::Queue`]), close it immediately
     /// ([`ConnectionPolicy::Reject`]), or let a fully-authenticated newcomer
     /// take the session over ([`ConnectionPolicy::Preempt`]).
+    ///
+    /// The default follows the security mode already chosen on this builder;
+    /// see [`ConnectionPolicy::default_for`].
     ///
     /// `Preempt`'s takeover is only authentication-gated under
     /// [`RdpServerSecurity::Hybrid`]; see [`ConnectionPolicy::Preempt`] for the
@@ -405,71 +441,28 @@ impl RdpServerBuilder<BuilderDone> {
         self
     }
 
-    /// Set a credential validator for TLS-mode connections.
+    /// Set a credential validator for accepted client credentials.
     ///
-    /// When set, credentials received from the client during
-    /// `SecureSettingsExchange` (`ClientInfoPdu`) are passed to this
-    /// validator before the session is established. Rejection or a backend
-    /// error closes the connection. Pass `None` (the default) to skip
-    /// validation entirely.
+    /// When set, credentials surfaced by the acceptor are passed to this
+    /// validator before the session is established, together with their
+    /// origin. This includes `SecureSettingsExchange` (`ClientInfoPdu`)
+    /// credentials and, when available, CredSSP/Hybrid delegated credentials.
+    /// Rejection or a backend error closes the connection. Pass `None` (the
+    /// default) to skip validation entirely.
     ///
     /// A valid Server Auto-Reconnect Cookie bypasses this validator. Applications
     /// that must validate every connection should leave automatic reconnection
     /// disabled.
-    ///
-    /// Not used for CredSSP/Hybrid connections (those use pre-loaded
-    /// credentials for NTLM challenge-response).
     pub fn with_credential_validator(mut self, validator: Option<Arc<dyn CredentialValidator>>) -> Self {
         self.state.credential_validator = validator;
         self
     }
 
-    /// Inject a shared NetworkAutoDetect RTT handle (milliseconds, `u32::MAX`
-    /// until the first measurement). The server writes the latest measured RTT
-    /// to the same instance the backend reads. When not called, the server
-    /// allocates its own (still readable via
-    /// [`RdpServer::autodetect_rtt_handle`]). The value stays `u32::MAX` unless
-    /// auto-detect is enabled via [`RdpServer::enable_autodetect`].
-    pub fn with_autodetect_rtt_handle(mut self, handle: Arc<AtomicU32>) -> Self {
-        self.state.autodetect_rtt = Some(handle);
-        self
-    }
-
-    /// Inject a shared session-lifetime baseline RTT handle (milliseconds,
-    /// `u32::MAX` until the first measurement; see
-    /// [`RdpServer::autodetect_baseline_rtt_handle`] for what distinguishes
-    /// this from [`Self::with_autodetect_rtt_handle`]). The server writes the
-    /// latest baseline to the same instance the backend reads. When not
-    /// called, the server allocates its own (still readable via
-    /// [`RdpServer::autodetect_baseline_rtt_handle`]). The value stays
-    /// `u32::MAX` unless auto-detect is enabled via
-    /// [`RdpServer::enable_autodetect`].
-    pub fn with_autodetect_baseline_rtt_handle(mut self, handle: Arc<AtomicU32>) -> Self {
-        self.state.autodetect_baseline_rtt = Some(handle);
-        self
-    }
-
-    /// Inject a shared NetworkAutoDetect bandwidth handle (kilobits per
-    /// second, `u32::MAX` until the first measurement completes). The server
-    /// writes the latest measured bandwidth to the same instance the backend
-    /// reads. When not called, the server allocates its own (still readable
-    /// via [`RdpServer::autodetect_bandwidth_handle`]). The value stays
-    /// `u32::MAX` unless auto-detect is enabled via
-    /// [`RdpServer::enable_autodetect`].
-    pub fn with_autodetect_bandwidth_handle(mut self, handle: Arc<AtomicU32>) -> Self {
-        self.state.autodetect_bandwidth = Some(handle);
-        self
-    }
-
-    /// Inject a shared handle that increments every time a Bandwidth Measure
-    /// transaction completes, whether or not it produced a usable figure.
-    /// Pairs with [`Self::with_autodetect_bandwidth_handle`]: the bandwidth
-    /// figure alone repeats too often to tell a fresh measurement window
-    /// apart from a stale one. When not called, the server allocates its own
-    /// (still readable via
-    /// [`RdpServer::autodetect_bandwidth_generation_handle`]).
-    pub fn with_autodetect_bandwidth_generation_handle(mut self, handle: Arc<AtomicU32>) -> Self {
-        self.state.autodetect_bandwidth_generation = Some(handle);
+    /// Set a binder that replaces display/input handlers after credentials are accepted.
+    ///
+    /// With a binder the server sends no auto-reconnect cookie; see [`RdpServer::set_connection_binder`].
+    pub fn with_connection_binder(mut self, binder: Option<Arc<dyn ConnectionBinder>>) -> Self {
+        self.state.connection_binder = binder;
         self
     }
 
@@ -483,11 +476,43 @@ impl RdpServerBuilder<BuilderDone> {
     /// security, which provides the all-zero client random required for Enhanced
     /// RDP Security. `None` (the default) sends no cookie.
     ///
+    /// With [`Self::with_auto_reconnect_on_request`] the cookie is sent only on
+    /// request, and the server regenerates it when the embedder vouches for a
+    /// connection instead of on every connect.
+    ///
     /// See [`RdpServer::set_auto_reconnect_cookie`] for post-construction
     /// configuration and [`RdpServer::auto_reconnect_cookie_handle`] for
     /// updates while the server is running.
+    ///
+    /// A server with a connection binder sends no cookie, because it refuses every auto-reconnect attempt; see
+    /// [`RdpServer::set_connection_binder`].
     pub fn with_auto_reconnect_cookie(mut self, cookie: Option<ServerAutoReconnect>) -> Self {
         self.state.auto_reconnect_cookie = cookie;
+        self
+    }
+
+    /// Send the cookie only on request instead of at activation.
+    ///
+    /// A server with a connection binder sends no cookie and refuses auto-reconnect, so this has no effect there.
+    /// See [`RdpServer::set_auto_reconnect_on_request`].
+    pub fn with_auto_reconnect_on_request(mut self, on_request: bool) -> Self {
+        self.state.auto_reconnect_on_request = on_request;
+        self
+    }
+
+    /// Tell the client of its user's logon only on request instead of at activation.
+    ///
+    /// See [`RdpServer::set_logon_notification_on_request`].
+    pub fn with_logon_notification_on_request(mut self, on_request: bool) -> Self {
+        self.state.logon_notification_on_request = on_request;
+        self
+    }
+
+    /// Let the client's core Frame Acknowledge capability cap the EGFX frame
+    /// window. Off by default. See [`RdpServer::set_egfx_core_frame_ack_limit`].
+    #[cfg(feature = "egfx")]
+    pub fn with_egfx_core_frame_ack_limit(mut self, enabled: bool) -> Self {
+        self.state.egfx_core_frame_ack_limit = enabled;
         self
     }
 
@@ -551,22 +576,86 @@ impl RdpServerBuilder<BuilderDone> {
         self
     }
 
+    /// Bounds the messages a client sends on each static channel whose processor sets no limit of its own.
+    ///
+    /// A message over `max_message_size`, declared or received, ends the session, as any static channel error does;
+    /// see [`StaticChannelSet::set_max_message_size`](ironrdp_svc::StaticChannelSet::set_max_message_size).
+    /// The limit must be at least the largest legitimate message of every attached static channel.
+    /// A client sends whole clipboard content as one message, so content larger than the limit ends the session.
+    /// A drive read response is as large as the read the server application requests.
+    /// The DRDYNVC static channel is bounded at [`Self::with_max_dynamic_channel_message_size`] plus
+    /// [`MAX_CHANNEL_CHUNK_LENGTH`](ironrdp_svc::MAX_CHANNEL_CHUNK_LENGTH) when that is set, and at this limit
+    /// otherwise, which must then be at least 1,600 bytes, the largest DRDYNVC PDU a client following MS-RDPEDYC sends
+    /// ([2.2.3.1] DVC Data First PDU (`DYNVC_DATA_FIRST`), [2.2.3.2] DVC Data PDU (`DYNVC_DATA`)).
+    /// [`Self::build`] logs a warning when it is not.
+    /// This limit does not bound dynamic channel messages, which a client splits into such PDUs.
+    ///
+    /// Unset by default: such messages are bounded only by their declared length, up to 4 GiB.
+    ///
+    /// [2.2.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/69377767-56a6-4ab8-996b-7758676e9261
+    /// [2.2.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/15b59886-db44-47f1-8da3-47c8fcd82803
+    pub fn with_max_static_channel_message_size(mut self, max_message_size: usize) -> Self {
+        self.state.max_static_channel_message_size = Some(max_message_size);
+        self
+    }
+
+    /// Bounds the messages a client sends on each dynamic channel whose processor sets no limit of its own.
+    ///
+    /// A message over `max_message_size`, declared or received, closes its channel, and the session goes on without
+    /// that channel; see [`DrdynvcServer::with_max_message_size`](ironrdp_dvc::DrdynvcServer::with_max_message_size).
+    /// The limit must be at least the largest legitimate message of every attached dynamic channel: a full EGFX cache
+    /// import offer ([2.2.2.16] RDPGFX_CACHE_IMPORT_OFFER_PDU) is 65,542 bytes, and USB and audio input messages grow
+    /// with the transfers and formats in use.
+    /// A single DRDYNVC PDU larger than the limit plus
+    /// [`MAX_CHANNEL_CHUNK_LENGTH`](ironrdp_svc::MAX_CHANNEL_CHUNK_LENGTH) ends the session instead; a client following
+    /// MS-RDPEDYC never sends one, since its PDUs are at most 1,600 bytes ([2.2.3.1] DVC Data First PDU
+    /// (`DYNVC_DATA_FIRST`), [2.2.3.2] DVC Data PDU (`DYNVC_DATA`)).
+    ///
+    /// Unset by default: such messages are bounded only by their declared length, up to 4 GiB.
+    ///
+    /// [2.2.2.16]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/890f0077-dedb-4b22-8b20-ea69b9cfcacd
+    /// [2.2.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/69377767-56a6-4ab8-996b-7758676e9261
+    /// [2.2.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/15b59886-db44-47f1-8da3-47c8fcd82803
+    pub fn with_max_dynamic_channel_message_size(mut self, max_message_size: usize) -> Self {
+        self.state.max_dynamic_channel_message_size = Some(max_message_size);
+        self
+    }
+
     pub fn build(self) -> RdpServer {
+        // The size of the largest DRDYNVC PDUs a client following MS-RDPEDYC sends.
+        // These are 2.2.3.1 DVC Data First PDU (DYNVC_DATA_FIRST) and 2.2.3.2 DVC Data PDU (DYNVC_DATA).
+        const MAX_DRDYNVC_PDU_SIZE: usize = 1600;
+
+        if let Some(max_message_size) = self.state.max_static_channel_message_size
+            && self.state.max_dynamic_channel_message_size.is_none()
+            && max_message_size < MAX_DRDYNVC_PDU_SIZE
+        {
+            warn!(
+                max_message_size,
+                "Static channel message limit is below a full DRDYNVC PDU, which can end a conforming client's session"
+            );
+        }
+
         let mut server = RdpServer::new(
             RdpServerOptions {
                 addr: self.state.addr,
                 security: self.state.security,
                 codecs: self.state.codecs,
                 max_request_size: self.state.max_request_size,
+                remote_app: self.state.remote_app,
                 honor_client_desktop_size: self.state.honor_client_desktop_size,
+                honor_client_monitor_layout: self.state.honor_client_monitor_layout,
                 connection_policy: self.state.connection_policy,
                 remotefx_quant: self.state.remotefx_quant,
                 remotefx_entropy_coder: self.state.remotefx_entropy_coder,
                 udp_bind_addr: self.state.udp_bind_addr,
+                max_static_channel_message_size: self.state.max_static_channel_message_size,
+                max_dynamic_channel_message_size: self.state.max_dynamic_channel_message_size,
             },
             self.state.handler,
             self.state.display,
             self.state.static_channel_factories,
+            self.state.dynamic_channel_factories,
             self.state.sound_factory,
             self.state.cliprdr_factory,
             self.state.rdpei_factory,
@@ -575,16 +664,17 @@ impl RdpServerBuilder<BuilderDone> {
             self.state.connection_handler,
             #[cfg(feature = "egfx")]
             self.state.gfx_factory,
-            self.state.display_suppressed,
             #[cfg(feature = "usb")]
             self.state.usb_factory,
-            self.state.autodetect_rtt,
-            self.state.autodetect_baseline_rtt,
-            self.state.autodetect_bandwidth,
-            self.state.autodetect_bandwidth_generation,
         );
         server.set_credential_validator(self.state.credential_validator);
         server.set_auto_reconnect_cookie(self.state.auto_reconnect_cookie);
+        server.set_auto_reconnect_on_request(self.state.auto_reconnect_on_request);
+        server.set_logon_notification_on_request(self.state.logon_notification_on_request);
+        #[cfg(feature = "egfx")]
+        server.set_egfx_core_frame_ack_limit(self.state.egfx_core_frame_ack_limit);
+        server.set_connection_binder(self.state.connection_binder);
+        // (macrdp 2, 11)
         server.install_macrdp_channels(self.state.macrdp_channels);
         server
     }
@@ -615,7 +705,7 @@ impl RdpServerDisplay for NoopDisplay {
         DesktopSize { width: 0, height: 0 }
     }
 
-    async fn updates(&mut self) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+    async fn updates(&mut self, _: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
         Ok(Box::new(NoopDisplayUpdates {}))
     }
 }

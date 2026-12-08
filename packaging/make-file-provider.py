@@ -38,8 +38,10 @@ def build(destination, sdk, identity, prefix):
         '-emit-executable', '-Xlinker', '-e', '-Xlinker', '_NSExtensionMain',
         core, local, ROOT/'native/file-provider/Provider.swift', '-o', provider)
     count = git_value('rev-list', '--count', 'HEAD')
+    version = re.search(r'^version = "([^"]+)"', (ROOT/'Cargo.toml').read_text(), re.M)[1]
     base = dict(CFBundleVersion=count if count.isdigit() else '1',
-                CFBundleShortVersionString=re.search(r'^version = "([^"]+)"', (ROOT/'Cargo.toml').read_text(), re.M)[1], LSMinimumSystemVersion='15.0',
+                CFBundleShortVersionString=version.removesuffix('-dev'), LSMinimumSystemVersion='15.0',
+                MacrdpReleaseVersion=version,
                 MacrdpSourceCommit=git_value('rev-parse', 'HEAD'),
                 NSAppTransportSecurity=dict(NSAllowsLocalNetworking=True))
     plist(app/'Contents/Info.plist', dict(base, CFBundleIdentifier=prefix+'.macrdp.files',

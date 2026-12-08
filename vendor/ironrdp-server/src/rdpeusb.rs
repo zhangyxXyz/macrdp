@@ -18,23 +18,23 @@
 //! **Per-device channel (Phase 3.1a).** Each `ADD_VIRTUAL_CHANNEL` asks the server
 //! to open a *new* `URBDRC` DVC for that device. The main [`UrbdrcServer`] can't
 //! reach [`DrdynvcServer`](ironrdp_dvc::DrdynvcServer) from inside `process()`, so
-//! it signals the server event loop via [`ServerEvent::Urbdrc`]; the loop calls
-//! `DrdynvcServer::create_channel` with a [`UrbdrcDeviceProcessor`]. That device
+//! it asks the server event loop with upstream's [`ServerEvent::CreateDynamicChannel`];
+//! the loop creates the channel with a [`UrbdrcDeviceProcessor`]. That device
 //! processor sends its own `RIMCALL_RELEASE` on open (FreeRDP's `INIT_CHANNEL_OUT`
 //! barrier), which makes the client send `ADD_DEVICE` — the real device
 //! descriptors — on the per-device channel. Transfers (`UsbHandle`/router + the
 //! IOUSBHost bridge) are Phase 3.1b.
 
 use core::fmt;
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::{Context as _, Result};
 use ironrdp_core::{Encode, EncodeResult, ReadCursor, WriteCursor, decode, impl_as_any};
 use ironrdp_dvc::{DvcEncode, DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_pdu::PduResult;
-use ironrdp_rdpeusb::pdu::caps::{Capability, RimExchangeCapabilityRequest};
+use ironrdp_rdpeusb::pdu::caps::{Capability, RimExchangeCapabilityRequest, RimExchangeCapabilityResponse};
 use ironrdp_rdpeusb::pdu::completion::ts_urb_result::{Raw, TsUrbSelectConfigResult, UsbdPipeType};
 use ironrdp_rdpeusb::pdu::header::{FunctionId, InterfaceId, SharedMsgHeader};
 use ironrdp_rdpeusb::pdu::iface_manipulation::InterfaceRelease;
@@ -80,13 +80,11 @@ const USBD_SHORT_TRANSFER_OK: u32 = 0x2;
 /// predates the upstream `CHANNEL_NAME` const, so it's spelled out here).
 pub const URBDRC_CHANNEL_NAME: &str = "URBDRC";
 
-/// Server-loop actions requested by the `URBDRC` processor / [`UsbHandle`] that
-/// they can't perform themselves (they need `&mut DrdynvcServer`, which only the
-/// event loop holds). Delivered via [`ServerEvent::Urbdrc`].
+/// Server-loop actions requested by a [`UsbHandle`] that it can't perform
+/// itself (they need `&mut DrdynvcServer`, which only the event loop holds).
+/// Delivered via [`ServerEvent::Urbdrc`]. A per-device channel is opened with
+/// upstream's [`ServerEvent::CreateDynamicChannel`] instead.
 pub enum UrbdrcServerMessage {
-    /// The client announced a device (`ADD_VIRTUAL_CHANNEL`) and wants a fresh
-    /// per-device `URBDRC` DVC. The loop opens one with a [`UrbdrcDeviceProcessor`].
-    OpenDeviceChannel,
     /// Ship DVC messages (a transfer request originated by a [`UsbHandle`]) on an
     /// already-open per-device channel. The loop DVC-frames them and writes them.
     SendMessages { channel_id: u32, messages: Vec<DvcMessage> },
@@ -96,7 +94,6 @@ impl fmt::Debug for UrbdrcServerMessage {
     // Manual: `DvcMessage` (a boxed encoder) isn't `Debug`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::OpenDeviceChannel => write!(f, "OpenDeviceChannel"),
             Self::SendMessages { channel_id, messages } => f
                 .debug_struct("SendMessages")
                 .field("channel_id", channel_id)
@@ -216,7 +213,7 @@ impl DeviceDescriptor {
 /// TS_URB result payload, which a typed request like SelectConfiguration
 /// re-decodes for its pipe handles). `hresult` is the client's NTSTATUS-ish code.
 #[derive(Default)]
-pub struct UrbReply {
+pub(crate) struct UrbReply {
     pub output_buffer: Vec<u8>,
     pub urb_result: Vec<u8>,
     pub hresult: u32,
@@ -227,7 +224,7 @@ pub struct UrbReply {
 /// clonable (shared inner); the request id doubles as the TS_URB `RequestId`
 /// (31-bit — the counter is masked to fit).
 #[derive(Clone, Default)]
-pub struct UsbRouter {
+pub(crate) struct UsbRouter {
     inner: Arc<UsbRouterInner>,
 }
 
@@ -238,7 +235,7 @@ struct UsbRouterInner {
 }
 
 impl UsbRouter {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
@@ -246,13 +243,23 @@ impl UsbRouter {
     fn register(&self) -> (u32, oneshot::Receiver<UrbReply>) {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed) & 0x7FFF_FFFF;
         let (tx, rx) = oneshot::channel();
-        self.inner.pending.lock().unwrap().insert(id, tx);
+        self.inner
+            .pending
+            .lock()
+            .expect("URBDRC router lock poisoned")
+            .insert(id, tx);
         (id, rx)
     }
 
     /// Deliver a completion to the matching waiter (dropped if none).
     fn deliver(&self, req_id: u32, reply: UrbReply) {
-        if let Some(tx) = self.inner.pending.lock().unwrap().remove(&req_id) {
+        if let Some(tx) = self
+            .inner
+            .pending
+            .lock()
+            .expect("URBDRC router lock poisoned")
+            .remove(&req_id)
+        {
             let _ = tx.send(reply);
         } else {
             debug!(req_id, "URBDRC: URB completion with no waiter (dropped)");
@@ -868,7 +875,7 @@ fn parse_configuration(buf: &[u8]) -> Result<(UsbConfigDesc, Vec<TsUsbdInterface
     let mut in_alt0 = false;
     let mut i = 9usize;
     while i + 2 <= buf.len() {
-        let len = buf[i] as usize;
+        let len = usize::from(buf[i]);
         let dtype = buf[i + 1];
         if len == 0 || i + len > buf.len() {
             break;
@@ -1010,6 +1017,9 @@ pub struct UrbdrcServer {
     /// Per-connection count of device channels we've asked the loop to open, so a
     /// client that spams `ADD_VIRTUAL_CHANNEL` can't grow the DVC slab unbounded.
     device_channels_opened: u32,
+    /// The presenting side, handed to each device processor. Set from
+    /// [`UrbdrcServerFactory::device_callback`] when the channel is attached.
+    device_cb: Option<UsbDeviceCallback>,
 }
 
 impl UrbdrcServer {
@@ -1018,6 +1028,7 @@ impl UrbdrcServer {
             next_msg_id: 1,
             sender: None,
             device_channels_opened: 0,
+            device_cb: None,
         }
     }
 
@@ -1028,7 +1039,14 @@ impl UrbdrcServer {
             next_msg_id: 1,
             sender,
             device_channels_opened: 0,
+            device_cb: None,
         }
+    }
+
+    /// Sets the presenting side the device processors hand their [`UsbHandle`] to.
+    pub(crate) fn with_device_callback(mut self, device_cb: Option<UsbDeviceCallback>) -> Self {
+        self.device_cb = device_cb;
+        self
     }
 
     fn take_msg_id(&mut self) -> u32 {
@@ -1055,7 +1073,7 @@ impl DvcProcessor for UrbdrcServer {
         // Kick off the capability exchange (MS-RDPEUSB §3.3.5.1): the server sends
         // RIM_EXCHANGE_CAPABILITY_REQUEST first; the client replies, then (after the
         // CHANNEL_CREATED + RIMCALL_RELEASE barrier) announces its devices.
-        info!(channel_id, "URBDRC DVC opened — sending capability request");
+        info!(channel_id, "URBDRC DVC opened \u{2014} sending capability request");
         let req = RimExchangeCapabilityRequest {
             msg_id: self.take_msg_id(),
             capability: Capability::RimCapabilityVersion01,
@@ -1079,7 +1097,7 @@ impl DvcProcessor for UrbdrcServer {
                 info!(
                     channel_id,
                     result = format_args!("{:#010x}", resp.result),
-                    "URBDRC capability response received — client accepted the exchange"
+                    "URBDRC capability response received \u{2014} client accepted the exchange"
                 );
                 // MS-RDPEUSB 3.3.5.1: after the capability exchange the server sends
                 // CHANNEL_CREATED. This is the message that makes the client ANNOUNCE
@@ -1111,7 +1129,7 @@ impl DvcProcessor for UrbdrcServer {
                 info!(
                     channel_id,
                     msg_id = add.msg_id,
-                    "URBDRC ADD_VIRTUAL_CHANNEL — requesting a per-device channel"
+                    "URBDRC ADD_VIRTUAL_CHANNEL \u{2014} requesting a per-device channel"
                 );
                 if self.device_channels_opened >= MAX_DEVICE_CHANNELS {
                     warn!(
@@ -1120,10 +1138,11 @@ impl DvcProcessor for UrbdrcServer {
                         "URBDRC: per-connection device-channel cap reached, ignoring ADD_VIRTUAL_CHANNEL"
                     );
                 } else if let Some(sender) = self.sender.clone() {
-                    if sender
-                        .send(ServerEvent::Urbdrc(UrbdrcServerMessage::OpenDeviceChannel))
-                        .is_err()
-                    {
+                    let device_sender = sender.clone();
+                    let device_cb = self.device_cb.clone();
+                    let build: Box<dyn FnOnce(u32) -> Box<dyn DvcServerProcessor> + Send> =
+                        Box::new(move |_channel_id| Box::new(UrbdrcDeviceProcessor::new(device_sender, device_cb)));
+                    if sender.send(ServerEvent::CreateDynamicChannel(build)).is_err() {
                         warn!(channel_id, "URBDRC: server event loop gone, cannot open device channel");
                     } else {
                         self.device_channels_opened = self.device_channels_opened.saturating_add(1);
@@ -1131,7 +1150,7 @@ impl DvcProcessor for UrbdrcServer {
                 } else {
                     debug!(
                         channel_id,
-                        "URBDRC observe-only (no sender) — not opening a device channel"
+                        "URBDRC observe-only (no sender) \u{2014} not opening a device channel"
                     );
                 }
             }
@@ -1158,7 +1177,7 @@ impl DvcServerProcessor for UrbdrcServer {}
 /// [`UsbRouter`], and tolerates anything else. It does NOT itself decide what to
 /// do with the device — that (fetch descriptors, drive the macOS UserHCI
 /// controller) lives in macrdp's `MacUsb`, on the other side of the callback.
-pub struct UrbdrcDeviceProcessor {
+pub(crate) struct UrbdrcDeviceProcessor {
     /// Connection event sender, used to build [`UsbHandle`]s that ship transfers.
     sender: mpsc::UnboundedSender<ServerEvent>,
     /// Shared with every [`UsbHandle`] we build — completions route back through it.
@@ -1179,7 +1198,7 @@ pub struct UrbdrcDeviceProcessor {
 }
 
 impl UrbdrcDeviceProcessor {
-    pub fn new(sender: mpsc::UnboundedSender<ServerEvent>, device_cb: Option<UsbDeviceCallback>) -> Self {
+    pub(crate) fn new(sender: mpsc::UnboundedSender<ServerEvent>, device_cb: Option<UsbDeviceCallback>) -> Self {
         Self {
             sender,
             router: UsbRouter::new(),
@@ -1215,6 +1234,23 @@ impl UrbdrcDeviceProcessor {
 
 impl_as_any!(UrbdrcDeviceProcessor);
 
+impl UrbdrcDeviceProcessor {
+    /// The per-channel capability exchange is done: advance to CHANNEL_CREATED,
+    /// exactly as the main channel does (see `start`).
+    fn per_device_caps_done(&mut self, channel_id: u32, resp: &RimExchangeCapabilityResponse) -> Vec<DvcMessage> {
+        info!(
+            channel_id,
+            result = format_args!("{:#010x}", resp.result),
+            "URBDRC per-device capability response \u{2014} sending CHANNEL_CREATED"
+        );
+        let created = ChannelCreated {
+            msg_id: self.take_msg_id(),
+            direction: Direction::ToClient,
+        };
+        vec![dvc_msg(UrbdrcServerDevicePdu::ChanCreated(created))]
+    }
+}
+
 impl DvcProcessor for UrbdrcDeviceProcessor {
     fn channel_name(&self) -> &str {
         URBDRC_CHANNEL_NAME
@@ -1234,7 +1270,7 @@ impl DvcProcessor for UrbdrcDeviceProcessor {
         // ADD_DEVICE (the real descriptors).
         info!(
             channel_id,
-            "URBDRC device channel opened — sending capability request (per-channel handshake)"
+            "URBDRC device channel opened \u{2014} sending capability request (per-channel handshake)"
         );
         let req = RimExchangeCapabilityRequest {
             msg_id: self.take_msg_id(),
@@ -1262,9 +1298,17 @@ impl DvcProcessor for UrbdrcDeviceProcessor {
                 debug!(channel_id, direction = ?cc.direction, "URBDRC per-device CHANNEL_CREATED reply");
                 info!(
                     channel_id,
-                    "URBDRC per-device handshake complete — sending RIMCALL_RELEASE for ADD_DEVICE"
+                    "URBDRC per-device handshake complete \u{2014} sending RIMCALL_RELEASE for ADD_DEVICE"
                 );
                 return Ok(vec![rimcall_release(self.take_msg_id())]);
+            }
+            Ok(UrbdrcClientDevicePdu::Caps(resp)) => {
+                // (macrdp 16) The per-channel capability response. Since the
+                // 79e763a0 rebase the DEVICE set decodes it too (it used to fail
+                // here and reach the CONTROL fallback below); unhandled, the
+                // per-device handshake stalled and mstsc never sent ADD_DEVICE
+                // (live 2026-11-25, v0.10.10/v0.11.x).
+                return Ok(self.per_device_caps_done(channel_id, &resp));
             }
             Ok(UrbdrcClientDevicePdu::AddDev(dev)) => {
                 info!(
@@ -1273,7 +1317,7 @@ impl DvcProcessor for UrbdrcDeviceProcessor {
                     device_instance_id = %dev.device_instance_id,
                     usb_version = ?dev.usb_device_caps.supported_usb_ver,
                     speed = ?dev.usb_device_caps.device_speed,
-                    "URBDRC ADD_DEVICE — real device descriptors received (GO)"
+                    "URBDRC ADD_DEVICE \u{2014} real device descriptors received (GO)"
                 );
                 if !self.announced {
                     self.announced = true;
@@ -1321,7 +1365,7 @@ impl DvcProcessor for UrbdrcDeviceProcessor {
                 // header-peeked decode error.)
                 debug!(
                     channel_id,
-                    "URBDRC RIMCALL_RELEASE (per-request callback release) — ignored"
+                    "URBDRC RIMCALL_RELEASE (per-request callback release) \u{2014} ignored"
                 );
             }
             Ok(_) => {
@@ -1333,18 +1377,7 @@ impl DvcProcessor for UrbdrcDeviceProcessor {
                 // an error, so the per-device handshake completes on mstsc.
                 match decode::<UrbdrcClientControlPdu>(payload) {
                     Ok(UrbdrcClientControlPdu::Caps(resp)) => {
-                        // Per-channel capability exchange done — advance to CHANNEL_CREATED,
-                        // exactly as the main channel does (see `start`).
-                        info!(
-                            channel_id,
-                            result = format_args!("{:#010x}", resp.result),
-                            "URBDRC per-device capability response — sending CHANNEL_CREATED"
-                        );
-                        let created = ChannelCreated {
-                            msg_id: self.take_msg_id(),
-                            direction: Direction::ToClient,
-                        };
-                        return Ok(vec![dvc_msg(UrbdrcServerDevicePdu::ChanCreated(created))]);
+                        return Ok(self.per_device_caps_done(channel_id, &resp));
                     }
                     _ if peek_function_id(payload) == Some(FunctionId::ADD_DEVICE) => {
                         // The device IS being announced — decode only stumbled on the body
@@ -1353,7 +1386,7 @@ impl DvcProcessor for UrbdrcDeviceProcessor {
                         warn!(
                             channel_id,
                             error = %dev_err,
-                            "URBDRC ADD_DEVICE received — real device announced (GO); caps body not fully parsed"
+                            "URBDRC ADD_DEVICE received \u{2014} real device announced (GO); caps body not fully parsed"
                         );
                     }
                     _ => {
@@ -1376,7 +1409,7 @@ impl DvcProcessor for UrbdrcDeviceProcessor {
         // after resetting behind a flaky hub.)
         info!(
             channel_id,
-            "URBDRC per-device channel closed by the client (device unplugged/reset) — releasing the presenting side"
+            "URBDRC per-device channel closed by the client (device unplugged/reset) \u{2014} releasing the presenting side"
         );
         self.alive.send_replace(true);
     }
@@ -1398,5 +1431,287 @@ pub trait UrbdrcServerFactory: ServerEventSender + Send {
     /// is announced but nothing drives it. macrdp's `MacUsb` returns `Some`.
     fn device_callback(&self) -> Option<UsbDeviceCallback> {
         None
+    }
+}
+
+/// Attaches macrdp's main `URBDRC` processor to each connection through upstream's
+/// [`DynamicChannelFactory`](crate::server::DynamicChannelFactory) extension point.
+/// `RdpServer::install_macrdp_channels` builds it from the factory given to
+/// `with_urbdrc_factory`, after upstream's own channels.
+pub(crate) struct UrbdrcChannelFactory {
+    factory: Box<dyn UrbdrcServerFactory>,
+}
+
+impl UrbdrcChannelFactory {
+    pub(crate) fn new(factory: Box<dyn UrbdrcServerFactory>) -> Self {
+        Self { factory }
+    }
+}
+
+impl crate::server::DynamicChannelFactory for UrbdrcChannelFactory {
+    fn attach(&self, channels: ironrdp_dvc::DrdynvcServer) -> ironrdp_dvc::DrdynvcServer {
+        channels.with_dynamic_channel(
+            self.factory
+                .build_processor()
+                .with_device_callback(self.factory.device_callback()),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironrdp_core::encode_vec;
+    use ironrdp_rdpeusb::pdu::completion::UrbCompletionNoData;
+    use ironrdp_rdpeusb::pdu::completion::ts_urb_result::{
+        TsUrbResult, TsUrbResultHeader, TsUrbResultPayload, TsUsbdInterfaceInfoResult,
+    };
+    use ironrdp_rdpeusb::pdu::sink::AddVirtualChannel;
+
+    use super::*;
+
+    fn completion_no_data(payload: Option<TsUrbResultPayload>) -> Vec<u8> {
+        encode_vec(&UrbCompletionNoData {
+            msg_id: 3,
+            completion_iface: InterfaceId::try_from(5).unwrap(),
+            req_id: RequestIdTransferInOut::try_from(7).unwrap(),
+            ts_urb_result: TsUrbResult {
+                header: TsUrbResultHeader { usbd_status: 0 },
+                payload,
+            },
+            hresult: 0,
+            output_buffer_size: 0,
+        })
+        .unwrap()
+    }
+
+    /// The client's side of a per-device channel, in order, as mstsc sends it.
+    fn client_caps_response() -> Vec<u8> {
+        encode_vec(&RimExchangeCapabilityResponse {
+            msg_id: 0,
+            capability: Capability::RimCapabilityVersion01,
+            result: 0,
+        })
+        .unwrap()
+    }
+
+    fn client_channel_created() -> Vec<u8> {
+        encode_vec(&ChannelCreated {
+            msg_id: 1,
+            direction: Direction::ToServer,
+        })
+        .unwrap()
+    }
+
+    fn client_add_device() -> Vec<u8> {
+        use ironrdp_rdpeusb::pdu::sink::{
+            AddDevice, DeviceSpeed, NoAckIsochWriteJitterBufSizeInMs, SupportedUsbVer, UsbBusIfaceVer, UsbDeviceCaps,
+            UsbdiVer,
+        };
+        use ironrdp_str::prefixed::Cch32String;
+        encode_vec(&AddDevice {
+            msg_id: 2,
+            usb_device: InterfaceId::try_from(0x100).unwrap(),
+            device_instance_id: Cch32String::new("USB\\VID_045E&PID_0B12\\TEST"),
+            hw_ids: None,
+            compat_ids: None,
+            container_id: Cch32String::new("{00000000-0000-0000-0000-000000000000}"),
+            usb_device_caps: UsbDeviceCaps {
+                usb_bus_iface_ver: UsbBusIfaceVer::V2,
+                usbdi_ver: UsbdiVer::V0X600,
+                supported_usb_ver: SupportedUsbVer::USB_20,
+                device_speed: DeviceSpeed::HIGH_SPEED,
+                no_ack_isoch_write_jitter_buf_size: NoAckIsochWriteJitterBufSizeInMs::try_from(0).unwrap(),
+            },
+        })
+        .unwrap()
+    }
+
+    /// The one server PDU a step answers with, decoded.
+    fn only_reply(out: Vec<DvcMessage>) -> UrbdrcServerDevicePdu {
+        assert_eq!(out.len(), 1, "expected exactly one reply");
+        let bytes = encode_vec(out[0].as_ref()).unwrap();
+        decode::<UrbdrcServerDevicePdu>(&bytes).expect("the reply decodes as a server device PDU")
+    }
+
+    #[test]
+    fn the_per_device_handshake_reaches_the_presenting_side() {
+        // The whole per-device handshake, as mstsc drives it: the server's
+        // capability request, the client's response, CHANNEL_CREATED both ways,
+        // RIMCALL_RELEASE, then ADD_DEVICE handed to the presenting side. A
+        // decoder change in any step (the 79e763a0 rebase broke the second)
+        // stops the device here instead of in a live session.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let presented = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&presented);
+        let callback: UsbDeviceCallback = Arc::new(move |_handle| {
+            seen.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        });
+        let mut device = UrbdrcDeviceProcessor::new(tx, Some(callback));
+
+        let start = device.start(8).unwrap();
+        assert_eq!(start.len(), 1, "start sends the capability request");
+
+        assert!(matches!(
+            only_reply(device.process(8, &client_caps_response()).unwrap()),
+            UrbdrcServerDevicePdu::ChanCreated(_)
+        ));
+        assert!(matches!(
+            only_reply(device.process(8, &client_channel_created()).unwrap()),
+            UrbdrcServerDevicePdu::IfaceRelease(_)
+        ));
+        assert!(device.process(8, &client_add_device()).unwrap().is_empty());
+        assert_eq!(presented.load(core::sync::atomic::Ordering::SeqCst), 1);
+
+        // A repeated announcement on the same channel isn't presented twice.
+        device.process(8, &client_add_device()).unwrap();
+        assert_eq!(presented.load(core::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_device_channel_answers_the_capability_response_with_channel_created() {
+        // mstsc's capability response on a per-device channel decodes in the
+        // DEVICE set since the 79e763a0 rebase; it must still advance the
+        // handshake, or the client never announces the device.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut device = UrbdrcDeviceProcessor::new(tx, None);
+        let resp = encode_vec(&RimExchangeCapabilityResponse {
+            msg_id: 0,
+            capability: Capability::RimCapabilityVersion01,
+            result: 0,
+        })
+        .unwrap();
+        let out = device.process(8, &resp).unwrap();
+        assert_eq!(out.len(), 1);
+        let bytes = encode_vec(out[0].as_ref()).unwrap();
+        assert!(
+            matches!(
+                decode::<UrbdrcServerDevicePdu>(&bytes),
+                Ok(UrbdrcServerDevicePdu::ChanCreated(_))
+            ),
+            "expected CHANNEL_CREATED"
+        );
+    }
+
+    #[test]
+    fn the_select_configuration_result_is_read_from_upstream_s_encoding() {
+        let result = TsUrbSelectConfigResult {
+            config_handle: 0x1234_5678,
+            interface: vec![TsUsbdInterfaceInfoResult {
+                interface_number: 0,
+                alternate_setting: 0,
+                class: 8,
+                sub_class: 6,
+                protocol: 0x50,
+                interface_handle: 0xAABB_CCDD,
+                pipes: Vec::new(),
+            }],
+        };
+        let payload = completion_no_data(Some(TsUrbResultPayload::SelectConfig(result.clone())));
+        // Upstream's decode validates the layout first, as in `process`.
+        assert!(matches!(
+            decode::<UrbdrcClientDevicePdu<Raw>>(&payload),
+            Ok(UrbdrcClientDevicePdu::UrbCompNoData(_))
+        ));
+        let bytes = urb_completion_no_data_result(&payload);
+        let decoded = TsUrbSelectConfigResult::decode(&mut ReadCursor::new(&bytes)).unwrap();
+        assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn a_header_only_result_has_no_payload_bytes() {
+        let payload = completion_no_data(None);
+        assert!(urb_completion_no_data_result(&payload).is_empty());
+        assert!(urb_completion_no_data_result(&payload[..10]).is_empty());
+    }
+
+    fn add_virtual_channel(msg_id: u32) -> Vec<u8> {
+        encode_vec(&AddVirtualChannel { msg_id }).unwrap()
+    }
+
+    #[test]
+    fn a_device_announcement_asks_upstream_for_a_device_channel() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let announced = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&announced);
+        let cb: UsbDeviceCallback = Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut server = UrbdrcServer::with_sender(Some(sender)).with_device_callback(Some(cb));
+
+        assert!(server.process(1, &add_virtual_channel(1)).unwrap().is_empty());
+        let Ok(ServerEvent::CreateDynamicChannel(build)) = receiver.try_recv() else {
+            panic!("expected a CreateDynamicChannel event");
+        };
+        let processor = build(9);
+        assert_eq!(processor.channel_name(), URBDRC_CHANNEL_NAME);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_device_announced_on_the_main_channel_reaches_the_presenting_side() {
+        // The whole chain: the main channel's own handshake, the client's
+        // ADD_VIRTUAL_CHANNEL, and the per-device channel the server opens for
+        // it, through its handshake to the presenting side.
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let presented = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&presented);
+        let cb: UsbDeviceCallback = Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut server = UrbdrcServer::with_sender(Some(sender)).with_device_callback(Some(cb));
+
+        assert_eq!(
+            server.start(6).unwrap().len(),
+            1,
+            "the main channel's capability request"
+        );
+        assert_eq!(
+            server.process(6, &client_caps_response()).unwrap().len(),
+            1,
+            "CHANNEL_CREATED after the capability response"
+        );
+        assert_eq!(
+            server.process(6, &client_channel_created()).unwrap().len(),
+            1,
+            "RIMCALL_RELEASE after CHANNEL_CREATED"
+        );
+
+        server.process(6, &add_virtual_channel(3)).unwrap();
+        let Ok(ServerEvent::CreateDynamicChannel(build)) = receiver.try_recv() else {
+            panic!("expected a CreateDynamicChannel event");
+        };
+        let mut device = build(8);
+        assert_eq!(device.start(8).unwrap().len(), 1);
+        assert!(matches!(
+            only_reply(device.process(8, &client_caps_response()).unwrap()),
+            UrbdrcServerDevicePdu::ChanCreated(_)
+        ));
+        assert!(matches!(
+            only_reply(device.process(8, &client_channel_created()).unwrap()),
+            UrbdrcServerDevicePdu::IfaceRelease(_)
+        ));
+        device.process(8, &client_add_device()).unwrap();
+        assert_eq!(presented.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn device_channels_stop_at_the_per_connection_cap() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let mut server = UrbdrcServer::with_sender(Some(sender));
+        for msg_id in 0..MAX_DEVICE_CHANNELS + 3 {
+            server.process(1, &add_virtual_channel(msg_id)).unwrap();
+        }
+        let mut requested = 0;
+        while let Ok(event) = receiver.try_recv() {
+            assert!(matches!(event, ServerEvent::CreateDynamicChannel(_)));
+            requested += 1;
+        }
+        assert_eq!(requested, MAX_DEVICE_CHANNELS);
+    }
+
+    #[test]
+    fn without_a_sender_the_processor_only_observes() {
+        let mut server = UrbdrcServer::new();
+        assert!(server.process(1, &add_virtual_channel(1)).unwrap().is_empty());
     }
 }

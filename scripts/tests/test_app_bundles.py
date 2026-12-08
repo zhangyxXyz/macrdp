@@ -25,7 +25,7 @@ class AppBundleTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        (self.root / 'Cargo.toml').write_text('version = "0.10.6"\n')
+        (self.root / 'Cargo.toml').write_text('version = "0.10.6-dev"\n')
         for relative in bundles.REQUIRED:
             path = self.root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -43,10 +43,10 @@ class AppBundleTests(unittest.TestCase):
         self.run_patch.start()
         self.addCleanup(self.run_patch.stop)
 
-    def write_info(self, relative, executable, sha=SHA, version='0.10.6'):
+    def write_info(self, relative, executable, sha=SHA, version='0.10.6', release='0.10.6-dev'):
         path = self.root / relative / 'Contents/Info.plist'
         path.write_bytes(plistlib.dumps(dict(CFBundleExecutable=executable,
-            CFBundleShortVersionString=version, MacrdpSourceCommit=sha)))
+            CFBundleShortVersionString=version, MacrdpReleaseVersion=release, MacrdpSourceCommit=sha)))
 
     def run_command(self, command, **kwargs):
         self.commands.append(command)
@@ -54,6 +54,8 @@ class AppBundleTests(unittest.TestCase):
             result = self.head
         elif command[:2] == ['/usr/bin/lipo', '-archs']:
             result = self.architectures.get(command[-1], 'arm64')
+        elif command[:3] == ['/usr/bin/codesign', '--verify', '--strict']:
+            result = ''
         elif command[:4] == ['/usr/bin/codesign', '--verify', '--deep', '--strict']:
             if self.bad_signature:
                 raise subprocess.CalledProcessError(1, command)
@@ -61,6 +63,16 @@ class AppBundleTests(unittest.TestCase):
         else:
             self.fail(f'unexpected command or attempted application execution: {command}')
         return subprocess.CompletedProcess(command, 0, result, '')
+
+    def test_distribution_requires_the_team_on_every_macho(self):
+        with self.assertRaisesRegex(ValueError, 'signing team'):
+            bundles.verify(self.root, SHA, 'TEAM" or true')
+        result = bundles.verify(self.root, SHA, 'ABC1234567')
+        signed = [c for c in self.commands if '--all-architectures' in c]
+        self.assertEqual(len(signed), len(result['macho_files']))
+        for command in signed:
+            self.assertIn('1.2.840.113635.100.6.1.13', command[-2])
+            self.assertIn('subject.OU] = "ABC1234567"', command[-2])
 
     def test_all_components_and_extra_macho_verified_without_running_apps(self):
         extra = self.root / 'macrdp.app/Contents/Resources/extra.dylib'
@@ -116,6 +128,16 @@ class AppBundleTests(unittest.TestCase):
         self.write_info('macrdp.app', 'macrdp', version='0.10.5')
         with self.assertRaisesRegex(ValueError, 'version mismatch'):
             bundles.verify(self.root, SHA)
+
+    def test_every_bundle_must_match_the_full_dev_version_and_numeric_short_version(self):
+        self.assertEqual(bundles.verify(self.root, SHA)['version'], '0.10.6-dev')
+        for relative, executable in bundles.SOURCE_BUNDLES.items():
+            for changes in ({'release': '0.10.6'}, {'version': '0.10.6-dev'}):
+                with self.subTest(relative=relative, changes=changes):
+                    self.write_info(relative, executable, **changes)
+                    with self.assertRaisesRegex(ValueError, 'version mismatch'):
+                        bundles.verify(self.root, SHA)
+                    self.write_info(relative, executable)
 
     def test_signature_failure_is_never_ignored(self):
         self.bad_signature = True

@@ -34,7 +34,8 @@ if name == 'cargo':
     binary(directory/'release'/('libifd_macrdp.dylib' if '--manifest-path' in args else 'macrdp'), target)
 elif name == 'swift':
     target = value('--triple', 'native')
-    directory = pathlib.Path(value('--scratch-path'))/target/'release'
+    # Only SwiftPM knows its final bin path; don't let a guessed path pass.
+    directory = pathlib.Path(value('--scratch-path'))/'fixture build products'/target/'release'
     if '--show-bin-path' in args:
         print(directory)
     else:
@@ -55,14 +56,17 @@ class PackagingTargetTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         for directory in ['packaging', 'gui', 'ifd-handler', 'tools', 'target/install']:
             (self.root/directory).mkdir(parents=True, exist_ok=True)
-        for script in ['packaging/make-app.sh', 'gui/make-tray-app.sh']:
+        for script in ['packaging/make-app.sh', 'gui/make-tray-app.sh',
+                       'packaging/make-camera-extension.sh', 'packaging/camera-Info.plist',
+                       'packaging/camera-extension.entitlements', 'packaging/macrdp-controller.entitlements']:
             shutil.copy2(ROOT/script, self.root/script)
         (self.root/'Cargo.toml').write_text('version = "0.10.6"\n')
         for name in ['Info.plist', 'ifd-Info.plist']:
-            (self.root/'packaging'/name).write_bytes(plistlib.dumps({'CFBundleIdentifier': '__BUNDLE_ID__'}))
+            shutil.copy2(ROOT/'packaging'/name, self.root/'packaging'/name)
         for name in ['make-audio-plugin.sh', 'install-ifd-handler.sh', 'select-usb-trigger.sh', 'install-audio-plugin.sh']:
             path = self.root/'packaging'/name
-            path.write_text('#!/bin/bash\nexit 0\n')
+            path.write_text('#!/bin/bash\nmkdir -p "$OUT_DIR/macrdp-mic.driver"\n'
+                            if name == 'make-audio-plugin.sh' else '#!/bin/bash\nexit 0\n')
             path.chmod(0o755)
         (self.root/'packaging/make-file-provider.py').write_text('# intentionally no real extension build\n')
         for name in ['cargo', 'swift', 'codesign', 'git']:
@@ -99,6 +103,22 @@ class PackagingTargetTests(unittest.TestCase):
             info = plistlib.loads((bundle/'Contents/Info.plist').read_bytes())
             self.assertEqual(info['MacrdpSourceCommit'], SOURCE_SHA)
 
+    def test_dev_version_is_preserved_outside_numeric_apple_keys(self):
+        (self.root/'Cargo.toml').write_text('version = "0.18.0-dev"\n')
+        self.env.update(CAMERA_EXTENSION='1', CAMERA_EXT_BUILD='123456')
+        self.run_script('packaging/make-app.sh')
+        self.run_script('gui/make-tray-app.sh')
+        server = self.root/'target/macrdp.app'
+        controller = self.root/'target/macrdpController.app'
+        camera, = (controller/'Contents/Library/SystemExtensions').glob('*.systemextension')
+        for bundle in [server, controller, server/'Contents/Resources/ifd-macrdp.bundle', camera]:
+            with self.subTest(bundle=bundle):
+                info = plistlib.loads((bundle/'Contents/Info.plist').read_bytes())
+                self.assertEqual(info['CFBundleShortVersionString'], '0.18.0')
+                self.assertEqual(info['CFBundleVersion'], '123456' if bundle == camera else '0.18.0')
+                if bundle in (server, controller):
+                    self.assertEqual(info['MacrdpReleaseVersion'], '0.18.0-dev')
+
     def test_native_default_preserves_native_builds_and_seals_source_commit(self):
         self.run_script('packaging/make-app.sh')
         self.run_script('gui/make-tray-app.sh')
@@ -129,6 +149,44 @@ class PackagingTargetTests(unittest.TestCase):
                 else:
                     self.assertEqual(args[:-1], builds[product])
         self.assertEqual(set(builds), {'macrdphud', 'macrdpshield', 'macrdptray'})
+
+    def test_controller_identity_and_server_label_can_be_configured_independently(self):
+        for server_prefix, controller_prefix in [(None, 'org.camera'), ('net.custom', 'org.camera'),
+                                                  ('net.custom', None), (None, None)]:
+            with self.subTest(server=server_prefix, controller=controller_prefix):
+                for key, value in [('BUNDLE_PREFIX', server_prefix), ('CONTROLLER_BUNDLE_PREFIX', controller_prefix)]:
+                    if value is None:
+                        self.env.pop(key, None)
+                    else:
+                        self.env[key] = value
+                self.run_script('gui/make-tray-app.sh')
+                controller = self.root/'target/install/macrdpController.app'
+                info = plistlib.loads((controller/'Contents/Info.plist').read_bytes())
+                server_id = (server_prefix or 'com.clintcan') + '.macrdp'
+                controller_id = (controller_prefix or server_prefix or 'com.clintcan') + '.macrdp.controller'
+                self.assertEqual(info['CFBundleIdentifier'], controller_id)
+                self.assertEqual(info['MacrdpServerLaunchAgentLabel'], server_id)
+
+    def test_camera_bundle_uses_controller_identity_and_cross_compiled_product(self):
+        self.env.update(CAMERA_EXTENSION='1', MACRDP_TARGET=ARM_TARGET,
+                        SWIFT_SDK='/fixture SDK/MacOSX.sdk', TEAM_ID='TESTTEAM01',
+                        CONTROLLER_BUNDLE_PREFIX='org.camera')
+        self.run_script('gui/make-tray-app.sh')
+        controller = self.root/'target/install/macrdpController.app'
+        camera_id = 'org.camera.macrdp.controller.camera'
+        camera = controller/'Contents/Library/SystemExtensions'/(camera_id+'.systemextension')
+        info = plistlib.loads((camera/'Contents/Info.plist').read_bytes())
+        self.assertEqual(info['CFBundleIdentifier'], camera_id)
+        self.assertEqual(info['CMIOExtension']['CMIOExtensionMachServiceName'], 'TESTTEAM01.org.camera.macrdp')
+        self.assertEqual((camera/'Contents/MacOS/macrdpcamera').read_text(), SWIFT_TARGET)
+        self.assertTrue((controller/'Contents/Resources/macrdp-mic.driver').is_dir())
+        self.assertTrue((controller/'Contents/Resources/install-audio-plugin.sh').is_file())
+        calls = [args for tool, args in self.calls() if tool == 'swift' and 'macrdpcamera' in args]
+        self.assertEqual(len(calls), 2)
+        build, lookup = calls
+        self.assertEqual(build[build.index('--sdk')+1], self.env['SWIFT_SDK'])
+        self.assertEqual(build[build.index('--triple')+1], SWIFT_TARGET)
+        self.assertEqual(lookup, [*build, '--show-bin-path'])
 
     def test_skip_build_reuses_target_outputs_even_when_native_outputs_exist(self):
         self.run_script('packaging/make-app.sh')

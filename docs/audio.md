@@ -11,20 +11,32 @@ The capture loop also **self-heals a dead SCK audio stream**: over a long sessio
 
 **Mute on minimize** (default-on, opt out with `--no-mute-on-minimize`). When the client minimizes its window it sends the standard `SuppressOutput { None }` PDU; the server stops emitting both EGFX video frames and RDPSND waves until the client refocuses (`RefreshRectangle` / `SuppressOutput { Some(rect) }`). Without this, mstsc accumulates a backlog of video frames + audio waves during a long minimize that has to chew through on refocus, producing several seconds of input lockout, audio drift, and a video catch-up storm. With it, you get a brief audio gap on refocus and audio + video resume in sync. Both gates are debounced (1 s) so transient `SuppressOutput` flaps mstsc emits under wire pressure (e.g., during a heavy local `cargo build`) don't oscillate the mute and cause stutter. Pass `--no-mute-on-minimize` if you specifically want audio to keep playing while the client window is minimized — accepting that audio will drift by however long was spent minimized.
 
+## Remote-only playback
+
+Enable **Media → Remote-only playback** or `AUDIO_REMOTE_ONLY=1` to hear Mac
+audio only on the client while capturing. This experimental option uses a
+private Core Audio tap on macOS 14.2 or newer and requires system audio
+recording permission. It preserves the system volume and default output.
+Disconnecting releases the tap. Minimizing may pause playback.
+
 ## Microphone redirection (experimental)
 
 The other direction: **the client's microphone becomes a real input device on
-the Mac**, "macrdp Microphone", which Zoom, FaceTime, QuickTime and Teams can
+the Mac**, named **Remote Microphone** by default, which Zoom, FaceTime, QuickTime and Teams can
 record from. Off by default; turn it on with `--enable-microphone-redirection`
 (config `ENABLE_MICROPHONE_REDIRECTION=1`, or the controller's Settings →
-Redirection → Microphone toggle).
+Media → Microphone toggle).
 
 **Setup, once:** install the "macrdp Microphone" driver from the menu-bar
-controller — Settings → Redirection → Microphone → **Install macrdp
+controller — Settings → Media → Microphone → **Install macrdp
 Microphone…**. It asks for an administrator password and restarts Core Audio,
 which briefly interrupts sound. The same place shows when a newer macrdp bundles
 a newer driver (**Update…**) and removes it (**Remove…**). Without a controller,
 run `/Applications/macrdp.app/Contents/Resources/install-audio-plugin.sh`.
+
+In **Media** you can set **Microphone name** and click **Save name** without
+restarting the server or reinstalling the driver. Reopen clients that cache
+device names. **Reset to default** restores **Remote Microphone**.
 
 **On the client:** mstsc → Local Resources → Remote audio → Settings →
 **Record from this computer**, set before connecting. FreeRDP: `/microphone`.

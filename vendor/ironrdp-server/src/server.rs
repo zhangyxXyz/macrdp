@@ -1,23 +1,27 @@
 use core::cell::RefCell;
 use core::fmt;
 use core::net::{IpAddr, SocketAddr};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[cfg(feature = "egfx")]
+use core::num::NonZeroU32;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 #[cfg(feature = "usb")]
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::Instant;
 
-use ironrdp_acceptor::{Acceptor, AcceptorResult, BeginResult, DesktopSize};
+use ironrdp_acceptor::{
+    Acceptor, AcceptorResult, BeginResult, ConnectionSetupHandler, ConnectorError, ConnectorErrorExt as _,
+    CredentialOrigin, CredsspBackend, DesktopSize, ReceivedCredentials,
+};
 use ironrdp_async::Framed;
 use ironrdp_cliprdr::CliprdrServer;
 use ironrdp_cliprdr::backend::ClipboardMessage;
-use ironrdp_core::{decode, encode_vec, impl_as_any};
+use ironrdp_core::{Encode as _, WriteBuf, decode, encode_vec, impl_as_any};
 use ironrdp_displaycontrol::pdu::{DisplayControlCapabilities, DisplayControlMonitorLayout};
-use ironrdp_displaycontrol::server::{DisplayControlHandler, DisplayControlServer};
+use ironrdp_displaycontrol::server::DisplayControlServer;
 use ironrdp_dvc as dvc;
 #[cfg(feature = "usb")]
 use ironrdp_dvc::DynamicChannelId;
@@ -25,6 +29,8 @@ use ironrdp_error::ResultExt as _;
 #[cfg(feature = "usb")]
 use ironrdp_pdu::PduError;
 use ironrdp_pdu::codecs::rfx::Quant;
+use ironrdp_pdu::fast_path::UpdateCode;
+use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_pdu::input::InputEventPdu;
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent};
 use ironrdp_pdu::mcs::{SendDataIndication, SendDataRequest};
@@ -35,6 +41,8 @@ use ironrdp_pdu::rdp::capability_sets::{
 pub use ironrdp_pdu::rdp::client_info::Credentials;
 use ironrdp_pdu::rdp::headers::{ServerDeactivateAll, ShareControlPdu};
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode, ServerSetErrorInfoPdu};
+use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
+use ironrdp_pdu::window::{WindowOrderBody, WindowingOrder};
 use ironrdp_pdu::x224::X224;
 use ironrdp_pdu::{Action, PduResult, decode_err, mcs, nego, rdp};
 use ironrdp_rdpdr as rdpdr;
@@ -45,7 +53,7 @@ use ironrdp_tokio::{FramedRead, FramedWrite, TokioFramed, split_tokio_framed, un
 use rand::RngCore as _;
 use rdpdr::server::{RdpdrServer, RdpdrServerMessage};
 use rdpeai::server::{RdpeaiServer, RdpeaiServerMessage};
-use rdpsnd::server::{RdpsndServer, RdpsndServerMessage};
+use rdpsnd::server::{RdpsndDvcServer, RdpsndServer, RdpsndServerMessage, RdpsndTransport};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -53,16 +61,16 @@ use tokio::task;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, trace, warn};
 
-use crate::autodetect::{AutoDetectManager, AutoDetectOutcome, RttSnapshot};
+use crate::autodetect::{AutoDetectHandles, AutoDetectManager, AutoDetectOutcome};
 use crate::clipboard::CliprdrServerFactory;
-use crate::display::{DisplayUpdate, RdpServerDisplay};
+use crate::display::{DisplayContext, DisplayUpdate, RdpServerDisplay, RdpServerDisplayUpdates};
 use crate::echo::{EchoDvcBridge, EchoServerHandle, EchoServerMessage, build_echo_request};
-use crate::encoder::{RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs};
+use crate::encoder::{MAX_FASTPATH_UPDATE_SIZE, RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs, UpdateFragmenter};
 use crate::error::{ServerError, ServerErrorExt as _, ServerErrorKind, ServerResult};
 #[cfg(feature = "egfx")]
-use crate::gfx::{EgfxServerMessage, GfxServerFactory};
-use crate::handler::RdpServerInputHandler;
-use crate::heartbeat::HeartbeatConfig;
+use crate::gfx::{EgfxServerMessage, GfxContext, GfxServerFactory, GfxServerHandle};
+use crate::handler::{KeyboardEvent, MouseEvent, RdpServerInputHandler};
+use crate::heartbeat::{HeartbeatConfig, HeartbeatGate};
 use crate::multitransport;
 use crate::rdpeai::RdpeaiServerFactory;
 use crate::rdpei::RdpeiServerFactory;
@@ -75,9 +83,86 @@ use crate::{RdpdrServerFactory, SoundServerFactory, builder, capabilities};
 #[cfg(feature = "usb")]
 use ironrdp_rdpeusb::{InterfaceAlloc, server::UrbdrcControlServer, server::UrbdrcDeviceServer};
 
+// (macrdp) macrdp's additions, kept out of this file. A child module, so it
+// reaches `RdpServer`'s private fields without widening them.
+#[path = "macrdp.rs"]
+mod macrdp;
+pub(crate) use macrdp::MacrdpChannelFactories;
+
 /// TCP listen backlog size for the RDP server socket.
 const LISTENER_BACKLOG: u32 = 1024;
+
+/// How long [`RdpServer::run`]'s TCP source waits after a failed accept before
+/// it reports the failure, so a persistent one (no file descriptors left) is not
+/// retried in a tight loop.
+const TCP_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+#[cfg(feature = "egfx")]
+fn client_core_frame_ack_limit(capabilities: &[CapabilitySet]) -> Option<NonZeroU32> {
+    capabilities.iter().find_map(|capability| match capability {
+        CapabilitySet::FrameAcknowledge(capability) => NonZeroU32::new(capability.max_unacknowledged_frame_count),
+        _ => None,
+    })
+}
+
+/// The Fast-Path Update size the client can reassemble, capped by the server's own.
+///
+/// A client's [MaxRequestSize] is the size of its reassembly buffer, which caps the largest
+/// fragmented Fast-Path Update it can take. A client that sends no Multifragment Update
+/// Capability Set, or a zero size, leaves the server's in place.
+///
+/// Neither value is taken below one Fast-Path fragment: an update that size is sent
+/// unfragmented and never reaches the reassembly buffer, and a smaller value would only make
+/// the encoder cut every frame into tiny tiles, or refuse every update at zero.
+///
+/// [MaxRequestSize]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/01717954-716a-424d-af35-28fb2b86df89
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+fn client_max_request_size(server_max_request_size: u32, capabilities: &[CapabilitySet]) -> u32 {
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "try_from is not const; the assertion fails the build if the fragment size outgrows a u32"
+    )]
+    const ONE_FRAGMENT: u32 = {
+        assert!(MAX_FASTPATH_UPDATE_SIZE <= u32::MAX as usize);
+        MAX_FASTPATH_UPDATE_SIZE as u32
+    };
+
+    let server_max_request_size = server_max_request_size.max(ONE_FRAGMENT);
+    capabilities
+        .iter()
+        .find_map(|capability| match capability {
+            CapabilitySet::MultiFragmentUpdate(capability) if capability.max_request_size != 0 => {
+                Some(capability.max_request_size)
+            }
+            _ => None,
+        })
+        .map_or(server_max_request_size, |client| {
+            client.max(ONE_FRAGMENT).min(server_max_request_size)
+        })
+}
+
 const AUTO_RECONNECT_COOKIE_UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// How often the server drives [`CliprdrServer::drive_timeouts`].
+///
+/// The clipboard channel tracks clipboard-data locks, in-flight file contents
+/// requests and locked file list snapshots against wall-clock deadlines, but it
+/// has no timer of its own: the docs on `drive_timeouts` require the embedder to
+/// call it periodically. `ironrdp-client` and `ironrdp-web` already do; without
+/// this the server role never sends `Unlock` PDUs, never expires locks and never
+/// answers abandoned file contents requests.
+///
+/// Two of those sweeps reach the backend with no PDU from the peer behind them:
+/// a file contents request left pending past the transfer timeout is answered
+/// with a synthetic error through [`on_file_contents_response`], and a locked
+/// file list snapshot left inactive for that same window is dropped with
+/// [`on_unlock`]. Both already run for the client and web roles; a server
+/// backend starts seeing them once this timer does.
+///
+/// [`on_file_contents_response`]: ironrdp_cliprdr::backend::CliprdrBackend::on_file_contents_response
+/// [`on_unlock`]: ironrdp_cliprdr::backend::CliprdrBackend::on_unlock
+const CLIPRDR_DRIVE_TIMEOUTS_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How long a single [`ironrdp_acceptor::accept_finalize`] pass may take before
 /// the connection is dropped.
@@ -97,34 +182,36 @@ const AUTO_RECONNECT_COOKIE_UPDATE_INTERVAL: Duration = Duration::from_secs(60 *
 /// reconnects (immediately, if it holds an auto-reconnect cookie).
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// (macrdp 32) Budget for the serving path's pre-finalize phase in
-/// `run_connection`: X.224 negotiation, the TLS handshake and CredSSP.
+/// Upper bound on negotiating and authenticating a connection: X.224
+/// negotiation, the TLS handshake and CredSSP, everything before
+/// `accept_finalize`.
 ///
-/// All three read from a peer that has not authenticated yet, so without a
-/// bound a client that connects, sends a Connection Request and goes silent
-/// holds the serving connection forever (clintcan/macrdp#186). The candidate
-/// path has the same three legs, bounded by [`CANDIDATE_NEGOTIATION_TIMEOUT`],
-/// and finalize is bounded by [`FINALIZE_TIMEOUT`]; this closes the last one.
+/// Every step reads from a peer that has not authenticated yet, so without a
+/// bound a client that connects and goes silent holds the connection forever.
+/// Under [`ConnectionPolicy::Queue`] that blocks every later client too.
 ///
-/// Much longer than the candidate budget on purpose: some clients (Windows App
-/// for macOS) prompt for the password in the middle of this phase, so a person
-/// typing is inside it. Measured accept-to-authentication: 7-11 s with that
-/// prompt, 12.5 s for CredSSP over a cellular link. A false timeout drops the
-/// connection, and the client can simply connect again.
-const SERVE_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(60);
+/// Generous on purpose: some clients prompt for the password in the middle of
+/// this phase, so a person typing is inside it (7-11 s measured with Windows
+/// App for macOS), and CredSSP over a slow mobile link has taken 12.5 s. A
+/// certificate warning does not hold the phase open: mstsc and Windows App
+/// close their connection within about 20 s of showing one and reconnect once
+/// the user answers. Preemption candidates keep their own shorter budget,
+/// [`CANDIDATE_NEGOTIATION_TIMEOUT`].
+///
+/// The budget also covers the server's own work in this phase, including a
+/// configured credential validator, so a validator that hangs is cut off here
+/// too.
+///
+/// `tests/server/negotiation_timeout.rs` in `ironrdp-testsuite-core` pins this
+/// value; change both together.
+const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Monotonic milliseconds since first use, for feeding the auto-detect state machine.
 ///
 /// The clock lives here, in the I/O driver, rather than inside [`AutoDetectManager`]:
 /// the state machine takes timestamps as arguments so it stays free of ambient time.
 /// Only differences are meaningful, so the epoch is arbitrary.
-// (macrdp divergence 12) macrdp's UDP multitransport, as a child module so it can
-// extend `RdpServer`; this file only carries the hook calls.
-#[cfg(feature = "multitransport")]
-#[path = "mt/session.rs"]
-mod mt_session;
-
-pub(crate) fn monotonic_now_ms() -> u64 {
+fn monotonic_now_ms() -> u64 {
     static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
     u64::try_from(EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -137,30 +224,91 @@ pub(crate) fn monotonic_now_ms() -> u64 {
 pub enum PostConnectionAction {
     /// Continue accepting new connections.
     Continue,
-    /// Stop the accept loop and return from [`RdpServer::run`].
+    /// Stop the accept loop and return from [`RdpServer::run`] or [`RdpServer::serve`].
     Stop,
 }
 
 /// Per-connection metadata captured during connection setup, made available to
 /// [`ConnectionHandler::on_connection_info`] once the connection is established.
 ///
-/// These are GCC Client Core Data fields (MS-RDPBCGR 2.2.1.3.2) that the acceptor
-/// captures but has no use for itself; embedders that want to act on them (for
-/// example, selecting a server-side keyboard layout matching the client) can do
-/// so here without reaching into the acceptor's internals.
+/// This metadata includes fields from the [Info Packet (TS_INFO_PACKET), section 2.2.1.11.1.1],
+/// [Client Core Data (TS_UD_CS_CORE), section 2.2.1.3.2],
+/// [Extended Info Packet (TS_EXTENDED_INFO_PACKET), section 2.2.1.11.1.1.1],
+/// and [Client Monitor Data (TS_UD_CS_MONITOR), section 2.2.1.3.6].
+///
+/// [Info Packet (TS_INFO_PACKET), section 2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+/// [Client Core Data (TS_UD_CS_CORE), section 2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
+/// [Extended Info Packet (TS_EXTENDED_INFO_PACKET), section 2.2.1.11.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/05ada9e4-a468-494b-8694-eb806a0ecc89
+/// [Client Monitor Data (TS_UD_CS_MONITOR), section 2.2.1.3.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a8029f8e-01e1-4f19-af67-bcad5bdef624
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ConnectionInfo {
+    /// See [`ironrdp_acceptor::AcceptorResult::client_name`].
+    pub client_name: String,
+    /// See [`ironrdp_acceptor::AcceptorResult::client_version`].
+    pub client_version: ironrdp_pdu::gcc::RdpVersion,
+    /// See [`ironrdp_acceptor::AcceptorResult::client_build`].
+    pub client_build: u32,
+    /// The General Capability Set the client sent in its Confirm Active PDU
+    /// (MS-RDPBCGR 2.2.7.1.1): its platform (`major_platform_type`,
+    /// `minor_platform_type`), protocol version and extra flags. `None` if the
+    /// client sent none. Like the fields above, informational: a client can
+    /// claim any platform.
+    pub client_general_capabilities: Option<rdp::capability_sets::General>,
     /// See [`ironrdp_acceptor::AcceptorResult::keyboard_layout`].
     pub keyboard_layout: u32,
     /// See [`ironrdp_acceptor::AcceptorResult::keyboard_type`].
     pub keyboard_type: ironrdp_pdu::gcc::KeyboardType,
+    /// See [`ironrdp_acceptor::AcceptorResult::keyboard_subtype`].
+    pub keyboard_subtype: u32,
+    /// See [`ironrdp_acceptor::AcceptorResult::keyboard_functional_keys_count`].
+    pub keyboard_functional_keys_count: u32,
     /// See [`ironrdp_acceptor::AcceptorResult::ime_file_name`].
     pub ime_file_name: String,
     /// See [`ironrdp_acceptor::AcceptorResult::desktop_scale_factor`].
     pub desktop_scale_factor: Option<u32>,
     /// See [`ironrdp_acceptor::AcceptorResult::device_scale_factor`].
     pub device_scale_factor: Option<u32>,
+    /// See [`ironrdp_acceptor::AcceptorResult::performance_flags`].
+    pub performance_flags: rdp::client_info::PerformanceFlags,
+    /// See [`ironrdp_acceptor::AcceptorResult::timezone_info`].
+    pub timezone_info: Option<rdp::client_info::TimezoneInfo>,
+    /// The client came back with an auto-reconnect cookie the server
+    /// verified, in place of its credentials.
+    pub auto_reconnect: bool,
+    /// See [`ironrdp_acceptor::AcceptorResult::client_monitors`]. Taken from the
+    /// GCC Client Monitor Data (MS-RDPBCGR 2.2.1.3.6), not Client Core Data, and
+    /// empty when the client sent none. It doesn't change the Monitor Layout PDU
+    /// the acceptor sends, which still describes one monitor.
+    pub client_monitors: Vec<ironrdp_pdu::gcc::Monitor>,
+    /// (macrdp) See [`ironrdp_acceptor::AcceptorResult::monitor_layout`]: the
+    /// client's multi-monitor layout when the session adopted it (with
+    /// [`RdpServerBuilder::with_honor_client_monitor_layout`](crate::RdpServerBuilder::with_honor_client_monitor_layout)),
+    /// in the client's coordinates. The desktop is then the monitors' bounding box.
+    pub monitor_layout: Option<Vec<ironrdp_pdu::gcc::Monitor>>,
+    /// See [`ironrdp_acceptor::AcceptorResult::routing_token`].
+    pub routing_token: Option<String>,
+    /// The session the client asked to reconnect to in its GCC Client Cluster Data (MS-RDPBCGR 2.2.1.3.5), as a
+    /// client redirected by a Server Redirection PDU does.
+    pub redirected_session_id: Option<u32>,
+    /// See [`ironrdp_acceptor::AcceptorResult::password_cookie`].
+    pub password_cookie: Option<rdp::client_info::PasswordCookie>,
+    /// See [`ironrdp_acceptor::AcceptorResult::client_info_flags`].
+    /// The server itself doesn't start the rdpsnd channel when they ask for no audio redirection; the rest, such as
+    /// whether to offer a microphone, is the embedder's to act on.
+    pub client_info_flags: rdp::client_info::ClientInfoFlags,
+    /// See [`ironrdp_acceptor::AcceptorResult::alternate_shell`].
+    pub alternate_shell: String,
+    /// See [`ironrdp_acceptor::AcceptorResult::work_dir`].
+    pub work_dir: String,
+    /// The peer address supplied by [`IncomingConnection::peer`] is passed to connection hooks.
+    /// It is also exposed through [`ConnectionHandler::on_accept`] and [`ConnectionHandler::on_disconnected`].
+    /// Under [`ConnectionPolicy::Preempt`], `on_accept` runs for newcomers while a session is live.
+    /// Therefore, the latest `on_accept` peer is not always this connection's peer.
+    /// `None` is used when no peer is supplied, including direct-stream entry points.
+    /// Those entry points are [`RdpServer::run_connection`], [`RdpServer::run_connection_with`], and
+    /// [`RdpServer::run_connection_session`].
+    pub peer_addr: Option<SocketAddr>,
 }
 
 impl ConnectionInfo {
@@ -173,11 +321,29 @@ impl ConnectionInfo {
     /// result, e.g. `info.desktop_scale_factor = Some(200);` to exercise a 2x client.
     pub fn new(keyboard_layout: u32, keyboard_type: ironrdp_pdu::gcc::KeyboardType, ime_file_name: String) -> Self {
         Self {
+            client_name: String::new(),
+            client_version: ironrdp_pdu::gcc::RdpVersion(0),
+            client_build: 0,
+            client_general_capabilities: None,
             keyboard_layout,
             keyboard_type,
+            keyboard_subtype: 0,
+            keyboard_functional_keys_count: 0,
             ime_file_name,
             desktop_scale_factor: None,
             device_scale_factor: None,
+            performance_flags: rdp::client_info::PerformanceFlags::empty(),
+            timezone_info: None,
+            auto_reconnect: false,
+            client_monitors: Vec::new(),
+            monitor_layout: None,
+            routing_token: None,
+            redirected_session_id: None,
+            password_cookie: None,
+            client_info_flags: rdp::client_info::ClientInfoFlags::empty(),
+            alternate_shell: String::new(),
+            work_dir: String::new(),
+            peer_addr: None,
         }
     }
 }
@@ -185,22 +351,25 @@ impl ConnectionInfo {
 /// Hooks for connection lifecycle events.
 ///
 /// Implement this trait to add pre-accept filtering (rate limiting,
-/// IP allowlists), post-disconnect logic (cleanup, session validity
-/// checks, metrics), and to observe per-connection metadata once a
-/// connection is established.
+/// IP allowlists), observe client settings before capability exchange,
+/// inspect established connection metadata, and run post-disconnect logic.
 ///
 /// All methods have default implementations that accept all connections
 /// and continue unconditionally.
 ///
 /// [`Self::on_accept`] and [`Self::on_disconnected`] are called only from
-/// [`RdpServer::run`]'s own accept loop. [`Self::on_connection_info`] is
-/// called from every code path that completes connection setup, including
+/// [`RdpServer::run`]'s accept loop and from [`RdpServer::serve`], which is the
+/// same loop over an embedder's own [`ConnectionSource`]. Both take a
+/// [`SocketAddr`], so a connection whose source reports no
+/// [`peer`](IncomingConnection::peer) (a Unix socket, AF_VSOCK) is passed to
+/// neither, and under [`ConnectionPolicy::Preempt`] nothing here gates it before
+/// it may negotiate. [`Self::on_connection_info`]
+/// is called from every code path that completes connection setup, including
 /// [`RdpServer::run_connection`] and [`RdpServer::run_connection_with`], so it
-/// is the hook to use for embedders (such as those with their own
-/// multi-transport accept loop) that do not call `run`.
+/// is the hook to use for embedders that accept connections and call those
+/// directly.
 pub trait ConnectionHandler: Send {
-    /// Called only after `run` has successfully bound and started its listener.
-    /// Default no-op; embedders with their own accept loop own their readiness.
+    /// Called once the TCP listener is bound and able to accept clients.
     fn on_server_ready(&mut self) {}
 
     /// Called after `accept()` returns but before `run_connection()`.
@@ -211,16 +380,80 @@ pub trait ConnectionHandler: Send {
         true
     }
 
+    /// Observes client flags from the
+    /// [Info Packet (TS_INFO_PACKET), section 2.2.1.11.1.1] before capability exchange.
+    ///
+    /// These flags do not authenticate the client.
+    /// Return an error to stop connection setup.
+    /// A callback error closes the transport without sending an access-denied PDU.
+    ///
+    /// [Info Packet (TS_INFO_PACKET), section 2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+    fn on_client_info(&mut self, flags: rdp::client_info::ClientInfoFlags) -> ServerResult<()> {
+        let _ = flags;
+        Ok(())
+    }
+
+    /// Observes settings from the [Info Packet (TS_INFO_PACKET), section 2.2.1.11.1.1],
+    /// [Client Core Data (TS_UD_CS_CORE), section 2.2.1.3.2], and
+    /// [Extended Info Packet (TS_EXTENDED_INFO_PACKET), section 2.2.1.11.1.1.1] before capability exchange.
+    ///
+    /// `desktop_size` is the size the acceptor will offer in capability exchange.
+    /// By default, it is the display handler's initial size.
+    /// With [`RdpServerBuilder::with_honor_client_desktop_size`] enabled, a valid client request from
+    /// Client Core Data is adopted after clamping to the configured maximum.
+    /// Return an error to stop connection setup.
+    /// A callback error closes the transport without sending an access-denied PDU.
+    ///
+    /// [Info Packet (TS_INFO_PACKET), section 2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+    /// [Client Core Data (TS_UD_CS_CORE), section 2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
+    /// [Extended Info Packet (TS_EXTENDED_INFO_PACKET), section 2.2.1.11.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/05ada9e4-a468-494b-8694-eb806a0ecc89
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards Client Info and GCC/Extended Client Info settings together"
+    )]
+    fn on_client_session_config(
+        &mut self,
+        _flags: rdp::client_info::ClientInfoFlags,
+        _performance_flags: rdp::client_info::PerformanceFlags,
+        _keyboard_layout: u32,
+        _keyboard_type: ironrdp_pdu::gcc::KeyboardType,
+        _keyboard_subtype: u32,
+        _keyboard_functional_keys_count: u32,
+        _ime_file_name: &str,
+        _desktop_size: DesktopSize,
+    ) -> ServerResult<()> {
+        Ok(())
+    }
+
     /// Called once per connection, after credential and auto-reconnect
     /// validation succeed and before the session loop starts.
     fn on_connection_info(&mut self, info: &ConnectionInfo) {
         let _ = info;
     }
 
+    /// Reports effective RemoteApp capabilities after each activation, including reactivation.
+    /// `None` means the connection did not negotiate RemoteApp.
+    /// See MS-RDPERP 2.2.1.1, ["Capability Sets"].
+    ///
+    /// ["Capability Sets"]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/a399c109-e9db-4819-b2e8-89c4eb9001c0
+    fn on_remote_app_capabilities(
+        &mut self,
+        capabilities: Option<&ironrdp_acceptor::RemoteAppCapabilities>,
+    ) -> ServerResult<()> {
+        let _ = capabilities;
+        Ok(())
+    }
+
     /// Called after `run_connection()` completes (successfully or with error).
     ///
     /// `duration` is the wall-clock time the connection was active.
     /// `error` is `Some` if the connection ended with an error.
+    ///
+    /// [`RdpServer::serve`] logs such an error at INFO, whatever its cause: a
+    /// refused logon, a client that closes the connection, or a server fault.
+    /// To alert on the errors that matter to the application, inspect `error`
+    /// here. An error that does not end the connection, such as a failed
+    /// clipboard event, is logged where it occurs, at its own level.
     fn on_disconnected(
         &mut self,
         peer: SocketAddr,
@@ -231,23 +464,33 @@ pub trait ConnectionHandler: Send {
         PostConnectionAction::Continue
     }
 
-    /// (macrdp divergence 18) Called once per connection after the CredSSP/NLA
-    /// exchange resolves (only under Hybrid security), including for a preemption
-    /// candidate. `success` is whether the client's credentials validated; `reason`
-    /// is a short error description when they did not (auth did not complete:
-    /// dominated by bad credentials, but also a client abort or a mid-exchange
-    /// transport error). Default: no-op.
+    /// Called once per connection when the CredSSP (NLA) exchange ends, with whether the client
+    /// authenticated. Only under [`RdpServerSecurity::Hybrid`]: other security modes have no credential
+    /// exchange, so no verdict to report; [`Self::on_connection_info`] is the activation edge for every
+    /// mode.
+    ///
+    /// `reason` describes a failure: most often rejected credentials (including a
+    /// [`CredentialValidator`] rejection), but also a client that aborted or a transport error during the
+    /// exchange. It is a description for logs and audit records, not a stable error code.
+    ///
+    /// Unlike [`Self::on_connection_info`], this also reports failures, which is what an audit log or a
+    /// brute-force counter needs. Under [`ConnectionPolicy::Preempt`] it is also called for a candidate
+    /// authenticating while another session is live, so it does not mean the session changed hands.
+    /// It is called from the direct entry points ([`RdpServer::run_connection`] and the others) as well
+    /// as from [`RdpServer::run`] and [`RdpServer::serve`].
     fn on_authenticated(&mut self, success: bool, reason: Option<&str>) {
         let _ = (success, reason);
     }
 
-    /// (macrdp divergence 20) Called once per connection when the capability
-    /// exchange completes (not on a deactivation–reactivation), carrying the
-    /// client-fingerprint identity: the GCC Client Core Data hostname / raw RDP
-    /// version / build number plus the General-capset platform (formatted).
-    /// Informational fingerprinting: a client can claim anything. Default: no-op.
-    fn on_client_fingerprint(&mut self, client_name: &str, rdp_version: u32, client_build: u32, platform: &str) {
-        let _ = (client_name, rdp_version, client_build, platform);
+    /// [`Self::on_authenticated`] with the address of the client that authenticated or failed to, when the
+    /// transport has one. Under [`ConnectionPolicy::Preempt`] candidates negotiate concurrently with each other,
+    /// so the address from the latest [`Self::on_accept`] need not be this client's; a handler that keys state by
+    /// address (a brute-force counter) should implement this instead.
+    ///
+    /// The default calls [`Self::on_authenticated`].
+    fn on_authenticated_from(&mut self, peer: Option<SocketAddr>, success: bool, reason: Option<&str>) {
+        let _ = peer;
+        self.on_authenticated(success, reason);
     }
 }
 
@@ -300,14 +543,17 @@ impl core::error::Error for CredentialValidationError {
     }
 }
 
-/// Server-side credential validator for TLS-mode connections.
+/// Server-side credential validator for accepted client credentials.
 ///
-/// Called during connection setup when the server receives client credentials
-/// via `ClientInfoPdu`. Not used for CredSSP/Hybrid connections (those use
-/// pre-loaded credentials for NTLM challenge-response).
+/// Called during connection setup when the acceptor surfaces credentials from
+/// either `ClientInfoPdu` or CredSSP delegated TSPasswordCreds. Use the
+/// [`CredentialValidator::validate_received`] hook to distinguish unauthenticated
+/// ClientInfo credentials from CredSSP-delegated credentials authenticated by the exchange.
 ///
-/// Implement this trait to validate credentials against external systems
-/// (PAM, LDAP, database, etc.). For blocking backends, wrap the call in
+/// Implement this trait to validate or authorize credentials against external systems
+/// (PAM, LDAP, database, etc.). ClientInfo credentials require authentication;
+/// CredSSP-delegated credentials may still require server-specific authorization.
+/// For blocking backends, wrap the call in
 /// `tokio::task::spawn_blocking` to avoid stalling the async runtime.
 ///
 /// # Example
@@ -336,7 +582,7 @@ impl core::error::Error for CredentialValidationError {
 /// ```
 #[async_trait::async_trait]
 pub trait CredentialValidator: Send + Sync {
-    /// Validate credentials received from the client.
+    /// Validate or authorize credentials received from the client.
     ///
     /// Return `Ok(CredentialDecision::Accept)` to permit the connection,
     /// `Ok(CredentialDecision::Reject)` to refuse it. Return
@@ -348,6 +594,216 @@ pub trait CredentialValidator: Send + Sync {
     /// `tokio::task::spawn_blocking`, so the returned future does not stall the
     /// caller's executor. Native-async backends can simply `.await`.
     async fn validate(&self, credentials: &Credentials) -> Result<CredentialDecision, CredentialValidationError>;
+
+    /// Validate credentials with their transport/authentication provenance.
+    ///
+    /// Existing validators remain source-compatible through the default
+    /// implementation. Validators that need different ClientInfo and CredSSP
+    /// policies can override this method.
+    async fn validate_received(
+        &self,
+        credentials: &Credentials,
+        origin: CredentialOrigin,
+    ) -> Result<CredentialDecision, CredentialValidationError> {
+        let _ = origin;
+        self.validate(credentials).await
+    }
+}
+
+/// Display/input objects bound after the server authenticates a client.
+///
+/// Servers with per-user desktop/session isolation can start with placeholder
+/// display and input handlers, authenticate the client's credentials, and then
+/// replace those placeholders with handlers attached to the authenticated
+/// user's session before the RDP client loop starts.
+pub struct BoundConnection {
+    pub display: Box<dyn RdpServerDisplay>,
+    pub input: Box<dyn RdpServerInputHandler>,
+}
+
+/// Async post-auth connection binder for identity-bound display and input resources.
+///
+/// A multi-user server can keep protocol ownership inside IronRDP while keeping
+/// account authorization and session lifecycle outside the RDP state machine.
+/// It may start with placeholder handlers, authenticate or authorize the received
+/// credentials, then use this hook to start or locate the user's session and
+/// install the returned handlers before static channels, display updates, or
+/// input dispatch begin.
+///
+/// The binder runs once for the initial acceptance of a TCP connection, after
+/// the operational desktop size has been negotiated. `desktop_size` is the
+/// exact size the returned display must expose. During Deactivation-Reactivation
+/// (for example, a later client resize), the existing bound handlers remain
+/// installed and the binder is not called again.
+#[async_trait::async_trait]
+pub trait ConnectionBinder: Send + Sync {
+    async fn bind_connection(
+        &self,
+        credentials: &Credentials,
+        desktop_size: DesktopSize,
+    ) -> ServerResult<BoundConnection>;
+}
+
+struct BoundDisplaySlot {
+    default: Box<dyn RdpServerDisplay>,
+    // Async display methods lease the bound display from this slot. The lease
+    // restores it on cancellation unless a newer connection binding replaced it.
+    bound: Arc<StdMutex<BoundDisplayState>>,
+}
+
+#[derive(Default)]
+struct BoundDisplayState {
+    display: Option<Box<dyn RdpServerDisplay>>,
+    generation: Arc<()>,
+}
+
+impl BoundDisplayState {
+    fn clear(&mut self) {
+        self.display.take();
+        self.generation = Arc::new(());
+    }
+}
+
+struct BoundDisplayLease {
+    slot: Arc<StdMutex<BoundDisplayState>>,
+    display: Option<Box<dyn RdpServerDisplay>>,
+    generation: Arc<()>,
+}
+
+impl BoundDisplayLease {
+    fn take(slot: &Arc<StdMutex<BoundDisplayState>>) -> Option<Self> {
+        let mut state = slot.lock().expect("bound display lock poisoned");
+        let display = state.display.take()?;
+        Some(Self {
+            slot: Arc::clone(slot),
+            display: Some(display),
+            generation: Arc::clone(&state.generation),
+        })
+    }
+
+    fn display_mut(&mut self) -> &mut dyn RdpServerDisplay {
+        self.display
+            .as_deref_mut()
+            .expect("bound display lease always owns a display")
+    }
+}
+
+impl Drop for BoundDisplayLease {
+    fn drop(&mut self) {
+        let mut slot = self.slot.lock().expect("bound display lock poisoned");
+        if Arc::ptr_eq(&slot.generation, &self.generation) && slot.display.is_none() {
+            slot.display = self.display.take();
+        }
+    }
+}
+
+impl BoundDisplaySlot {
+    fn new(default: Box<dyn RdpServerDisplay>, bound: Arc<StdMutex<BoundDisplayState>>) -> Self {
+        Self { default, bound }
+    }
+}
+
+#[async_trait::async_trait]
+impl RdpServerDisplay for BoundDisplaySlot {
+    async fn size(&mut self) -> DesktopSize {
+        if let Some(mut lease) = BoundDisplayLease::take(&self.bound) {
+            lease.display_mut().size().await
+        } else {
+            self.default.size().await
+        }
+    }
+
+    async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
+        if let Some(mut lease) = BoundDisplayLease::take(&self.bound) {
+            lease.display_mut().request_initial_size(client_size).await
+        } else {
+            self.default.request_initial_size(client_size).await
+        }
+    }
+
+    async fn monitor_count(&mut self) -> u32 {
+        if let Some(mut lease) = BoundDisplayLease::take(&self.bound) {
+            lease.display_mut().monitor_count().await
+        } else {
+            self.default.monitor_count().await
+        }
+    }
+
+    // (macrdp 36)
+    async fn monitor_layout(&mut self) -> Option<Vec<ironrdp_pdu::gcc::Monitor>> {
+        if let Some(mut lease) = BoundDisplayLease::take(&self.bound) {
+            lease.display_mut().monitor_layout().await
+        } else {
+            self.default.monitor_layout().await
+        }
+    }
+
+    async fn offers_display_control(&mut self) -> bool {
+        if let Some(mut lease) = BoundDisplayLease::take(&self.bound) {
+            lease.display_mut().offers_display_control().await
+        } else {
+            self.default.offers_display_control().await
+        }
+    }
+
+    async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        if let Some(mut lease) = BoundDisplayLease::take(&self.bound) {
+            lease.display_mut().updates(ctx).await
+        } else {
+            self.default.updates(ctx).await
+        }
+    }
+
+    fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
+        let mut bound = self.bound.lock().expect("bound display lock poisoned");
+        if let Some(display) = bound.display.as_mut() {
+            display.request_layout(layout);
+        } else {
+            drop(bound);
+            self.default.request_layout(layout);
+        }
+    }
+}
+
+struct BoundInputSlot {
+    default: Box<dyn RdpServerInputHandler>,
+    // Kept parallel to BoundDisplaySlot. The outer tokio::Mutex around
+    // RdpServer::handler serializes access before input dispatch reaches this slot.
+    bound: Arc<StdMutex<Option<Box<dyn RdpServerInputHandler>>>>,
+}
+
+impl BoundInputSlot {
+    fn new(
+        default: Box<dyn RdpServerInputHandler>,
+        bound: Arc<StdMutex<Option<Box<dyn RdpServerInputHandler>>>>,
+    ) -> Self {
+        Self { default, bound }
+    }
+
+    /// Runs `deliver` on the bound handler, or on the default one when none is bound.
+    fn dispatch(&mut self, deliver: impl FnOnce(&mut dyn RdpServerInputHandler)) {
+        let mut bound = self.bound.lock().expect("bound input lock poisoned");
+        if let Some(handler) = bound.as_mut() {
+            deliver(handler.as_mut());
+        } else {
+            drop(bound);
+            deliver(self.default.as_mut());
+        }
+    }
+}
+
+impl RdpServerInputHandler for BoundInputSlot {
+    fn keyboard(&mut self, event: KeyboardEvent) {
+        self.dispatch(|handler| handler.keyboard(event));
+    }
+
+    fn mouse(&mut self, event: MouseEvent) {
+        self.dispatch(|handler| handler.mouse(event));
+    }
+
+    fn advanced_input_opened(&mut self) {
+        self.dispatch(|handler| handler.advanced_input_opened());
+    }
 }
 
 /// A built-in [`CredentialValidator`] that accepts exactly one fixed set of credentials.
@@ -377,21 +833,25 @@ impl CredentialValidator for ExactMatchCredentialValidator {
     }
 }
 
-/// What [`RdpServer::run`] does with a second connection that arrives while a
-/// session is already being served.
+/// What [`RdpServer::run`] and [`RdpServer::serve`] do with a second connection
+/// that arrives while a session is already being served.
 ///
-/// [`RdpServer`] serves one connection at a time. By default a second
-/// connection accepted while one is live is left unserved in the OS listen
-/// backlog -- from that client's point of view, a silent hang until the first
-/// session ends. That is `ironrdp-server`'s pre-existing behaviour, kept as the
-/// default ([`Queue`](ConnectionPolicy::Queue)) so an embedder that already
-/// relies on it is not surprised by upgrading.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// [`RdpServer`] serves one connection at a time, so a second connection
+/// accepted while one is live has to go somewhere: left in the OS listen
+/// backlog ([`Queue`](ConnectionPolicy::Queue)), closed at once
+/// ([`Reject`](ConnectionPolicy::Reject)), or served in place of the running
+/// session ([`Preempt`](ConnectionPolicy::Preempt)).
+///
+/// The default depends on the security mode -- see
+/// [`ConnectionPolicy::default_for`]. There is deliberately no
+/// mode-independent [`Default`]: whether takeover is safe out of the box is
+/// decided by whether the client is authenticated before it could evict
+/// anything, and only the security mode knows that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionPolicy {
     /// Leave the extra connection in the OS listen backlog until the running
     /// session ends. The pre-existing behaviour: the second client is not
     /// answered and appears to hang until the first leaves.
-    #[default]
     Queue,
     /// Close the extra connection immediately. The running session is never
     /// interrupted; the new client fails fast and can retry rather than
@@ -437,11 +897,43 @@ pub enum ConnectionPolicy {
     /// Candidates are additionally gated through
     /// [`ConnectionHandler::on_accept`] *before* they are allowed to
     /// negotiate, so an IP allowlist or rate limiter bounds who may even
-    /// attempt a takeover. It does NOT bound how long one admitted candidate
-    /// can occupy the (single) negotiation slot before another is even
-    /// considered -- see the limitation documented on
-    /// `CANDIDATE_NEGOTIATION_TIMEOUT`.
+    /// attempt a takeover. Up to eight admitted candidates negotiate at once,
+    /// each for at most `CANDIDATE_NEGOTIATION_TIMEOUT`, so a candidate that
+    /// stalls its handshake holds one of those slots, not the server; while all
+    /// are taken, newcomers wait in the listen backlog (see
+    /// `MAX_CONCURRENT_CANDIDATES`).
     Preempt,
+}
+
+impl ConnectionPolicy {
+    /// The policy [`RdpServerBuilder`](crate::RdpServerBuilder) starts from
+    /// for a given security mode.
+    ///
+    /// Takeover is the least-surprising behaviour for the single-session
+    /// servers `ironrdp-server` typically backs (one mirroring one desktop): a
+    /// newly connecting client should replace a stale or abandoned one, not
+    /// hang behind it. But takeover is only *safe* out of the box where the
+    /// newcomer is authenticated before it could evict anything, and per the
+    /// table on [`Preempt`](ConnectionPolicy::Preempt) that is
+    /// [`RdpServerSecurity::Hybrid`] alone -- under `Tls` or `None` any peer
+    /// able to complete the handshake clears the bar, and the anti-storm
+    /// cooldown bars the victim rather than the attacker. So:
+    ///
+    /// | Security mode | Default |
+    /// |---|---|
+    /// | [`Hybrid`](RdpServerSecurity::Hybrid) | [`Preempt`](ConnectionPolicy::Preempt) -- CredSSP/NLA gates every takeover |
+    /// | [`Tls`](RdpServerSecurity::Tls), [`None`](RdpServerSecurity::None) | [`Queue`](ConnectionPolicy::Queue) -- the pre-existing behaviour; an unauthenticated takeover is an explicit opt-in |
+    ///
+    /// Either can be overridden with
+    /// [`RdpServerBuilder::with_connection_policy`](crate::RdpServerBuilder::with_connection_policy).
+    #[must_use]
+    pub fn default_for(security: &RdpServerSecurity) -> Self {
+        if authenticates_before_eviction(security) {
+            Self::Preempt
+        } else {
+            Self::Queue
+        }
+    }
 }
 
 /// Tunnel payloads held while a Soft-Sync response is pending; beyond this the
@@ -455,6 +947,12 @@ pub struct RdpServerOptions {
     pub security: RdpServerSecurity,
     pub codecs: BitmapCodecs,
     pub max_request_size: u32,
+    /// RemoteApp capabilities offered to clients that request RAIL.
+    /// The embedder supplies the RAIL channel processor and window orders.
+    /// See MS-RDPERP 2.2.1.1, ["Capability Sets"].
+    ///
+    /// ["Capability Sets"]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/a399c109-e9db-4819-b2e8-89c4eb9001c0
+    pub remote_app: Option<ironrdp_acceptor::RemoteAppCapabilities>,
     /// When `Some(max)`, each connection's acceptor adopts the desktop size the
     /// client requests in its Client Core Data (instead of the size reported by
     /// the display handler), negotiating that size from the start without a
@@ -464,8 +962,13 @@ pub struct RdpServerOptions {
     /// server-provided size. Set via
     /// [`RdpServerBuilder::with_honor_client_desktop_size`](crate::RdpServerBuilder::with_honor_client_desktop_size).
     pub honor_client_desktop_size: Option<DesktopSize>,
+    /// (macrdp) Adopt a multi-monitor client's layout (needs
+    /// `honor_client_desktop_size`). Set via
+    /// [`RdpServerBuilder::with_honor_client_monitor_layout`](crate::RdpServerBuilder::with_honor_client_monitor_layout).
+    pub honor_client_monitor_layout: bool,
     /// What to do with a second connection while a session is being served.
-    /// Defaults to [`ConnectionPolicy::Queue`]. Set via
+    /// Defaults to [`ConnectionPolicy::default_for`] the selected security
+    /// mode. Set via
     /// [`RdpServerBuilder::with_connection_policy`](crate::RdpServerBuilder::with_connection_policy).
     pub connection_policy: ConnectionPolicy,
     /// Quantization values the RemoteFX encoder uses once selected. Defaults
@@ -488,6 +991,12 @@ pub struct RdpServerOptions {
     /// multitransport is offered. `None` disables the feature entirely. Set
     /// via [`RdpServerBuilder::with_udp_transport`](crate::RdpServerBuilder::with_udp_transport).
     pub udp_bind_addr: Option<SocketAddr>,
+    /// The message limit of a static channel whose processor sets none.
+    /// Set with `with_max_static_channel_message_size` on [`RdpServer::builder`].
+    pub max_static_channel_message_size: Option<usize>,
+    /// The message limit of a dynamic channel whose processor sets none.
+    /// Set with `with_max_dynamic_channel_message_size` on [`RdpServer::builder`].
+    pub max_dynamic_channel_message_size: Option<usize>,
 }
 
 impl RdpServerOptions {
@@ -563,14 +1072,14 @@ pub fn pick_remotefx_entropy_coder(
 }
 
 /// Picks the RemoteFX codec, its codec id and entropy coder out of the client's
-/// [2.2.7.2.10.1.1] Bitmap Codec (TS_BITMAPCODEC) list. (vendored, divergence (34),
-/// from upstream #2229)
+/// [2.2.7.2.10.1.1] Bitmap Codec (TS_BITMAPCODEC) list.
 ///
 /// `CODEC_GUID_REMOTEFX` wins over `CODEC_GUID_IMAGE_REMOTEFX` whatever the order of the
 /// client's list, so that the choice, and with it the surface command that carries the data,
 /// does not depend on that order. Each codec is a candidate only when the server enables it.
 ///
 /// [2.2.7.2.10.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/86507fed-a0ee-4242-b802-237534a8f65e
+#[cfg_attr(feature = "__test", visibility::make(pub))]
 fn pick_remotefx_codec(
     preferred: Option<EntropyBits>,
     codecs: &[Codec],
@@ -633,7 +1142,31 @@ impl RdpServerSecurity {
 }
 
 struct AInputHandler {
-    handler: Arc<Mutex<Box<dyn RdpServerInputHandler>>>,
+    /// Whether the client has sent mouse input over this channel. Advanced Input then owns
+    /// mouse delivery, and mouse events from the overlapping core input path are dropped.
+    owns_mouse: bool,
+    /// Mouse events received since the connection last took them.
+    mouse_events: Vec<MouseEvent>,
+    /// Whether the client opened the channel since the connection last checked.
+    opened: bool,
+}
+
+impl AInputHandler {
+    fn new() -> Self {
+        Self {
+            owns_mouse: false,
+            mouse_events: Vec::new(),
+            opened: false,
+        }
+    }
+
+    fn take_mouse_events(&mut self) -> Vec<MouseEvent> {
+        core::mem::take(&mut self.mouse_events)
+    }
+
+    fn take_opened(&mut self) -> bool {
+        core::mem::take(&mut self.opened)
+    }
 }
 
 impl_as_any!(AInputHandler);
@@ -646,22 +1179,20 @@ impl dvc::DvcProcessor for AInputHandler {
     fn start(&mut self, _channel_id: u32) -> PduResult<Vec<dvc::DvcMessage>> {
         use ironrdp_ainput::{ServerPdu, VersionPdu};
 
+        self.opened = true;
+
         let pdu = ServerPdu::Version(VersionPdu::default());
 
         Ok(vec![Box::new(pdu)])
     }
-
-    fn close(&mut self, _channel_id: u32) {}
 
     fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<dvc::DvcMessage>> {
         use ironrdp_ainput::ClientPdu;
 
         match decode(payload).map_err(|e| decode_err!(e))? {
             ClientPdu::Mouse(pdu) => {
-                let handler = Arc::clone(&self.handler);
-                task::spawn_blocking(move || {
-                    handler.blocking_lock().mouse(pdu.into());
-                });
+                self.owns_mouse = true;
+                self.mouse_events.push(pdu.into());
             }
         }
 
@@ -671,90 +1202,28 @@ impl dvc::DvcProcessor for AInputHandler {
 
 impl dvc::DvcServerProcessor for AInputHandler {}
 
-struct DisplayControlBackend {
-    // One bounded, latest-value mailbox per channel. Spawning one blocking task
-    // per PDU let tasks acquire `display` out of receive order, and let queued
-    // layouts survive the channel that submitted them.
-    layouts: tokio::sync::watch::Sender<Option<DisplayControlMonitorLayout>>,
-    active: Arc<AtomicBool>,
-    worker: task::JoinHandle<()>,
-    monitor_count: u32,
-}
-
-impl DisplayControlBackend {
-    fn new(display: Arc<Mutex<Box<dyn RdpServerDisplay>>>, monitor_count: u32) -> Self {
-        let (layouts, mut receiver) = tokio::sync::watch::channel(None::<DisplayControlMonitorLayout>);
-        let active = Arc::new(AtomicBool::new(true));
-        let worker_active = active.clone();
-        let worker = task::spawn(async move {
-            while receiver.changed().await.is_ok() {
-                let mut display = display.lock().await;
-                if !worker_active.load(Ordering::Acquire) {
-                    break;
-                }
-                // Read AFTER taking the display lock: a resize/stream rebuild
-                // may have held it while many more layout PDUs arrived.
-                let latest = receiver.borrow_and_update().clone();
-                if let Some(layout) = latest {
-                    display.request_layout(layout);
-                }
-            }
-        });
-        Self {
-            layouts,
-            active,
-            worker,
-            monitor_count,
-        }
-    }
-}
-
-impl Drop for DisplayControlBackend {
-    fn drop(&mut self) {
-        self.active.store(false, Ordering::Release);
-        self.worker.abort();
-    }
-}
-
-impl DisplayControlHandler for DisplayControlBackend {
-    fn monitor_layout(&self, layout: DisplayControlMonitorLayout) {
-        self.layouts.send_replace(Some(layout));
-    }
-
-    fn capabilities(&self) -> PduResult<DisplayControlCapabilities> {
-        // `DisplayControlCapabilities::new` only rejects `monitor_count > 1024`; 0 passes its
-        // validation (0 * 3840 * 2400 does not overflow) but would advertise a server that
-        // supports no monitors, so it is folded into the same out-of-range fallback below.
-        let monitor_count = if self.monitor_count == 0 {
-            warn!("RdpServerDisplay::monitor_count() returned 0, falling back to 1");
-            1
-        } else {
-            self.monitor_count
-        };
-        let capabilities = DisplayControlCapabilities::new(monitor_count, 3840, 2400).unwrap_or_else(|e| {
-            warn!(monitor_count, error = %e, "RdpServerDisplay::monitor_count() out of range, falling back to 1");
-            DisplayControlCapabilities::single_monitor()
-        });
-        Ok(capabilities)
-    }
+/// The Display Control capabilities advertised for a display that honors `monitor_count` monitors.
+fn display_control_capabilities(monitor_count: u32) -> DisplayControlCapabilities {
+    // `DisplayControlCapabilities::new` only rejects `monitor_count > 1024`; 0 passes its
+    // validation (0 * 3840 * 2400 does not overflow) but would advertise a server that
+    // supports no monitors, so it is folded into the same out-of-range fallback below.
+    let monitor_count = if monitor_count == 0 {
+        warn!("RdpServerDisplay::monitor_count() returned 0, falling back to 1");
+        1
+    } else {
+        monitor_count
+    };
+    DisplayControlCapabilities::new(monitor_count, 3840, 2400).unwrap_or_else(|error| {
+        warn!(monitor_count, %error, "RdpServerDisplay::monitor_count() out of range, falling back to 1");
+        DisplayControlCapabilities::single_monitor()
+    })
 }
 
 #[cfg(feature = "usb")]
+#[derive(Default)]
 struct ServerUsbManager {
-    factory: Box<dyn DeviceFactory>,
     comp_iface_alloc: InterfaceAlloc,
     router: HashMap<DynamicChannelId, Arc<ServerUsbDevice>>,
-}
-
-#[cfg(feature = "usb")]
-impl ServerUsbManager {
-    fn new(inner: Box<dyn DeviceFactory>) -> Self {
-        Self {
-            factory: inner,
-            comp_iface_alloc: InterfaceAlloc::default(),
-            router: HashMap::new(),
-        }
-    }
 }
 
 /// Selects who performs the TLS handshake for a connection accepted via
@@ -771,6 +1240,222 @@ pub enum TransportTls {
     AlreadyDone,
 }
 
+/// A connection an embedder accepted itself and hands to
+/// [`RdpServer::serve`] through a [`ConnectionSource`].
+#[derive(Debug)]
+#[non_exhaustive]
+#[expect(
+    clippy::partial_pub_fields,
+    reason = "(macrdp 15) link_rtt_ms is macrdp's, not public API"
+)]
+pub struct IncomingConnection<S> {
+    /// The accepted stream. Socket options are the source's to set; see
+    /// [`RdpServer::run_connection`].
+    pub stream: S,
+    /// Who chooses the TLS handshake for this connection; see
+    /// [`RdpServer::run_connection_with`].
+    pub tls: TransportTls,
+    /// The remote address, when the transport has one.
+    ///
+    /// A connection with an address is gated by [`ConnectionHandler::on_accept`],
+    /// reported to [`ConnectionHandler::on_disconnected`], and a peer that was
+    /// just replaced by a [`ConnectionPolicy::Preempt`] takeover is kept from
+    /// retaking the session at once. A connection without one (a Unix socket,
+    /// AF_VSOCK) gets none of those, since each takes a [`SocketAddr`].
+    pub peer: Option<SocketAddr>,
+    /// The local address the connection arrived on, when the transport has one.
+    pub local_addr: Option<SocketAddr>,
+    /// A value of the embedder's own, returned by
+    /// [`AuthenticatedConnection::tag`] if this connection replaces a session.
+    /// A connection can carry more than a [`SocketAddr`] says about it (which
+    /// transport, a Unix path, a vsock port), and this lets the embedder find
+    /// its record of it again. The server does not look at it.
+    pub tag: u64,
+    /// (macrdp 15) The kernel's accept-time TCP RTT in ms, sampled by
+    /// [`TcpConnectionSource`] while the concrete socket is reachable.
+    pub(crate) link_rtt_ms: Option<u32>,
+}
+
+impl<S> IncomingConnection<S> {
+    /// A connection over `stream` whose TLS is handled as `tls` says, from
+    /// `peer`, with no local address.
+    ///
+    /// Pass `None` only for a transport that has no [`SocketAddr`] to report,
+    /// since [`Self::peer`] is what gates a connection with
+    /// [`ConnectionHandler::on_accept`] and keeps a just-replaced peer from
+    /// retaking the session at once.
+    ///
+    /// Under [`ConnectionPolicy::Preempt`], `None` therefore removes every
+    /// server-side gate on a takeover, not only the hooks that take a
+    /// [`SocketAddr`]: the connection skips `on_accept` and the re-preempt
+    /// cooldown, and the only thing left between it and the live session is
+    /// authentication. That is CredSSP under [`RdpServerSecurity::Hybrid`] and
+    /// nothing under a mode that does not authenticate. An embedder with such
+    /// a transport has to limit who may attempt a takeover itself, before its
+    /// [`ConnectionSource`] returns the connection.
+    pub fn new(stream: S, tls: TransportTls, peer: Option<SocketAddr>) -> Self {
+        Self {
+            stream,
+            tls,
+            peer,
+            local_addr: None,
+            tag: 0,
+            link_rtt_ms: None, // (macrdp 15)
+        }
+    }
+
+    /// Sets [`Self::local_addr`].
+    #[must_use]
+    pub fn with_local_addr(mut self, local_addr: SocketAddr) -> Self {
+        self.local_addr = Some(local_addr);
+        self
+    }
+
+    /// Sets [`Self::tag`].
+    #[must_use]
+    pub fn with_tag(mut self, tag: u64) -> Self {
+        self.tag = tag;
+        self
+    }
+}
+
+/// A connection that negotiated and authenticated while another session was
+/// live, and replaced it. [`RdpServer::serve_connection`] returns it in a
+/// [`SessionOutcome`]; serving it next skips negotiation and the accept hooks it
+/// already went through.
+pub struct AuthenticatedConnection<S> {
+    connection: Box<NegotiatedConnection<S>>,
+    peer: Option<SocketAddr>,
+    tag: u64,
+}
+
+impl<S> AuthenticatedConnection<S> {
+    /// The remote address the connection came from, as its source reported it.
+    pub fn peer(&self) -> Option<SocketAddr> {
+        self.peer
+    }
+
+    /// The [`IncomingConnection::tag`] the source gave the connection.
+    pub fn tag(&self) -> u64 {
+        self.tag
+    }
+}
+
+impl<S> fmt::Debug for AuthenticatedConnection<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthenticatedConnection")
+            .field("peer", &self.peer)
+            .field("tag", &self.tag)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What [`RdpServer::serve_connection`] serves next.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum NextConnection<S> {
+    /// A connection from a [`ConnectionSource`].
+    Incoming(IncomingConnection<S>),
+    /// The connection that replaced the previous session.
+    Authenticated(AuthenticatedConnection<S>),
+}
+
+impl<S> NextConnection<S> {
+    /// The remote address of the connection, when it has one.
+    pub fn peer(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Incoming(incoming) => incoming.peer,
+            Self::Authenticated(winner) => winner.peer,
+        }
+    }
+}
+
+/// How a session served by [`RdpServer::serve_connection`] ended.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct SessionOutcome<S> {
+    /// How the session ended.
+    pub result: ServerResult<()>,
+    /// The connection to serve next, when one replaced this session (or
+    /// finished negotiating as it ended on its own).
+    pub successor: Option<AuthenticatedConnection<S>>,
+}
+
+/// Where [`RdpServer::serve`] gets its connections.
+///
+/// [`RdpServer::run`] accepts on one TCP socket it binds itself. An embedder
+/// that accepts elsewhere (several transports, a WebSocket terminator, sockets
+/// handed over by the service manager) implements this trait and calls
+/// [`RdpServer::serve`], so that [`ConnectionPolicy`] applies to its
+/// connections exactly as it does to `run`'s: the race between a live session
+/// and a newcomer, the authentication that gates a takeover, and the cooldown
+/// that keeps an evicted client from retaking the session at once.
+#[async_trait::async_trait]
+pub trait ConnectionSource: Send {
+    /// The stream type every connection from this source has. A source that
+    /// accepts more than one kind of stream boxes them into one.
+    type Stream: AsyncRead + AsyncWrite + Send + Sync + Unpin;
+
+    /// Waits for the next connection.
+    ///
+    /// `Ok(None)` means the source is closed and will accept no more; the
+    /// server then stops accepting but still finishes a session in progress.
+    /// Once it has returned `Ok(None)` it must keep returning `Ok(None)`, since
+    /// [`RdpServer::serve_connection`] asks a source again at the start of every
+    /// session. An error is logged and accepting goes on, so return it only for a failure
+    /// that can pass, and wait a moment first if it may repeat at once, such as
+    /// running out of file descriptors.
+    ///
+    /// The server drops this future whenever a session ends, a connection is
+    /// being negotiated or an event arrives, so it MUST be cancel safe: a
+    /// connection that was accepted but not yet returned must not be lost.
+    /// That rules out vetting a connection asynchronously inside this future,
+    /// since a vet in progress is lost when the future is dropped. A source
+    /// that needs to vet connections (a TLS probe, a check against another
+    /// service) runs the vet in tasks it owns, or keeps the pending connection
+    /// in its own state, and lets this method hand over only the results.
+    async fn accept(&mut self) -> std::io::Result<Option<IncomingConnection<Self::Stream>>>;
+}
+
+/// The TCP socket [`RdpServer::run`] binds, as a [`ConnectionSource`].
+struct TcpConnectionSource {
+    listener: tokio::net::TcpListener,
+}
+
+#[async_trait::async_trait]
+impl ConnectionSource for TcpConnectionSource {
+    type Stream = TcpStream;
+
+    async fn accept(&mut self) -> std::io::Result<Option<IncomingConnection<TcpStream>>> {
+        let (stream, peer) = match self.listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                // A failure such as running out of file descriptors repeats on
+                // the next call, which would turn the loop into a spin.
+                tokio::time::sleep(TCP_ACCEPT_ERROR_BACKOFF).await;
+                return Err(error);
+            }
+        };
+        // RDP output is small writes the peer is waiting on: a frame, a pointer
+        // update, a channel PDU. Nagle holds the trailing partial segment of
+        // each until the previous is acknowledged, which against a peer using
+        // delayed acknowledgements is dead time on every one. Not worth
+        // refusing a connection over, though.
+        if let Err(error) = stream.set_nodelay(true) {
+            warn!(?peer, %error, "Failed to set TCP_NODELAY; interactive latency may suffer");
+        }
+        // (macrdp 15) Sample the kernel's smoothed TCP RTT while the concrete
+        // socket is reachable: the accept loop is generic over the stream.
+        let link_rtt_ms = macrdp::tcp_srtt_ms(&stream);
+        let mut incoming = IncomingConnection::new(stream, TransportTls::Managed, Some(peer));
+        if let Ok(local_addr) = incoming.stream.local_addr() {
+            incoming = incoming.with_local_addr(local_addr);
+        }
+        incoming.link_rtt_ms = link_rtt_ms;
+        Ok(Some(incoming))
+    }
+}
+
 /// RDP Server
 ///
 /// A server is created to listen for connections.
@@ -783,7 +1468,7 @@ pub enum TransportTls {
 /// ```
 /// use ironrdp_server::{RdpServer, RdpServerInputHandler, RdpServerDisplay, RdpServerDisplayUpdates};
 ///
-///# use ironrdp_server::{DisplayUpdate, DesktopSize, KeyboardEvent, MouseEvent, ServerResult};
+///# use ironrdp_server::{DisplayContext, DisplayUpdate, DesktopSize, KeyboardEvent, MouseEvent, ServerResult};
 ///# use tokio_rustls::TlsAcceptor;
 ///# struct NoopInputHandler;
 ///# impl RdpServerInputHandler for NoopInputHandler {
@@ -796,7 +1481,7 @@ pub enum TransportTls {
 ///#     async fn size(&mut self) -> DesktopSize {
 ///#         todo!()
 ///#     }
-///#     async fn updates(&mut self) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+///#     async fn updates(&mut self, _: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
 ///#         todo!()
 ///#     }
 ///# }
@@ -832,12 +1517,21 @@ pub enum TransportTls {
 ///# }
 /// ```
 pub struct RdpServer {
+    /// INVARIANT: This token identifies this server instance to [`PendingSession`].
+    /// [`Self::run_connection_session`] checks it with [`Arc::ptr_eq`].
+    pending_session_server_id: Arc<()>,
     opts: RdpServerOptions,
     // FIXME: replace with a channel and poll/process the handler?
     handler: Arc<Mutex<Box<dyn RdpServerInputHandler>>>,
     display: Arc<Mutex<Box<dyn RdpServerDisplay>>>,
-    static_channels: StaticChannelSet,
     static_channel_factories: Vec<Box<dyn StaticChannelFactory>>,
+    dynamic_channel_factories: Vec<Box<dyn DynamicChannelFactory>>,
+    // ConnectionBinder installs per-user handlers into these slots. The
+    // default handler/display above stay stable for the server lifetime, while
+    // the slots are cleared at connection entry and after each connection to
+    // avoid cross-user reuse.
+    bound_handler: Arc<StdMutex<Option<Box<dyn RdpServerInputHandler>>>>,
+    bound_display: Arc<StdMutex<BoundDisplayState>>,
     sound_factory: Option<Box<dyn SoundServerFactory>>,
     cliprdr_factory: Option<Box<dyn CliprdrServerFactory>>,
     rdpei_factory: Option<Box<dyn RdpeiServerFactory>>,
@@ -846,21 +1540,33 @@ pub struct RdpServer {
     echo_handle: EchoServerHandle,
     #[cfg(feature = "egfx")]
     gfx_factory: Option<Box<dyn GfxServerFactory>>,
-    #[cfg(feature = "egfx")]
-    gfx_handle: Option<crate::gfx::GfxServerHandle>,
     #[cfg(feature = "usb")]
-    usb_man: Option<ServerUsbManager>,
+    usb_factory: Option<Box<dyn DeviceFactory>>,
+    handle: RdpServerHandle,
     ev_sender: mpsc::UnboundedSender<ServerEvent>,
     ev_receiver: Arc<Mutex<mpsc::UnboundedReceiver<ServerEvent>>>,
-    creds: Option<Credentials>,
+    staged_events: Vec<ServerEvent>,
+    creds: Option<Vec<Credentials>>,
+    credssp_backend: CredsspBackend,
     credential_validator: Option<Arc<dyn CredentialValidator>>,
+    connection_binder: Option<Arc<dyn ConnectionBinder>>,
+    pending_authenticated_credentials: Arc<StdMutex<Option<Credentials>>>,
     local_addr: Option<SocketAddr>,
     /// The local address the current client reached. See
     /// [`Self::set_connection_local_addr`].
     connection_local_addr: Option<SocketAddr>,
-    autodetect: Option<AutoDetectManager>,
-    // (macrdp 37) Opt-in connect-time and periodic measurement plus legacy frame markers.
-    network_autodetect: bool,
+    /// How long the server waits for the client to close a connection that an error ended: [`ERROR_CLOSE_TIMEOUT`],
+    /// unless a test sets it.
+    error_close_timeout: Duration,
+    /// How long the server waits for the client to close a session that ended without an error: [`CLOSE_TIMEOUT`],
+    /// unless a test sets it.
+    close_timeout: Duration,
+    /// Peer address of the connection served by [`Self::serve_connection`].
+    /// Set on connection entry and cleared by [`Self::run_connection_with`] and
+    /// [`Self::run_connection_session`]; see [`ConnectionInfo::peer_addr`].
+    connection_peer_addr: Option<SocketAddr>,
+    /// Whether each connection runs auto-detect; see [`Self::enable_autodetect`].
+    autodetect_enabled: bool,
     heartbeat: Option<HeartbeatConfig>,
     /// Shared, not owned outright: under [`ConnectionPolicy::Preempt`] the live
     /// connection (which borrows `self` for the whole race) and a candidate's
@@ -882,57 +1588,6 @@ pub struct RdpServer {
     /// IP, since the source port changes on every reconnect. Cleared once a
     /// session ends on its own terms rather than being replaced.
     recently_evicted: Option<EvictedPeer>,
-    /// True while the client has sent `SuppressOutput { desktop_rect: None }`
-    /// — the standard RDP "I don't need display updates right now" signal
-    /// (mstsc raises it on window minimize). Cleared on
-    /// `SuppressOutput { Some(rect) }` or `RefreshRectangle` (sent on
-    /// refocus). Exposed via [`Self::display_suppressed_handle`] so display
-    /// backends can hold a clone and skip frame emission while it's set —
-    /// without this, a server keeps streaming high-bitrate
-    /// EGFX/H.264 frames into a minimized client, which accumulates them
-    /// and locks up its input dispatch for seconds on refocus while it
-    /// chews through the backlog.
-    display_suppressed: Arc<AtomicBool>,
-
-    /// Latest NetworkAutoDetect round-trip time in milliseconds, or `u32::MAX`
-    /// until the first measurement (and while auto-detect is disabled). Updated
-    /// on each RTT Measure Response when auto-detect is enabled (see
-    /// [`Self::enable_autodetect`]). Exposed via [`Self::autodetect_rtt_handle`]
-    /// so display backends can read a fresh, frame-traffic-independent network
-    /// RTT for flow control.
-    autodetect_rtt: Arc<AtomicU32>,
-
-    /// Session-lifetime lowest RTT in milliseconds (`baseRTT` per MS-RDPBCGR
-    /// 2.2.14.1.5), or `u32::MAX` until the first measurement. Unlike
-    /// [`Self::autodetect_rtt`], this never rises: it is the floor over the
-    /// whole session, not a sliding-window figure, which is what makes
-    /// `averageRTT - baseRTT` a queueing-delay signal rather than two
-    /// unrelated latency numbers. Updated at the same point as
-    /// [`Self::autodetect_rtt`]. Exposed via
-    /// [`Self::autodetect_baseline_rtt_handle`].
-    autodetect_baseline_rtt: Arc<AtomicU32>,
-
-    /// Latest NetworkAutoDetect measured bandwidth in kilobits per second, or
-    /// `u32::MAX` until the first measurement completes (and while auto-detect
-    /// is disabled). Updated whenever a Bandwidth Measure Results response is
-    /// processed, same trigger point as [`Self::autodetect_rtt`]. Exposed via
-    /// [`Self::autodetect_bandwidth_handle`]: without it, the server can tell
-    /// the *client* its measured bandwidth over the wire but has no way to
-    /// tell the embedder, which the connect-time figure carried to the client
-    /// alone does not fix.
-    autodetect_bandwidth: Arc<AtomicU32>,
-
-    /// Increments every time a Bandwidth Measure transaction completes,
-    /// whether or not it produced a usable figure (see
-    /// [`Self::autodetect_bandwidth`]'s doc comment on the None case).
-    /// [`Self::autodetect_bandwidth`] alone cannot tell an embedder "a new
-    /// window just closed" apart from "the value happens to repeat": that
-    /// value repeats often (a quiet link reads the same low figure for
-    /// several consecutive windows), so diffing it is not a valid freshness
-    /// signal. Incremented with `Release` after the bandwidth value is
-    /// stored, so an `Acquire` load of it makes that value visible.
-    /// Exposed via [`Self::autodetect_bandwidth_generation_handle`].
-    autodetect_bandwidth_generation: Arc<AtomicU32>,
 
     /// Optional Server Auto-Reconnect Cookie (MS-RDPBCGR 2.2.4.2
     /// `ARC_SC_PRIVATE_PACKET`). When `Some`, the server validates a returning
@@ -953,66 +1608,19 @@ pub struct RdpServer {
     /// Tracks whether the current cookie has reached a client. Subsequent
     /// connections and hourly updates replace it with a new random.
     auto_reconnect_sent: bool,
-
-    /// Abort handle of the current connection's pending UDP multitransport
-    /// accept, if one is running. A client that could not establish the
-    /// sideband transport answers with a failure Initiate Multitransport
-    /// Response, often after finalization has completed; the message-channel
-    /// handler uses this to stop the accept instead of letting it hold its
-    /// socket until `multitransport::UDP_ACCEPT_TIMEOUT`.
-    pending_udp_accept_abort: Option<task::AbortHandle>,
-    /// Whether the current connection negotiated SOFT_SYNC_TCP_TO_UDP, one of
-    /// the two conditions for migrating a channel onto the sideband
-    /// transport (see [`Self::udp_migration_allowed`]).
-    soft_sync_negotiated: bool,
-    /// Whether the current connection may migrate EGFX onto the sideband
-    /// transport. MS-RDPEDYC 3.1.5.3/3.3.5.3.1: Soft-Sync MUST NOT be used
-    /// unless both peers negotiated SOFT_SYNC_TCP_TO_UDP and a successful
-    /// Initiate Multitransport Response was received. Finalization sets it
-    /// when the response came during finalization; the message-channel
-    /// handler sets it when the response comes later, which is the usual
-    /// case with mstsc, whose UDP bootstrap outlasts the TCP finalization.
-    udp_migration_allowed: bool,
-    /// Whether the current connection's EGFX data has started going over the
-    /// sideband transport, so the switch is logged once.
-    egfx_on_udp: bool,
-    /// Tunnel payloads that arrived while a Soft-Sync request was waiting for
-    /// its response. The client writes on the tunnel right after sending the
-    /// response over TCP, so its first tunnel data can overtake it; this holds
-    /// that data until the response is in instead of dropping it.
-    early_tunnel_payloads: VecDeque<Vec<u8>>,
-    /// (macrdp) Everything macrdp adds per server, in one place. See [`MacrdpServerState`].
-    macrdp: MacrdpServerState,
-}
-
-/// (macrdp divergences 11/16/19/25) macrdp's own channel factories, kept alongside
-/// upstream's equivalents (`with_rdpdr_factory`, `with_usb_factory`,
-/// `with_rdpeai_factory`), which macrdp never sets. Never enable both a macrdp
-/// factory and its upstream counterpart: they register the same channel name.
-#[derive(Default)]
-pub(crate) struct MacrdpChannelFactories {
-    pub(crate) rdpdr_drive: Option<Box<dyn crate::RdpdrDriveServerFactory>>,
-    pub(crate) urbdrc: Option<Box<dyn crate::UrbdrcServerFactory>>,
-    pub(crate) camera: Option<Box<dyn crate::RdCameraServerFactory>>,
-    pub(crate) audin: Option<Box<dyn crate::AudinServerFactory>>,
-}
-
-/// (macrdp) Per-server state for macrdp's divergences. Grouped so the fork's
-/// additions to `RdpServer` stay one block; see CLAUDE.md for each.
-#[derive(Default)]
-struct MacrdpServerState {
-    channels: MacrdpChannelFactories,
-    /// (2/8) Dedicated audio channel; drained by `dispatch_audio` in `client_loop`.
-    audio_receiver: Option<Arc<Mutex<mpsc::Receiver<crate::AudioWave>>>>,
-    /// (24) Raised once per served connection; macrdp's input handler drains it.
-    input_reset_request: Option<Arc<AtomicBool>>,
-    /// (15) Kernel TCP RTT sampled at accept, in ms (0 = unknown).
-    link_rtt_ms: Option<Arc<AtomicU32>>,
-    /// (26) X224 frames read but not dispatched when a reactivation ended `client_loop`.
-    read_ahead: Vec<Vec<u8>>,
-    /// (12) macrdp's UDP multitransport.
-    #[cfg(feature = "multitransport")]
-    mt: mt_session::MtState,
+    /// Issue cookies only when asked (`SetAutoReconnectCookie`), or to a
+    /// client that came back with a verified one; see
+    /// [`Self::set_auto_reconnect_on_request`].
+    auto_reconnect_on_request: bool,
+    /// Tell the client of its user's logon only when asked (`LogonCompleted`); see
+    /// [`Self::set_logon_notification_on_request`].
+    logon_notification_on_request: bool,
+    /// Whether the client's core Frame Acknowledge capability caps the EGFX
+    /// frame window; see [`Self::set_egfx_core_frame_ack_limit`].
+    #[cfg(feature = "egfx")]
+    egfx_core_frame_ack_limit: bool,
+    /// (macrdp) Everything macrdp adds per server, in one place.
+    macrdp: macrdp::MacrdpServerState,
 }
 
 /// Cloneable handle for updating the Server Auto-Reconnect Cookie while
@@ -1041,33 +1649,6 @@ impl AutoReconnectCookieHandle {
     }
 }
 
-// A completion from a retired backend must not reach its replacement even
-// when it arrived after the old global queue was drained.
-fn live_clipboard_event(event: ServerEvent) -> Option<(ServerEvent, Option<tokio::sync::OwnedSemaphorePermit>)> {
-    match event {
-        ServerEvent::SessionClipboard {
-            active,
-            message,
-            permit,
-        } if active.load(std::sync::atomic::Ordering::Acquire) => Some((ServerEvent::Clipboard(message), permit)),
-        ServerEvent::SessionClipboard { .. } => None,
-        ServerEvent::ClipboardLease { ref active, .. }
-            if !active.load(std::sync::atomic::Ordering::Acquire) => None,
-        event => Some((event, None)),
-    }
-}
-
-// Bound each lock acquisition even while producers keep completing I/O. The
-// receiver leaves the rest queued so inbound X224 dispatch can take its turn.
-const MAX_EVENT_BATCH: usize = 32;
-
-async fn receive_event_batch(
-    receiver: &mut mpsc::UnboundedReceiver<ServerEvent>,
-    events: &mut Vec<ServerEvent>,
-) -> usize {
-    receiver.recv_many(events, MAX_EVENT_BATCH).await
-}
-
 /// Cloneable handle for gracefully disconnecting the active client with a
 /// `ServerSetErrorInfo` PDU (MS-RDPBCGR 2.2.5.1) while [`RdpServer::run`]
 /// owns the server.
@@ -1083,6 +1664,15 @@ impl ErrorInfoDisconnectHandle {
     /// The disconnect takes effect only after the server handles this event.
     /// Unlike [`ServerEvent::Quit`], the client is told why: it decodes the
     /// PDU and can surface `error` to the user before the connection drops.
+    ///
+    /// The one exception is a client that did not set
+    /// `RNS_UD_CS_SUPPORT_ERRINFO_PDU` in its Client Core Data: MS-RDPBCGR
+    /// 3.3.5.7.1 forbids sending it the PDU, so it is disconnected without
+    /// the reason.
+    ///
+    /// Either way the connection ends with a provider-initiated MCS
+    /// Disconnect Provider Ultimatum, which tells the client that the server
+    /// ended the session and the network did not fail.
     #[expect(
         clippy::result_large_err,
         reason = "SendError<ServerEvent> hands the whole event back on a closed channel; ServerEvent's size is \
@@ -1091,6 +1681,109 @@ impl ErrorInfoDisconnectHandle {
     pub fn disconnect(&self, error: ErrorInfo) -> Result<(), mpsc::error::SendError<ServerEvent>> {
         self.sender.send(ServerEvent::Disconnect(error))
     }
+}
+
+/// Cloneable handle for redirecting the active client to another server with a Server Redirection PDU
+/// (MS-RDPBCGR 2.2.13.3.1) while [`RdpServer::run`] owns the server.
+#[derive(Clone)]
+pub struct ServerRedirectionHandle {
+    sender: mpsc::UnboundedSender<ServerEvent>,
+}
+
+impl ServerRedirectionHandle {
+    /// Send `redirection` to the client, then close the connection.
+    ///
+    /// The client reconnects to the target the PDU describes, as it would for an RD Connection Broker.
+    #[expect(
+        clippy::result_large_err,
+        reason = "SendError<ServerEvent> hands the whole event back on a closed channel; ServerEvent's size is \
+                  driven by its largest per-channel payload (RdpdrServerMessage), not by anything this method does"
+    )]
+    pub fn redirect(&self, redirection: ServerRedirectionPdu) -> Result<(), mpsc::error::SendError<ServerEvent>> {
+        self.sender.send(ServerEvent::Redirect(Box::new(redirection)))
+    }
+}
+
+/// Whether a window-order batch reached the transport.
+/// See MS-RDPBCGR 2.2.9.1.2.1, ["Fast-Path Update (TS_FP_UPDATE)"].
+///
+/// ["Fast-Path Update (TS_FP_UPDATE)"]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a1c4caa8-00ed-45bb-a06e-5177473766d3
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowingOrdersStatus {
+    /// All update fragments were accepted by the transport, not necessarily processed by the client.
+    Written,
+    /// No bytes were written, so the producer may retry on the same connection.
+    NotStarted,
+}
+
+/// A batch of window orders with transport-write completion.
+///
+/// Dropping an unstarted batch reports [`WindowingOrdersStatus::NotStarted`].
+/// Cancellation or failure after writing starts reports an error; retrying could duplicate orders.
+/// Orders follow MS-RDPERP 2.2.1.3, ["Windowing Alternate Secondary Drawing Orders"].
+///
+/// ["Windowing Alternate Secondary Drawing Orders"]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/2061e8f6-5f39-44a8-ab49-6707e04f60cb
+#[derive(Debug)]
+pub struct WindowingOrders {
+    orders: Vec<WindowingOrder>,
+    completion: Option<oneshot::Sender<ServerResult<WindowingOrdersStatus>>>,
+    started: bool,
+}
+
+impl WindowingOrders {
+    /// Creates a batch and a receiver for its transport-write result.
+    /// Dropping the receiver before writing starts cancels delivery.
+    pub fn new(orders: Vec<WindowingOrder>) -> (Self, oneshot::Receiver<ServerResult<WindowingOrdersStatus>>) {
+        let (completion, receiver) = oneshot::channel();
+        (
+            Self {
+                orders,
+                completion: Some(completion),
+                started: false,
+            },
+            receiver,
+        )
+    }
+
+    fn complete(&mut self, result: ServerResult<WindowingOrdersStatus>) {
+        if let Some(completion) = self.completion.take() {
+            let _ = completion.send(result);
+        }
+    }
+}
+
+impl Drop for WindowingOrders {
+    fn drop(&mut self) {
+        self.complete(if self.started {
+            Err(ServerError::reason("window orders", "transport write did not complete"))
+        } else {
+            Ok(WindowingOrdersStatus::NotStarted)
+        });
+    }
+}
+
+fn live_clipboard_event(event: ServerEvent) -> Option<(ServerEvent, Option<tokio::sync::OwnedSemaphorePermit>)> {
+    match event {
+        ServerEvent::SessionClipboard {
+            active,
+            message,
+            permit,
+        } if active.load(std::sync::atomic::Ordering::Acquire) => Some((ServerEvent::Clipboard(message), permit)),
+        ServerEvent::SessionClipboard { .. } => None,
+        ServerEvent::ClipboardLease { ref active, .. } if !active.load(std::sync::atomic::Ordering::Acquire) => None,
+        event => Some((event, None)),
+    }
+}
+
+// Bound each lock acquisition even while producers keep completing I/O. The
+// receiver leaves the rest queued so inbound X224 dispatch can take its turn.
+const MAX_EVENT_BATCH: usize = 32;
+
+async fn receive_event_batch(
+    receiver: &mut mpsc::UnboundedReceiver<ServerEvent>,
+    events: &mut Vec<ServerEvent>,
+) -> usize {
+    receiver.recv_many(events, MAX_EVENT_BATCH).await
 }
 
 pub enum ServerEvent {
@@ -1107,16 +1800,32 @@ pub enum ServerEvent {
     /// client that replaced it, and the two ping-pong indefinitely. Telling
     /// the loser WHY it was disconnected is what makes it stay away.
     ///
+    /// The PDU is only sent to a client that set
+    /// `RNS_UD_CS_SUPPORT_ERRINFO_PDU` in its Client Core Data (MS-RDPBCGR
+    /// 3.3.5.7.1 forbids it otherwise).
+    /// Either way the connection ends with a provider-initiated MCS Disconnect
+    /// Provider Ultimatum ([MS-RDPBCGR 3.1.5.1.1]), so a client without the
+    /// reason still learns that the server ended the session; FreeRDP 3, which
+    /// leaves the flag unset by default, then stays away too.
+    /// The anti-storm cooldown on [`RdpServer::run`] covers a client that
+    /// reconnects anyway.
+    ///
     /// A more general version of the same PDU/mechanism exists as
     /// [`Self::Disconnect`] (upstream, `ErrorInfoDisconnectHandle`) for an
     /// embedder-chosen [`ErrorInfo`]; this variant stays separate because its
     /// reason is fixed (always `DisconnectedByOtherconnection`) and it is
     /// wired specifically to the preemption race, not exposed as a public
     /// handle.
+    ///
+    /// [MS-RDPBCGR 3.1.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/3efcb3f7-8fa5-488b-8388-bf4d32004b8c
     EvictedByOtherConnection,
     /// Disconnect the active client with a `ServerSetErrorInfoPdu` carrying
-    /// the given reason. See [`ErrorInfoDisconnectHandle::disconnect`].
+    /// the given reason and an MCS Disconnect Provider Ultimatum. See
+    /// [`ErrorInfoDisconnectHandle::disconnect`].
     Disconnect(ErrorInfo),
+    /// Redirect the active client with a Server Redirection PDU, then close the connection.
+    /// See [`ServerRedirectionHandle::redirect`].
+    Redirect(Box<ServerRedirectionPdu>),
     Clipboard(ClipboardMessage),
     /// (macrdp) Async clipboard requests/completions, scoped to their serving backend.
     SessionClipboard {
@@ -1130,26 +1839,147 @@ pub enum ServerEvent {
         id: u32,
         retain: bool,
     },
+    /// Signals completion after handling the event, including any transport write.
+    ///
+    /// Await the receiver before submitting another event to bound queued clipboard data.
+    /// The receiver returns an error if dispatch fails or the event is discarded.
+    /// Completion also covers events handled without output, such as a refused request or a missing clipboard channel.
+    /// It does not confirm that the peer accepted clipboard data.
+    ClipboardWithCompletion(ClipboardMessage, oneshot::Sender<()>),
+    /// Drives `CLIPRDR` only while `is_current` holds, signaling completion when handled.
+    ///
+    /// Checked during event dispatch before mutating channel state or writing.
+    /// Discarded events drop `completion` without sending.
+    ClipboardWithValidity {
+        message: ClipboardMessage,
+        completion: oneshot::Sender<()>,
+        is_current: Box<dyn Fn() -> bool + Send>,
+    },
+    /// Writes data to an open dynamic channel over the main RDP transport.
+    ///
+    /// Use [`dvc::encode_dvc_messages`] to fragment complete messages per [MS-RDPEDYC] section 2.2.3.1,
+    /// "DVC Data First PDU"; batch revalidation checks only PDU type and channel ID.
+    /// Submit only for an active session, bound allocations with `permit`, and await completion before sending again.
+    /// `is_current` must identify the producer's connection or processor generation without blocking the connection loop.
+    /// The server checks this predicate before channel lookup and immediately before transmission, but cannot establish its correctness.
+    /// Unavailable, sideband-migrated, canceled-before-write, and predicate-rejected batches are discarded.
+    /// Once transmission starts, producer cancellation does not interrupt the write.
+    /// Completion confirms the entire transport write, not acceptance by the peer.
+    /// A closed receiver means failure or discard, not permission to retry: some bytes may already have been sent.
+    /// See the [dynamic-channel write guidance] for queue bounds and lifetime requirements.
+    ///
+    /// [MS-RDPEDYC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/69377767-56a6-4ab8-996b-7758676e9261
+    /// [dynamic-channel write guidance]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-server/README.md#dynamic-channel-writes
+    DynamicChannelWithCompletion {
+        batch: dvc::DvcMessageBatch,
+        completion: oneshot::Sender<()>,
+        /// INVARIANT: Retained until the transport write completes or the event is discarded.
+        permit: tokio::sync::OwnedSemaphorePermit,
+        /// A nonblocking predicate that identifies whether this producer's data is still current.
+        is_current: Box<dyn Fn() -> bool + Send>,
+    },
+    /// Writes one PDU to a joined static channel, splitting it into chunks as needed.
+    ///
+    /// Fragmented PDUs set `SHOW_PROTOCOL` on every chunk per [MS-RDPBCGR] section 3.1.5.2.1,
+    /// "Sending of Virtual Channel PDU", using the [Channel PDU Header].
+    /// Unfragmented PDUs do not set it.
+    /// There is no flag override or Windows RDPDR compatibility exception in this API.
+    /// Do not use it for an endpoint that requires `SHOW_PROTOCOL` to be omitted.
+    ///
+    /// Submit only for an active session; `run` and `serve` discard channel events while idle.
+    /// There is no dispatch deadline; undrained events retain their payloads and permits.
+    /// Cancellation does not remove a queued event or release its permit immediately.
+    ///
+    /// Acquire `permit` from a shared, bounded semaphore before allocating `payload`.
+    /// Limit each payload's size; the server does not impose a byte budget.
+    /// Dispatch queues the entire PDU on the connection's outbound queue, which is written in order.
+    /// Large payloads or slow writes delay session output queued after them until the write finishes or fails.
+    /// Await completion before submitting another PDU to bound queued data.
+    /// A closed receiver means dispatch failed, the event was discarded, or the channel was not joined.
+    /// Failure does not prove that no bytes were sent, so it is not permission to retry.
+    /// Completion confirms the transport write, not acceptance by the peer.
+    /// The event retains its permit until sent or discarded, even if its producer stops waiting.
+    /// The writer checks `is_current` and receiver cancellation again when the PDU's turn to be written comes.
+    /// Once transmission begins, producer cancellation does not interrupt the write.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    /// [Channel PDU Header]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/f125c65e-6901-43c3-8071-d7d5aaee7ae4
+    StaticChannelWithCompletion {
+        name: ChannelName,
+        payload: Vec<u8>,
+        completion: oneshot::Sender<()>,
+        /// INVARIANT: Retained until the transport write completes or the event is discarded.
+        permit: tokio::sync::OwnedSemaphorePermit,
+        /// A nonblocking predicate indicating whether this producer's data is still current.
+        /// Shared generation state lets an owner invalidate data without owning the completion receiver.
+        /// It runs during dispatch and before transmission; waiting on work needing the connection loop can deadlock.
+        is_current: Box<dyn Fn() -> bool + Send>,
+    },
+    /// Reports whether the client joined a static channel.
+    ///
+    /// Joins are final once the connection is active.
+    /// A closed receiver means the event was discarded.
+    StaticChannelJoined(ChannelName, oneshot::Sender<bool>),
+    /// Requests a dynamic channel after DRDYNVC negotiation.
+    ///
+    /// The factory receives the reserved ID so callers can cancel creation with `CloseDynamicChannel`.
+    /// Acceptance invokes the processor's `start` method.
+    /// A discarded request drops the factory without calling it.
+    CreateDynamicChannel(Box<dyn FnOnce(u32) -> Box<dyn dvc::DvcServerProcessor> + Send>),
+    /// Releases a dynamic channel and notifies the peer if creation was requested.
+    /// Also cancels pending creation; an unknown channel ID has no effect.
+    CloseDynamicChannel {
+        channel_id: u32,
+        /// Nonblocking check of the originating connection or processor lifetime.
+        ///
+        /// It runs during event dispatch before channel removal; false discards the event.
+        /// Keep it valid during pending creation and invalidate it before a replacement can reuse the ID.
+        /// Waiting on work needing event dispatch can deadlock.
+        is_current: Box<dyn Fn() -> bool + Send>,
+    },
     Rdpsnd(RdpsndServerMessage),
+    /// Drives `RDPSND` only while `is_current` holds, retaining `permit` until sent or discarded.
+    RdpsndWithValidity {
+        message: RdpsndServerMessage,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        /// Nonblocking check for the originating connection lifetime.
+        ///
+        /// Checked before `WAVE_KEEP` counting and during event dispatch before mutating channel state or writing.
+        is_current: Box<dyn Fn() -> bool + Send>,
+    },
     Rdpdr(RdpdrServerMessage),
     Rdpeai(RdpeaiServerMessage),
+    /// Drives an AUDIO_INPUT channel only while its originating request remains current.
+    RdpeaiWithValidity {
+        message: RdpeaiServerMessage,
+        /// A nonblocking predicate for the request lifetime.
+        ///
+        /// Checked during event dispatch before mutating channel state or writing.
+        is_current: Box<dyn Fn() -> bool + Send>,
+    },
     Echo(EchoServerMessage),
     SetCredentials(Credentials),
+    /// Accept any of these credentials from the next connection on; see [`RdpServer::set_credential_list`].
+    SetCredentialList(Vec<Credentials>),
     /// Replace or clear the Server Auto-Reconnect Cookie.
     SetAutoReconnectCookie(Option<rdp::session_info::ServerAutoReconnect>),
+    /// The user of the current connection has logged on: tell the client, if it has not been told yet.
+    ///
+    /// See [`RdpServer::set_logon_notification_on_request`].
+    LogonCompleted,
     GetLocalAddr(oneshot::Sender<Option<SocketAddr>>),
+    /// Writes window orders only after RemoteApp negotiation.
+    WindowingOrders(WindowingOrders),
     #[cfg(feature = "egfx")]
     Egfx(EgfxServerMessage),
     /// Trigger an RTT measurement probe (requires auto-detect enabled).
     AutoDetectRttRequest,
     #[cfg(feature = "usb")]
     Usb(UrbdrcServerMessage),
-    /// (macrdp divergence 11) macrdp's own RDPDR drive + smart card channel.
+    /// (macrdp 11) macrdp's own RDPDR drive + smart card channel.
     RdpdrDrive(crate::RdpdrDriveMessage),
-    /// (macrdp divergence 16) macrdp's own URBDRC USB channel.
+    /// (macrdp 16) macrdp's own URBDRC USB channel.
     Urbdrc(crate::UrbdrcServerMessage),
-    /// (macrdp divergence 19) MS-RDPECAM camera channel.
-    Camera(crate::CameraServerMessage),
 }
 
 /// Creates a fresh static-channel processor for each accepted RDP connection.
@@ -1161,31 +1991,62 @@ pub trait StaticChannelFactory: Send {
     fn attach(&self, acceptor: &mut Acceptor);
 }
 
+/// Extends the built-in dynamic channels with fresh processors for each connection.
+///
+/// Factories run in registration order before DRDYNVC negotiation.
+pub trait DynamicChannelFactory: Send {
+    /// Adds processors to the supplied channel set, preserving its existing channels.
+    fn attach(&self, channels: dvc::DrdynvcServer) -> dvc::DrdynvcServer;
+}
+
 impl fmt::Debug for ServerEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Quit(reason) => f.debug_tuple("Quit").field(reason).finish(),
             Self::EvictedByOtherConnection => f.write_str("EvictedByOtherConnection"),
             Self::Disconnect(error) => f.debug_tuple("Disconnect").field(error).finish(),
+            Self::Redirect(redirection) => f.debug_tuple("Redirect").field(redirection).finish(),
+            Self::Clipboard(..) => f.write_str("Clipboard(..)"),
             Self::ClipboardLease { .. } => f.write_str("ClipboardLease(..)"),
             Self::SessionClipboard { .. } => f.write_str("SessionClipboard(..)"),
-            Self::Clipboard(..) => f.write_str("Clipboard(..)"),
+            Self::ClipboardWithCompletion(..) => f.write_str("ClipboardWithCompletion(..)"),
+            Self::ClipboardWithValidity { .. } => f.write_str("ClipboardWithValidity(..)"),
+            Self::DynamicChannelWithCompletion { batch, .. } => f
+                .debug_tuple("DynamicChannelWithCompletion")
+                .field(&batch.channel_id())
+                .finish(),
+            Self::StaticChannelWithCompletion { name, payload, .. } => f
+                .debug_tuple("StaticChannelWithCompletion")
+                .field(&name.as_str())
+                .field(&payload.len())
+                .finish(),
+            Self::StaticChannelJoined(name, _) => f.debug_tuple("StaticChannelJoined").field(&name.as_str()).finish(),
+            Self::CreateDynamicChannel(_) => f.write_str("CreateDynamicChannel(..)"),
+            Self::CloseDynamicChannel { channel_id, .. } => {
+                f.debug_tuple("CloseDynamicChannel").field(channel_id).finish()
+            }
             Self::Rdpsnd(..) => f.write_str("Rdpsnd(..)"),
+            Self::RdpsndWithValidity { .. } => f.write_str("RdpsndWithValidity(..)"),
             Self::Rdpdr(..) => f.write_str("Rdpdr(..)"),
             Self::Rdpeai(..) => f.write_str("Rdpeai(..)"),
+            Self::RdpeaiWithValidity { .. } => f.write_str("RdpeaiWithValidity(..)"),
             Self::Echo(..) => f.write_str("Echo(..)"),
             Self::SetCredentials(..) => f.write_str("SetCredentials(..)"),
+            Self::SetCredentialList(..) => f.write_str("SetCredentialList(..)"),
             Self::SetAutoReconnectCookie(Some(..)) => f.write_str("SetAutoReconnectCookie(Some(..))"),
             Self::SetAutoReconnectCookie(None) => f.write_str("SetAutoReconnectCookie(None)"),
+            Self::LogonCompleted => f.write_str("LogonCompleted"),
             Self::GetLocalAddr(..) => f.write_str("GetLocalAddr(..)"),
+            Self::WindowingOrders(request) => f.debug_tuple("WindowingOrders").field(&request.orders.len()).finish(),
             #[cfg(feature = "egfx")]
             Self::Egfx(..) => f.write_str("Egfx(..)"),
             #[cfg(feature = "usb")]
             Self::Usb(..) => f.write_str("Usb(..)"),
             Self::AutoDetectRttRequest => f.write_str("AutoDetectRttRequest"),
+            // (macrdp 11)
             Self::RdpdrDrive(..) => f.write_str("RdpdrDrive(..)"),
+            // (macrdp 16)
             Self::Urbdrc(..) => f.write_str("Urbdrc(..)"),
-            Self::Camera(..) => f.write_str("Camera(..)"),
         }
     }
 }
@@ -1194,43 +2055,130 @@ pub trait ServerEventSender {
     fn set_sender(&mut self, sender: mpsc::UnboundedSender<ServerEvent>);
 }
 
+/// Cloneable handle for controlling an [`RdpServer`] from other tasks.
+///
+/// Requests use the existing [`ServerEvent`] queue and require the server to be driven concurrently.
+/// They are processed between connections and during active sessions, not during connection negotiation.
+/// Requests fail if the server has been dropped.
+#[derive(Debug, Clone)]
+pub struct RdpServerHandle {
+    sender: mpsc::UnboundedSender<ServerEvent>,
+}
+
+impl RdpServerHandle {
+    /// Queues [`ServerEvent::Quit`] to disconnect the active client or stop an idle server.
+    ///
+    /// After an active client disconnects, the listener continues unless its connection handler stops it.
+    /// Success confirms queuing, not completion.
+    pub fn quit(&self, reason: impl Into<String>) -> ServerResult<()> {
+        self.sender
+            .send(ServerEvent::Quit(reason.into()))
+            .map_err(|_| ServerError::channel("send server quit event"))
+    }
+
+    /// Queues credentials for subsequent incoming connections.
+    ///
+    /// Success confirms queuing, not that the credentials have changed.
+    /// Preempting candidates use the credentials captured when the active session began.
+    pub fn set_credentials(&self, credentials: Credentials) -> ServerResult<()> {
+        self.sender
+            .send(ServerEvent::SetCredentials(credentials))
+            .map_err(|_| ServerError::channel("send server credentials event"))
+    }
+
+    /// Queues [`ServerEvent::LogonCompleted`] to tell the current connection's client that its user has logged on.
+    ///
+    /// Success confirms queuing, not that the client was notified.
+    /// See [`RdpServer::set_logon_notification_on_request`].
+    pub fn logon_completed(&self) -> ServerResult<()> {
+        self.sender
+            .send(ServerEvent::LogonCompleted)
+            .map_err(|_| ServerError::channel("send logon completed event"))
+    }
+
+    /// Queues a list of accepted credentials for subsequent incoming connections; see [`RdpServer::set_credential_list`].
+    ///
+    /// Success confirms queuing, not that the credentials have changed.
+    pub fn set_credential_list(&self, credentials: Vec<Credentials>) -> ServerResult<()> {
+        self.sender
+            .send(ServerEvent::SetCredentialList(credentials))
+            .map_err(|_| ServerError::channel("send server credentials event"))
+    }
+
+    /// Queries the listener address through the server event loop.
+    ///
+    /// Returns the address bound by [`RdpServer::run`], or `None` if it has never bound a listener.
+    /// This does not report addresses owned by an external [`ConnectionSource`].
+    /// The query waits for the event loop to reply and fails if the reply is dropped.
+    pub async fn local_addr(&self) -> ServerResult<Option<SocketAddr>> {
+        let (tx, rx) = oneshot::channel();
+        self.sender
+            .send(ServerEvent::GetLocalAddr(tx))
+            .map_err(|_| ServerError::channel("send server local address request event"))?;
+        rx.await
+            .map_err(|error| ServerError::custom("receive server local address", error))
+    }
+}
+
 impl ServerEvent {
     pub fn create_channel() -> (mpsc::UnboundedSender<Self>, mpsc::UnboundedReceiver<Self>) {
         mpsc::unbounded_channel()
     }
 }
 
-/// The in-flight [`negotiate_candidate`] call for a candidate connection, or a
-/// never-resolving placeholder while none is being negotiated. Borrows the
+/// The in-flight [`negotiate_candidate`] call for one candidate connection,
+/// held in the race's pool of up to `MAX_CONCURRENT_CANDIDATES`. Borrows the
 /// [`NegotiationContext`] the race built.
-type PreemptProbe<'ctx> =
-    core::pin::Pin<Box<dyn Future<Output = Option<(Box<NegotiatedCandidate>, SocketAddr)>> + 'ctx>>;
+type PreemptProbe<'ctx, S> = core::pin::Pin<Box<dyn Future<Output = Option<AuthenticatedConnection<S>>> + 'ctx>>;
 
 /// What resolved first while a session was live, under
 /// [`ConnectionPolicy::Preempt`]: the session itself ending, a
-/// new inbound connection, or the verdict on a [`PreemptProbe`] being
-/// negotiated. The race's `select!` yields one of these and must not
-/// otherwise mutate the probe slot, whose futures it still borrows.
-enum PreemptRace {
+/// new inbound connection, or the verdict on one of the [`PreemptProbe`]s
+/// being negotiated (by its index in the pool). The race's `select!` yields
+/// one of these and must not otherwise mutate the pool, whose futures it
+/// still borrows.
+enum PreemptRace<S> {
     Ended(ServerResult<()>),
-    Accepted(std::io::Result<(TcpStream, SocketAddr)>),
-    Probed(Option<(Box<NegotiatedCandidate>, SocketAddr)>),
+    Accepted(std::io::Result<Option<IncomingConnection<S>>>),
+    Probed(usize, Option<AuthenticatedConnection<S>>),
 }
+
+/// The first probe in `probes` to finish, with its index. It stays pending
+/// while none has finished.
+///
+/// INVARIANT: pending forever on an empty pool; callers gate on it being
+/// non-empty.
+fn next_probe<'a, S>(
+    probes: &'a mut [PreemptProbe<'_, S>],
+) -> impl Future<Output = (usize, Option<AuthenticatedConnection<S>>)> + 'a {
+    core::future::poll_fn(move |cx| {
+        for (index, probe) in probes.iter_mut().enumerate() {
+            if let core::task::Poll::Ready(candidate) = probe.as_mut().poll(cx) {
+                return core::task::Poll::Ready((index, candidate));
+            }
+        }
+        core::task::Poll::Pending
+    })
+}
+
+/// How long a redirected client has to close the connection before the server closes it.
+const REDIRECTION_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq)]
 enum RunState {
     Continue,
     Disconnect,
-    DeactivationReactivation { desktop_size: DesktopSize },
+    /// A Server Redirection PDU was sent: wait for the client to close the connection.
+    Redirected,
+    DeactivationReactivation {
+        desktop_size: DesktopSize,
+    },
 }
 
-/// Which transport a connection ended up on after
-/// [`negotiate_and_authenticate`], carrying the framed stream in the shape the
-/// finalize step needs. The three variants exist to preserve the three
-/// pre-existing finalize behaviours exactly.
+/// Which transport a connection ended up on after [`negotiate_and_authenticate`], carrying the framed stream in the
+/// shape the finalize step needs.
 enum NegotiatedTransport<S> {
-    /// Never upgraded ([`RdpServerSecurity::None`]): finalize without a
-    /// stream shutdown, matching the old `BeginResult::Continue` arm.
+    /// Never upgraded ([`RdpServerSecurity::None`]).
     Continued(TokioFramed<S>),
     /// Upgraded in-band by us ([`TransportTls::Managed`]).
     Tls(Box<TokioFramed<tokio_rustls::server::TlsStream<S>>>),
@@ -1257,15 +2205,63 @@ enum NegotiatedTransport<S> {
 ///
 /// Owns a cloned `RdpServerSecurity` rather than borrowing `&self.opts.security`
 /// — `RdpServerSecurity` is a cheap `Clone` (its `TlsAcceptor` is an `Arc`
-/// underneath) — deliberately: a caller in `run_connection_with` needs `&mut
-/// self` (for `attach_channels`) while a live `PendingConnection` is still in
-/// scope, which a borrowed `security` would conflict with for as long as the
-/// pending connection exists.
+/// underneath) — deliberately: a preempting candidate negotiates through
+/// [`negotiate_candidate`] from a [`NegotiationContext`] snapshot, without
+/// holding the server at all.
 struct PendingConnection {
     security: RdpServerSecurity,
     acceptor: Acceptor,
-    /// (macrdp divergence 18) Told the CredSSP outcome; see [`Self::observe_authentication`].
+    credentials_handler: ServerCredentialsHandler,
+}
+
+#[derive(Default)]
+struct ServerCredentialsHandler {
+    validator: Option<Arc<dyn CredentialValidator>>,
+    require_authenticated: bool,
+    authenticated_credentials: Option<Credentials>,
+    /// The handler told the CredSSP outcome, see [`ConnectionHandler::on_authenticated`].
     auth_observer: Option<SharedConnectionHandler>,
+    /// The client's address, reported with the CredSSP outcome; see [`ConnectionHandler::on_authenticated_from`].
+    peer: Option<SocketAddr>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl ConnectionSetupHandler for ServerCredentialsHandler {
+    async fn handle_credentials(&mut self, credentials: Option<ReceivedCredentials>) -> Result<(), ConnectorError> {
+        let authenticated = resolve_authenticated_credentials(self.validator.clone(), credentials.as_ref())
+            .await
+            .map_err(|error| ConnectorError::custom("credential validation failed", error))?;
+        if self.validator.is_some() && authenticated.is_none() {
+            return Err(ConnectorError::general("no credentials available for validation"));
+        }
+        if self.require_authenticated
+            && self.validator.is_none()
+            && credentials.as_ref().map(|received| received.origin) != Some(CredentialOrigin::CredSspDelegated)
+        {
+            return Err(ConnectorError::general(
+                "connection binder requires authenticated credentials from a validator or CredSSP",
+            ));
+        }
+        self.authenticated_credentials = authenticated.cloned();
+        Ok(())
+    }
+}
+
+struct BoundConnectionGuard {
+    display: Arc<StdMutex<BoundDisplayState>>,
+    input: Arc<StdMutex<Option<Box<dyn RdpServerInputHandler>>>>,
+    credentials: Arc<StdMutex<Option<Credentials>>>,
+}
+
+impl Drop for BoundConnectionGuard {
+    fn drop(&mut self) {
+        self.display.lock().expect("bound display lock poisoned").clear();
+        self.input.lock().expect("bound input lock poisoned").take();
+        self.credentials
+            .lock()
+            .expect("authenticated credentials lock poisoned")
+            .take();
+    }
 }
 
 impl PendingConnection {
@@ -1273,12 +2269,18 @@ impl PendingConnection {
         security: RdpServerSecurity,
         desktop_size: DesktopSize,
         capabilities: Vec<CapabilitySet>,
-        creds: Option<Credentials>,
+        creds: Option<Vec<Credentials>>,
         honor_client_desktop_size: Option<DesktopSize>,
+        honor_client_monitor_layout: bool,
         udp_bind_addr: Option<SocketAddr>,
+        credentials_handler: ServerCredentialsHandler,
     ) -> Self {
-        let mut acceptor = Acceptor::new(security.flag(), desktop_size, capabilities, creds);
+        let mut acceptor = Acceptor::new(security.flag(), desktop_size, capabilities, None);
+        if let Some(creds) = creds {
+            acceptor.set_credential_list(creds);
+        }
         acceptor.set_honor_client_desktop_size(honor_client_desktop_size);
+        acceptor.set_honor_client_monitor_layout(honor_client_monitor_layout);
         // Multitransport requires Enhanced Security: `RdpServerSecurity::None`
         // has nothing to authenticate the sideband transport's TLS with, and
         // matches the reference client's own Enhanced-Security-only gate.
@@ -1296,23 +2298,8 @@ impl PendingConnection {
         Self {
             security,
             acceptor,
-            auth_observer: None,
+            credentials_handler,
         }
-    }
-
-    /// (macrdp divergence 18) Report this connection's CredSSP outcome to `handler`'s
-    /// [`ConnectionHandler::on_authenticated`], including for a preemption candidate.
-    fn observe_authentication(mut self, handler: Option<SharedConnectionHandler>) -> Self {
-        self.auth_observer = handler;
-        self
-    }
-
-    /// Mutable access to the acceptor for the one thing that must happen
-    /// before negotiation: attaching static/dynamic channels. Negotiation
-    /// itself (`negotiate_and_authenticate`) owns the acceptor from here on,
-    /// so this is only available pre-negotiation.
-    fn acceptor_mut(&mut self) -> &mut Acceptor {
-        &mut self.acceptor
     }
 
     /// Negotiate `stream` and, where the security mode provides it,
@@ -1327,7 +2314,37 @@ impl PendingConnection {
     /// `Ok(None)` means the TLS handshake failed and was already logged — the
     /// caller should abandon the connection quietly rather than treat it as a
     /// connection error (preserving the pre-existing `return Ok(())` behaviour).
+    ///
+    /// Bounded by [`NEGOTIATION_TIMEOUT`].
     async fn negotiate_and_authenticate<S>(
+        self,
+        stream: S,
+        tls: TransportTls,
+    ) -> ServerResult<Option<NegotiatedConnection<S>>>
+    where
+        S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
+    {
+        match tokio::time::timeout(
+            NEGOTIATION_TIMEOUT,
+            self.negotiate_and_authenticate_unbounded(stream, tls),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                warn!(
+                    timeout = ?NEGOTIATION_TIMEOUT,
+                    "Negotiation and authentication did not finish in time, dropping the connection"
+                );
+                Err(ServerError::io(
+                    "timed out negotiating and authenticating the connection",
+                    std::io::Error::from(std::io::ErrorKind::TimedOut),
+                ))
+            }
+        }
+    }
+
+    async fn negotiate_and_authenticate_unbounded<S>(
         self,
         stream: S,
         tls: TransportTls,
@@ -1338,7 +2355,7 @@ impl PendingConnection {
         let PendingConnection {
             security,
             mut acceptor,
-            auth_observer,
+            mut credentials_handler,
         } = self;
         let security = &security;
         let framed = TokioFramed::new(stream);
@@ -1370,12 +2387,13 @@ impl PendingConnection {
                         }
                     };
                     let mut framed = TokioFramed::new(accept);
-                    complete_security_upgrade(security, &mut framed, &mut acceptor, auth_observer.as_ref()).await?;
+                    complete_security_upgrade(security, &mut framed, &mut acceptor, &mut credentials_handler).await?;
                     Ok(Some(NegotiatedConnection {
                         transport: NegotiatedTransport::Tls(Box::new(framed)),
                         acceptor,
                         local_addr: None,
-                        link_rtt_ms: None,
+                        authenticated_credentials: credentials_handler.authenticated_credentials,
+                        link_rtt_ms: None, // (macrdp 15)
                     }))
                 }
                 // The stream is already past TLS (terminated at a lower
@@ -1383,12 +2401,13 @@ impl PendingConnection {
                 // tls_acceptor.accept on it.
                 TransportTls::AlreadyDone => {
                     let mut framed = TokioFramed::new(stream);
-                    complete_security_upgrade(security, &mut framed, &mut acceptor, auth_observer.as_ref()).await?;
+                    complete_security_upgrade(security, &mut framed, &mut acceptor, &mut credentials_handler).await?;
                     Ok(Some(NegotiatedConnection {
                         transport: NegotiatedTransport::Offloaded(framed),
                         acceptor,
                         local_addr: None,
-                        link_rtt_ms: None,
+                        authenticated_credentials: credentials_handler.authenticated_credentials,
+                        link_rtt_ms: None, // (macrdp 15)
                     }))
                 }
             },
@@ -1397,7 +2416,8 @@ impl PendingConnection {
                 transport: NegotiatedTransport::Continued(framed),
                 acceptor,
                 local_addr: None,
-                link_rtt_ms: None,
+                authenticated_credentials: credentials_handler.authenticated_credentials,
+                link_rtt_ms: None, // (macrdp 15)
             })),
         }
     }
@@ -1413,9 +2433,1087 @@ struct NegotiatedConnection<S> {
     /// The local address the client reached, when the stream is a socket
     /// the server accepted itself; see [`RdpServer::set_connection_local_addr`].
     local_addr: Option<SocketAddr>,
-    /// (macrdp divergence 15) The accept-time TCP RTT of a preemption candidate,
-    /// sampled while its raw socket was still reachable.
+    authenticated_credentials: Option<Credentials>,
+    /// (macrdp 15) The accept-time TCP RTT of a preemption candidate.
     link_rtt_ms: Option<u32>,
+}
+
+/// A negotiated TCP connection whose session has not started.
+///
+/// Dropping this value closes the connection without attaching session channel backends.
+pub struct PendingSession {
+    connection: NegotiatedConnection<TcpStream>,
+    captured_identity: Option<ironrdp_acceptor::CredsspAuthIdentity>,
+    /// INVARIANT: This token identifies the [`RdpServer`] that created this session.
+    /// [`RdpServer::run_connection_session`] checks it with [`Arc::ptr_eq`].
+    server_id: Arc<()>,
+}
+
+impl PendingSession {
+    /// Returns an identity delegated through CredSSP, if the handshake received one.
+    ///
+    /// Credentials supplied only through ClientInfo are not exposed here.
+    pub fn captured_identity(&self) -> Option<&ironrdp_acceptor::CredsspAuthIdentity> {
+        self.captured_identity.as_ref()
+    }
+}
+
+/// Projects an acceptor credential result to the identity exposed by [`PendingSession`].
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+#[cfg_attr(feature = "__test", doc(hidden))]
+fn captured_credssp_identity(
+    received: Option<&ReceivedCredentials>,
+) -> ServerResult<Option<ironrdp_acceptor::CredsspAuthIdentity>> {
+    received
+        .filter(|received| received.origin == CredentialOrigin::CredSspDelegated)
+        .map(|received| {
+            let credentials = &received.credentials;
+            let username = ironrdp_connector::sspi::Username::new(&credentials.username, credentials.domain.as_deref())
+                .map_err(|error| ServerError::custom("invalid delegated username", error))?;
+            Ok(ironrdp_acceptor::CredsspAuthIdentity {
+                username,
+                password: credentials.password.clone().into(),
+            })
+        })
+        .transpose()
+}
+
+/// State that belongs to a single client connection.
+///
+/// Created when a [`NegotiatedConnection`] enters finalization and dropped
+/// when that connection ends, on every path out of it. Nothing stored here can
+/// outlive its connection or be observed by the next one, so it needs no
+/// manual reset between connections.
+#[derive(Default)]
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+struct ConnectionState {
+    remote_app: Option<ironrdp_acceptor::RemoteAppCapabilities>,
+    max_graphics_size: Option<usize>,
+    /// The static channels this connection negotiated.
+    ///
+    /// Empty until the acceptor hands them back after finalization. Handed to
+    /// the acceptor again for each deactivation-reactivation, and returned
+    /// once that finalization completes.
+    static_channels: StaticChannelSet,
+    /// Whether the client advertised `SUPPORT_HEART_BEAT_PDU` in its GCC
+    /// Client Core Data.
+    client_supports_heartbeat: bool,
+    /// Whether the client advertised `SUPPORT_ERR_INFO_PDU` in its GCC Client
+    /// Core Data. MS-RDPBCGR 3.3.5.7.1 forbids sending it a Server Set Error
+    /// Info PDU unless it did.
+    client_supports_errinfo: bool,
+    /// Auto-detect state, present when the server has auto-detect enabled.
+    ///
+    /// Probes in flight, RTT samples and the session-lifetime lowest RTT all
+    /// describe this connection's network path, so they start over with each
+    /// connection.
+    autodetect: Option<AutoDetectManager>,
+    /// The latest auto-detect measurements, published to the display backend
+    /// through [`DisplayContext::autodetect`].
+    autodetect_handles: AutoDetectHandles,
+    /// Whether the client asked the server to stop sending display updates
+    /// (`SuppressOutput { desktop_rect: None }`), published to the display
+    /// backend through [`DisplayContext::display_suppressed`]. Without it, a
+    /// server keeps streaming high-bitrate EGFX/H.264 frames into a minimized
+    /// client, which accumulates them and locks up its input dispatch for
+    /// seconds on refocus while it chews through the backlog.
+    display_suppressed: Arc<AtomicBool>,
+    #[cfg(feature = "egfx")]
+    gfx_handle: Option<GfxServerHandle>,
+    #[cfg(feature = "usb")]
+    usb_man: ServerUsbManager,
+    /// Abort handle of this connection's pending UDP multitransport accept,
+    /// if one is running. A client that could not establish the sideband
+    /// transport answers with a failure Initiate Multitransport Response,
+    /// often after finalization has completed; the driver uses this to stop
+    /// the accept on [`ConnectionOutput::MultitransportFailed`] instead of
+    /// letting it hold its socket until `multitransport::UDP_ACCEPT_TIMEOUT`.
+    pending_udp_accept_abort: Option<task::AbortHandle>,
+    /// Whether this connection negotiated SOFT_SYNC_TCP_TO_UDP, one of the two
+    /// conditions for migrating a channel onto the sideband transport (see
+    /// [`Self::udp_migration_allowed`]).
+    soft_sync_negotiated: bool,
+    /// Whether this connection may migrate EGFX onto the sideband transport.
+    /// MS-RDPEDYC 3.1.5.3/3.3.5.3.1: Soft-Sync MUST NOT be used unless both
+    /// peers negotiated SOFT_SYNC_TCP_TO_UDP and a successful Initiate
+    /// Multitransport Response was received. Finalization sets it when the
+    /// response came during finalization; the message-channel handler sets it
+    /// when the response comes later, which is the usual case with mstsc,
+    /// whose UDP bootstrap outlasts the TCP finalization.
+    udp_migration_allowed: bool,
+    /// Whether this connection's EGFX data has started going over the
+    /// sideband transport, so the switch is logged once.
+    egfx_on_udp: bool,
+    /// Tunnel payloads that arrived while a Soft-Sync request was waiting for
+    /// its response. The client writes on the tunnel right after sending the
+    /// response over TCP, so its first tunnel data can overtake it; this holds
+    /// that data until the response is in instead of dropping it.
+    early_tunnel_payloads: VecDeque<Vec<u8>>,
+    /// Whether this connection has been sent a cookie, which is what makes it
+    /// eligible for the hourly update when cookies are on request (see
+    /// [`RdpServer::set_auto_reconnect_on_request`]).
+    auto_reconnect_issued: bool,
+    /// What the logon notification needs from the client, while the client has not been sent one yet but will be
+    /// once the embedder signals the logon (see [`RdpServer::set_logon_notification_on_request`]).
+    pending_logon_notification: Option<LogonNotificationRequest>,
+    /// The client's Pointer Capability Set (MS-RDPBCGR 2.2.7.1.5) from the last activation, for
+    /// [`DisplayContext::pointer_cache_size`] and [`DisplayContext::color_pointer_cache_size`].
+    pointer_cache_size: u16,
+    color_pointer_cache_size: u16,
+    /// (macrdp 12) Everything macrdp adds per connection, in one place.
+    #[cfg(feature = "multitransport")]
+    macrdp: macrdp::MacrdpConnectionState,
+}
+
+/// What the client asked for in its logon notification; see [`RdpServer::send_logon_notification`].
+#[derive(Debug, Clone, Copy)]
+struct LogonNotificationRequest {
+    client_info_flags: rdp::client_info::ClientInfoFlags,
+    long_credentials: bool,
+}
+
+/// What processing client data asks the driver to do.
+#[derive(Debug)]
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+enum ConnectionOutput {
+    Keyboard(KeyboardEvent),
+    /// Mouse input from whichever input path owns the mouse.
+    Mouse(MouseEvent),
+    /// The client opened the Advanced Input channel; it comes before the channel's first mouse event.
+    AdvancedInputOpened,
+    DisplayLayout(DisplayControlMonitorLayout),
+    ResponseFrame(Vec<u8>),
+    /// One Tunnel Data PDU for the UDP transport: its RDP_TUNNEL_SUBHEADERs, then its payload, which
+    /// may be empty.
+    ///
+    /// See [MS-RDPEMT] 2.2.2.3 "RDP_TUNNEL_DATA" and 2.2.1.1.1 "RDP_TUNNEL_SUBHEADER".
+    ///
+    /// [MS-RDPEMT]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemt/
+    TunnelData {
+        sub_headers: Vec<ironrdp_rdpemt::TunnelSubHeader>,
+        data: Vec<u8>,
+    },
+    /// The client could not establish the sideband transport, and will not attempt to create one.
+    ///
+    /// See [MS-RDPBCGR] 2.2.15.2 "Client Initiate Multitransport Response PDU" and 3.2.5.15.2 "Sending the Initiate Multitransport Response PDU".
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    MultitransportFailed,
+    Disconnect,
+}
+
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+struct PduContext {
+    io_channel_id: u16,
+    user_channel_id: u16,
+    message_channel_id: Option<u16>,
+    udp_available: bool,
+    now_ms: u64,
+}
+
+#[cfg(feature = "__test")]
+impl PduContext {
+    pub fn new(
+        io_channel_id: u16,
+        user_channel_id: u16,
+        message_channel_id: Option<u16>,
+        udp_available: bool,
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            io_channel_id,
+            user_channel_id,
+            message_channel_id,
+            udp_available,
+            now_ms,
+        }
+    }
+}
+
+struct ConnectionIteration {
+    outputs: Vec<ConnectionOutput>,
+    state: RunState,
+}
+
+impl ConnectionIteration {
+    fn outputs(outputs: Vec<ConnectionOutput>) -> Self {
+        Self {
+            outputs,
+            state: RunState::Continue,
+        }
+    }
+
+    fn state(state: RunState) -> Self {
+        Self {
+            outputs: Vec::new(),
+            state,
+        }
+    }
+}
+
+impl ConnectionState {
+    /// A connection with auto-detect on and nothing negotiated.
+    #[cfg(feature = "__test")]
+    pub fn with_autodetect() -> Self {
+        Self {
+            autodetect: Some(AutoDetectManager::new()),
+            ..Self::default()
+        }
+    }
+
+    /// The handles this connection hands to the display backend, cloned at
+    /// each activation so every call to [`RdpServerDisplay::updates`] on the
+    /// same connection gets the same ones.
+    fn display_context(&self) -> DisplayContext {
+        DisplayContext {
+            display_suppressed: Arc::clone(&self.display_suppressed),
+            autodetect: self.autodetect_handles.clone(),
+            #[cfg(feature = "egfx")]
+            gfx_handle: self.gfx_handle.clone(),
+            pointer_cache_size: self.pointer_cache_size,
+            color_pointer_cache_size: self.color_pointer_cache_size,
+        }
+    }
+
+    fn get_svc_processor<T: SvcProcessor + 'static>(&mut self) -> Option<&mut T> {
+        self.static_channels
+            .get_by_type_mut::<T>()
+            .and_then(|svc| svc.channel_processor_downcast_mut())
+    }
+
+    fn get_channel_id_by_type<T: SvcProcessor + 'static>(&self) -> Option<StaticChannelId> {
+        self.static_channels.get_channel_id_by_type::<T>()
+    }
+
+    /// The ID of a static channel the client joined, or `None` when it did not join it.
+    fn get_channel_id_by_name(&self, name: &ChannelName) -> Option<StaticChannelId> {
+        self.static_channels.get_channel_id_by_channel_name(name)
+    }
+
+    #[cfg(feature = "usb")]
+    fn remove_usb_device(&mut self, dvc_id: DynamicChannelId) {
+        let Some(device) = self.usb_man.router.remove(&dvc_id) else {
+            trace!(dvc_id, "Closed USB device is absent from request router");
+            return;
+        };
+
+        // Set the terminal state before failing waiters: a woken PendingRequest
+        // must not enqueue CANCEL_REQUEST for a removed DVC. The pending map is
+        // shared, so dropping the router entry no longer drops it.
+        device.mark_closed();
+        let pending_requests = device.drain_pending();
+        debug!(
+            dvc_id,
+            pending_requests, "Removed closed USB device from request router"
+        );
+    }
+
+    /// Processes a received frame using driver-supplied transport availability and time.
+    /// Channel processors retain their existing synchronous backend callback contracts,
+    /// which may themselves perform I/O or read a clock.
+    fn dispatch_pdu(
+        &mut self,
+        context: &PduContext,
+        action: Action,
+        frame: &[u8],
+    ) -> ServerResult<Vec<ConnectionOutput>> {
+        match action {
+            Action::FastPath => Ok(self.handle_fastpath(decode(frame).map_err(ServerError::decode)?)),
+            Action::X224 => self.process_x224(context, frame),
+        }
+    }
+
+    /// Takes what the built-in dynamic channels received while processing DRDYNVC data.
+    fn take_dvc_events(&mut self) -> Vec<ConnectionOutput> {
+        let Some(drdynvc) = self.get_svc_processor::<dvc::DrdynvcServer>() else {
+            return Vec::new();
+        };
+        let mut outputs = Vec::new();
+        if let Some(id) = drdynvc.get_channel_id_by_type::<AInputHandler>()
+            && let Some(mut ainput) = drdynvc.dvc_by_id_mut::<AInputHandler>(id)
+        {
+            let ainput = ainput.processor_mut();
+            if ainput.take_opened() {
+                outputs.push(ConnectionOutput::AdvancedInputOpened);
+            }
+            outputs.extend(ainput.take_mouse_events().into_iter().map(ConnectionOutput::Mouse));
+        }
+        if let Some(id) = drdynvc.get_channel_id_by_type::<DisplayControlServer>()
+            && let Some(mut display_control) = drdynvc.dvc_by_id_mut::<DisplayControlServer>(id)
+        {
+            // A client may enqueue a burst while dragging. The last complete
+            // layout supersedes earlier layouts from this same dispatch.
+            if let Some(layout) = display_control
+                .processor_mut()
+                .take_monitor_layouts()
+                .into_iter()
+                .next_back()
+            {
+                outputs.push(ConnectionOutput::DisplayLayout(layout));
+            }
+        }
+        outputs
+    }
+
+    /// Starts `RDPSND` once the client has declined `AUDIO_PLAYBACK_DVC`, which a `DRDYNVC` PDU can report.
+    fn start_deferred_rdpsnd(&mut self, user_channel_id: u16) -> ServerResult<Vec<ConnectionOutput>> {
+        let Some(messages) = self
+            .get_svc_processor::<RdpsndServer>()
+            .and_then(RdpsndServer::start_deferred)
+        else {
+            return Ok(Vec::new());
+        };
+        let channel_id = self
+            .get_channel_id_by_type::<RdpsndServer>()
+            .ok_or_else(|| ServerError::channel("SVC channel not found"))?;
+        let data =
+            server_encode_svc_messages(messages.into(), channel_id, user_channel_id).map_err(ServerError::encode)?;
+        Ok(vec![ConnectionOutput::ResponseFrame(data)])
+    }
+
+    /// Drives the clipboard channel's time-based cleanup.
+    ///
+    /// See [`CLIPRDR_DRIVE_TIMEOUTS_INTERVAL`]. A cleanup failure is logged and
+    /// swallowed: the sweep is best-effort maintenance, and failing it must not
+    /// disconnect an otherwise healthy session.
+    fn drive_cliprdr_timeouts(&mut self, user_channel_id: u16) -> ServerResult<Vec<ConnectionOutput>> {
+        let Some(cliprdr) = self.get_svc_processor::<CliprdrServer>() else {
+            return Ok(Vec::new());
+        };
+
+        let msgs = match cliprdr.drive_timeouts() {
+            Ok(msgs) => Vec::from(msgs),
+            Err(error) => {
+                warn!(%error, "Clipboard timeout cleanup failed");
+                return Ok(Vec::new());
+            }
+        };
+
+        if msgs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Unreachable today: locks and pending requests only accumulate through
+        // a joined channel, so an unjoined one yields no messages above. Kept as
+        // a non-fatal skip because a best-effort sweep must never end the session.
+        let Some(channel_id) = self.get_channel_id_by_type::<CliprdrServer>() else {
+            warn!("Clipboard channel not joined, dropping timeout cleanup messages");
+            return Ok(Vec::new());
+        };
+        let data = server_encode_svc_messages(msgs, channel_id, user_channel_id).map_err(ServerError::encode)?;
+
+        Ok(vec![ConnectionOutput::ResponseFrame(data)])
+    }
+
+    fn process_x224(&mut self, context: &PduContext, frame: &[u8]) -> ServerResult<Vec<ConnectionOutput>> {
+        let message = decode::<X224<mcs::McsMessage<'_>>>(frame).map_err(ServerError::decode)?;
+        match message.0 {
+            mcs::McsMessage::SendDataRequest(data) => {
+                if data.channel_id == context.io_channel_id {
+                    return self.handle_io_channel_data(data);
+                }
+                if Some(data.channel_id) == context.message_channel_id {
+                    let outputs = self.handle_message_channel_data(context.now_ms, data);
+                    // (macrdp 12) The empty Soft-Sync a successful response may owe.
+                    #[cfg(feature = "multitransport")]
+                    let outputs =
+                        self.mt_with_owed_soft_sync(outputs, context.user_channel_id, context.message_channel_id)?;
+                    return Ok(outputs);
+                }
+                let Some(svc) = self.static_channels.get_by_channel_id_mut(data.channel_id) else {
+                    warn!(channel_id = data.channel_id, "Unexpected channel received");
+                    return Ok(Vec::new());
+                };
+                let messages = svc
+                    .process(&data.user_data)
+                    .map_err_kind("svc process", ServerErrorKind::Pdu)?;
+                let mut outputs = Vec::new();
+                if self.get_channel_id_by_type::<dvc::DrdynvcServer>() == Some(data.channel_id) {
+                    outputs.extend(self.encode_drdynvc_output(
+                        context.user_channel_id,
+                        context.udp_available,
+                        data.channel_id,
+                        messages,
+                    )?);
+                    outputs.extend(self.take_dvc_events());
+                    outputs.extend(self.start_deferred_rdpsnd(context.user_channel_id)?);
+                    // (macrdp 12) The two-tunnel Soft-Sync, as soon as both channels are open.
+                    #[cfg(all(feature = "multitransport", feature = "egfx"))]
+                    outputs.extend(self.mt_soft_sync_after_dvc_input(context.user_channel_id)?);
+                    if self
+                        .get_svc_processor::<dvc::DrdynvcServer>()
+                        .is_some_and(|d| d.soft_sync_response_received())
+                    {
+                        while let Some(payload) = self.early_tunnel_payloads.pop_front() {
+                            outputs.extend(self.process_udp_payload(
+                                context.user_channel_id,
+                                context.udp_available,
+                                &payload,
+                            )?);
+                        }
+                    }
+                } else {
+                    outputs.push(ConnectionOutput::ResponseFrame(
+                        server_encode_svc_messages(messages, data.channel_id, context.user_channel_id)
+                            .map_err(ServerError::encode)?,
+                    ));
+                }
+                Ok(outputs)
+            }
+            mcs::McsMessage::DisconnectProviderUltimatum(pdu) if pdu.reason == mcs::DisconnectReason::UserRequested => {
+                Ok(vec![ConnectionOutput::Disconnect])
+            }
+            mcs::McsMessage::DisconnectProviderUltimatum(_) => Ok(Vec::new()),
+            _ => {
+                warn!(name = ironrdp_core::name(&message), "Unexpected MCS message");
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn encode_drdynvc_output(
+        &mut self,
+        user_channel_id: u16,
+        udp_available: bool,
+        channel_id: u16,
+        messages: Vec<ironrdp_svc::SvcMessage>,
+    ) -> ServerResult<Vec<ConnectionOutput>> {
+        let mut outputs = Vec::new();
+        let mut tcp = Vec::new();
+        for message in messages {
+            if udp_available {
+                let payload = message.encode_unframed_pdu().map_err(ServerError::encode)?;
+                let tunneled = match decode::<dvc::pdu::DrdynvcServerPdu>(&payload) {
+                    Ok(dvc::pdu::DrdynvcServerPdu::Data(data)) => {
+                        self.get_svc_processor::<dvc::DrdynvcServer>().is_some_and(|d| {
+                            d.tunnel_for_outgoing_channel(data.channel_id())
+                                == Some(dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP)
+                        })
+                    }
+                    _ => false,
+                };
+                if tunneled {
+                    outputs.push(ConnectionOutput::TunnelData {
+                        sub_headers: Vec::new(),
+                        data: payload,
+                    });
+                    continue;
+                }
+            }
+            tcp.push(message);
+        }
+        if !tcp.is_empty() {
+            outputs.push(ConnectionOutput::ResponseFrame(
+                server_encode_svc_messages(tcp, channel_id, user_channel_id).map_err(ServerError::encode)?,
+            ));
+        }
+        Ok(outputs)
+    }
+
+    fn process_udp_payload(
+        &mut self,
+        user_channel_id: u16,
+        udp_available: bool,
+        payload: &[u8],
+    ) -> ServerResult<Vec<ConnectionOutput>> {
+        let (Some(channel_id), Some(drdynvc)) = (
+            self.get_channel_id_by_type::<dvc::DrdynvcServer>(),
+            self.get_svc_processor::<dvc::DrdynvcServer>(),
+        ) else {
+            warn!("No drdynvc channel, dropping UDP tunnel payload");
+            return Ok(Vec::new());
+        };
+        if drdynvc.soft_sync_awaiting_response() {
+            if self.early_tunnel_payloads.len() < MAX_EARLY_TUNNEL_PAYLOADS {
+                self.early_tunnel_payloads.push_back(payload.to_vec());
+            } else {
+                warn!("Too many tunnel payloads ahead of the Soft-Sync response, dropping one");
+            }
+            return Ok(Vec::new());
+        }
+        // UNTESTED: events the built-in dynamic channels receive over the UDP tunnel are taken below,
+        // as the TCP path's are in `process_x224`. Without that they wait until the next DRDYNVC frame
+        // over TCP. When changing the tunnel path, check that it still takes them after processing.
+        let messages = match drdynvc.process_tunnel(payload) {
+            Ok(messages) => messages,
+            Err(error) => {
+                warn!(%error, "Failed to process UDP tunnel payload, dropping it");
+                return Ok(self.take_dvc_events());
+            }
+        };
+        let mut outputs = self.encode_drdynvc_output(user_channel_id, udp_available, channel_id, messages)?;
+        outputs.extend(self.take_dvc_events());
+        outputs.extend(self.start_deferred_rdpsnd(user_channel_id)?);
+        Ok(outputs)
+    }
+
+    /// Decides whether the connection survives the loss of its UDP transport.
+    ///
+    /// Soft-Sync only moves channels onto a tunnel ([MS-RDPEDYC] 2.2.5.1 "Soft-Sync Request PDU"
+    /// has no TCP tunnel type), its request promised no more of their data over TCP
+    /// (SOFT_SYNC_TCP_FLUSHED), and the tunnel lasts as long as the connection ([MS-RDPEMT] 1.3.3
+    /// "Connection Termination"). A client whose channels moved has nowhere left to read them, so
+    /// the connection ends and the client can reconnect, rather than keep a session it cannot draw.
+    ///
+    /// [MS-RDPEDYC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/
+    /// [MS-RDPEMT]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemt/
+    fn udp_transport_closed(&self) -> ServerResult<()> {
+        if self.egfx_on_udp {
+            warn!("UDP transport lost with EGFX on it, ending the connection");
+            return Err(ServerError::reason(
+                "UDP transport",
+                "lost with dynamic channels moved onto it",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Routes EGFX graphics data over the sideband UDP transport when one is
+    /// up and the channel has migrated, otherwise the normal TCP path.
+    ///
+    /// Opportunistically requests the migration (Soft-Sync,
+    /// [`dvc::DrdynvcServer::request_reliable_udp`]) the first time EGFX has
+    /// data to send after a transport exists: [MS-RDPBCGR] sequencing does not
+    /// give an earlier point where EGFX's dynamic channel id is known to be
+    /// open (dynamic channels open lazily, driven by the client, well after
+    /// the transport could have already come up during multitransport
+    /// bootstrapping). The request is made once per connection: A later attempt
+    /// gets an "already requested" error from
+    /// [`dvc::DrdynvcServer::request_reliable_udp`], which is expected and only
+    /// traced. The request declares the TCP path flushed for the channel
+    /// (SOFT_SYNC_TCP_FLUSHED, [MS-RDPEDYC] 2.2.5.1 "Soft-Sync Request PDU"), so
+    /// its data goes over the tunnel from then on (3.3.5.3.1 "Sending the
+    /// Soft-Sync Request PDU"), whatever the client's response lists.
+    ///
+    /// The outputs are in wire order and carry only [`ConnectionOutput::ResponseFrame`] and
+    /// [`ConnectionOutput::TunnelData`].
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    /// [MS-RDPEDYC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/
+    #[cfg(feature = "egfx")]
+    fn encode_egfx_messages(
+        &mut self,
+        context: &PduContext,
+        messages: Vec<ironrdp_svc::SvcMessage>,
+    ) -> ServerResult<Vec<ConnectionOutput>> {
+        let drdynvc_channel_id = self
+            .get_channel_id_by_type::<dvc::DrdynvcServer>()
+            .ok_or_else(|| ServerError::channel("DRDYNVC channel not found"))?;
+
+        let mut outputs = Vec::new();
+        let mut udp_route = false;
+
+        // `udp_migration_allowed` gates the Soft-Sync Request itself
+        // (`request_reliable_udp` below): MS-RDPEDYC 3.1.5.3/3.3.5.3.1 forbid
+        // it unless both peers negotiated SOFT_SYNC_TCP_TO_UDP and a
+        // successful Initiate Multitransport Response was actually received,
+        // neither of which the sideband transport's own handshake succeeding
+        // (`udp_available`) establishes on its own.
+        let mut newly_on_udp = None;
+        if self.udp_migration_allowed
+            && context.udp_available
+            && let Some(drdynvc) = self.get_svc_processor::<dvc::DrdynvcServer>()
+        {
+            let Some(egfx_dvc_id) = crate::gfx::egfx_channel_id(drdynvc) else {
+                trace!("EGFX channel not open yet, staying on TCP");
+                return self.encode_egfx_over_tcp(context, drdynvc_channel_id, messages);
+            };
+
+            // First time EGFX has data to send after the tunnel exists: ask
+            // to migrate it. "Already requested" (a previous batch already
+            // asked) and "channel not open" (raced with the client closing
+            // it) are both expected steady-state outcomes here, not errors.
+            match drdynvc.request_reliable_udp(vec![egfx_dvc_id]) {
+                Ok(request) => {
+                    let data = server_encode_svc_messages(vec![request], drdynvc_channel_id, context.user_channel_id)
+                        .map_err(ServerError::encode)?;
+                    outputs.push(ConnectionOutput::ResponseFrame(data));
+                    debug!(
+                        egfx_dvc_id,
+                        "Soft-Sync request issued, asking to move EGFX to reliable UDP"
+                    );
+                }
+                Err(error) => trace!(%error, "No Soft-Sync request sent"),
+            }
+
+            // From the request on, not from the client's response: The request
+            // carries SOFT_SYNC_TCP_FLUSHED, "no more data will be sent over
+            // TCP for the specified DVCs" (MS-RDPEDYC 2.2.5.1), and the server
+            // MUST keep using the tunnel it named immediately after sending it
+            // (3.3.5.3.1). The client does not read the tunnel until the
+            // request has arrived (3.2.5.3.1), so data that overtakes it waits.
+            if drdynvc.tunnel_for_outgoing_channel(egfx_dvc_id) == Some(dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP) {
+                udp_route = true;
+                if !self.egfx_on_udp {
+                    newly_on_udp = Some(egfx_dvc_id);
+                }
+            }
+        }
+        if let Some(egfx_dvc_id) = newly_on_udp {
+            self.egfx_on_udp = true;
+            debug!(egfx_dvc_id, "EGFX is now sent over the UDP transport");
+        }
+
+        if udp_route {
+            outputs.extend(self.encode_egfx_over_udp(context, messages)?);
+        } else {
+            outputs.extend(self.encode_egfx_over_tcp(context, drdynvc_channel_id, messages)?);
+        }
+        Ok(outputs)
+    }
+
+    /// Encodes EGFX messages for the UDP tunnel, one Tunnel Data PDU each.
+    ///
+    /// A batch large enough to measure is bracketed as on TCP (see
+    /// [`Self::encode_egfx_over_tcp`]), except that Start and Stop travel in
+    /// RDP_TUNNEL_SUBHEADERs rather than on the MCS message channel
+    /// ([MS-RDPBCGR] 1.3.9): The client counts the bytes that arrive on the
+    /// transport carrying Start, and the graphics are no longer on TCP. Each
+    /// goes in a PDU with no data of its own, so the count is exactly the
+    /// graphics payloads between them whichever way the client orders a
+    /// PDU's sub-headers and data.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    #[cfg(feature = "egfx")]
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
+    fn encode_egfx_over_udp(
+        &mut self,
+        context: &PduContext,
+        messages: Vec<ironrdp_svc::SvcMessage>,
+    ) -> ServerResult<Vec<ConnectionOutput>> {
+        let payloads = messages
+            .iter()
+            .map(ironrdp_svc::SvcMessage::encode_unframed_pdu)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ServerError::encode)?;
+        let len = payloads.iter().map(Vec::len).sum();
+
+        let mut outputs = Vec::new();
+        let start = self
+            .autodetect
+            .as_mut()
+            .and_then(|ad| ad.begin_bandwidth_measure(len, context.now_ms));
+        let bracketed = start.is_some();
+        if let Some(start) = start {
+            trace!(len, "Bracketing a UDP graphics write for a bandwidth measurement");
+            outputs.push(ConnectionOutput::TunnelData {
+                sub_headers: vec![autodetect_sub_header(&start)?],
+                data: Vec::new(),
+            });
+        }
+        outputs.extend(payloads.into_iter().map(|data| ConnectionOutput::TunnelData {
+            sub_headers: Vec::new(),
+            data,
+        }));
+        if bracketed
+            && let Some(stop) = self
+                .autodetect
+                .as_mut()
+                .and_then(AutoDetectManager::end_bandwidth_measure)
+        {
+            outputs.push(ConnectionOutput::TunnelData {
+                sub_headers: vec![autodetect_sub_header(&stop)?],
+                data: Vec::new(),
+            });
+        }
+        Ok(outputs)
+    }
+
+    #[cfg(feature = "egfx")]
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
+    fn encode_egfx_over_tcp(
+        &mut self,
+        context: &PduContext,
+        drdynvc_channel_id: u16,
+        messages: Vec<ironrdp_svc::SvcMessage>,
+    ) -> ServerResult<Vec<ConnectionOutput>> {
+        let data = server_encode_svc_messages(messages, drdynvc_channel_id, context.user_channel_id)
+            .map_err(ServerError::encode)?;
+
+        // Measure bandwidth across this write when it is large enough to
+        // say something about the link: Start, the graphics data and Stop
+        // go out back to back on the same stream, so the client times a
+        // burst rather than whatever idle stretch a fixed window happens
+        // to span.
+        let mut outputs = Vec::new();
+        if let (Some(ad), Some(message_channel_id)) = (self.autodetect.as_mut(), context.message_channel_id)
+            && let Some(start) = ad.begin_bandwidth_measure(data.len(), context.now_ms)
+        {
+            outputs.push(ConnectionOutput::ResponseFrame(encode_autodetect_request(
+                start,
+                message_channel_id,
+                context.user_channel_id,
+            )?));
+        }
+        outputs.push(ConnectionOutput::ResponseFrame(data));
+        // Only a bracket this batch opened is still pending here, so the manager
+        // returns a Stop for exactly that one, and `None` when no Start was sent.
+        if let Some(message_channel_id) = context.message_channel_id
+            && let Some(stop) = self
+                .autodetect
+                .as_mut()
+                .and_then(AutoDetectManager::end_bandwidth_measure)
+        {
+            outputs.push(ConnectionOutput::ResponseFrame(encode_autodetect_request(
+                stop,
+                message_channel_id,
+                context.user_channel_id,
+            )?));
+        }
+        Ok(outputs)
+    }
+
+    /// Records a client Auto-Detect Response, whether it came on the MCS
+    /// message channel or in a sub-header on the UDP tunnel.
+    fn record_autodetect_response(&mut self, now_ms: u64, response: &rdp::autodetect::AutoDetectResponse) {
+        let Some(ad) = self.autodetect.as_mut() else {
+            return;
+        };
+        match ad.handle_response(response, now_ms) {
+            AutoDetectOutcome::Rtt(rtt_ms) => {
+                self.autodetect_handles.rtt.store(rtt_ms, Ordering::Relaxed);
+                // A matched RTT sample always updates the session-lifetime low in the
+                // same call (see `handle_response`'s RttResponse arm), so it is available
+                // unconditionally here, not just on a new low.
+                let baseline_rtt_ms = ad
+                    .baseline_rtt_ms()
+                    .expect("handle_response just recorded a sample above");
+                self.autodetect_handles
+                    .baseline_rtt
+                    .store(baseline_rtt_ms, Ordering::Relaxed);
+                debug!(
+                    rtt_ms,
+                    baseline_rtt_ms,
+                    seq = response.sequence_number(),
+                    "RTT measured"
+                );
+            }
+            AutoDetectOutcome::Bandwidth(Some(bandwidth_kbps)) => {
+                self.autodetect_handles
+                    .bandwidth
+                    .store(bandwidth_kbps, Ordering::Relaxed);
+                self.autodetect_handles
+                    .bandwidth_generation
+                    .fetch_add(1, Ordering::Release);
+                // Logging the whole response, not just the computed figure: a
+                // damage-driven video source makes any single measurement
+                // window's byte count wildly bimodal (near-idle vs. a real
+                // frame landing in it), so bandwidth_kbps alone reads as
+                // noise without the response's time_delta_ms/byte_count
+                // alongside it to show why.
+                debug!(bandwidth_kbps, ?response, "Bandwidth measured");
+            }
+            AutoDetectOutcome::Bandwidth(None) => {
+                // The manager just cleared its own figure rather than keep
+                // reporting a stale one (see `handle_response`'s doc comment);
+                // mirror that here so the exposed handle does not disagree.
+                self.autodetect_handles.bandwidth.store(u32::MAX, Ordering::Relaxed);
+                self.autodetect_handles
+                    .bandwidth_generation
+                    .fetch_add(1, Ordering::Release);
+                trace!(
+                    seq = response.sequence_number(),
+                    "Bandwidth measurement completed without a usable figure"
+                );
+            }
+            AutoDetectOutcome::Unmatched => {
+                trace!(seq = response.sequence_number(), "Unmatched auto-detect response");
+            }
+        }
+    }
+
+    /// Records the auto-detect responses carried in sub-headers on the UDP
+    /// tunnel, where the client may return Bandwidth Measure Results for a
+    /// measurement started there ([MS-RDPBCGR] 1.3.9). Results that come
+    /// back on the message channel instead go through
+    /// [`Self::handle_message_channel_data`].
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    fn record_tunnel_sub_headers(&mut self, now_ms: u64, sub_headers: &[ironrdp_rdpemt::TunnelSubHeader]) {
+        for response in sub_headers.iter().filter_map(autodetect_response_from_sub_header) {
+            self.record_autodetect_response(now_ms, &response);
+        }
+    }
+
+    /// Encodes the auto-detect requests due at an RTT probe tick, in the order they are sent: the
+    /// RTT request, the network characteristics result, then a bandwidth measurement PDU.
+    ///
+    /// Auto-detect requests ride the MCS message channel ([MS-RDPBCGR] 2.2.14.3). With auto-detect
+    /// off, or no message channel negotiated (the client did not request it), there is nowhere to
+    /// send them and there are none.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    fn drive_autodetect(&mut self, context: &PduContext) -> ServerResult<Vec<Vec<u8>>> {
+        let (Some(ad), Some(message_channel_id)) = (self.autodetect.as_mut(), context.message_channel_id) else {
+            return Ok(Vec::new());
+        };
+        let user_channel_id = context.user_channel_id;
+        ad.expire_stale_probes(context.now_ms, crate::autodetect::RTT_PROBE_MAX_AGE_MS);
+        let request = ad.send_rtt_request(context.now_ms);
+        let mut frames = vec![encode_autodetect_request(request, message_channel_id, user_channel_id)?];
+
+        // Report the measured characteristics to the client
+        // ([MS-RDPBCGR] 2.2.14.1.5). The client does not reply. Sent only
+        // once both RTT and bandwidth are known, and paced independently
+        // of this probe cadence, so a fast caller does not turn into a
+        // fast stream of unsolicited PDUs.
+        if let Some(result) = ad.build_netchar_result(context.now_ms) {
+            frames.push(encode_autodetect_request(result, message_channel_id, user_channel_id)?);
+        }
+
+        // While no large graphics write has been bracketed recently (see
+        // `encode_egfx_over_tcp` and `encode_egfx_over_udp`), measure
+        // bandwidth over a window of ticks: Start on one, Stop several later,
+        // with ordinary traffic in between counted by the client, then a
+        // Bandwidth Measure Results PDU in reply. Until one has completed
+        // there is no characteristics result to send.
+        if let Some(pdu) = ad.build_bandwidth_measure() {
+            frames.push(encode_autodetect_request(pdu, message_channel_id, user_channel_id)?);
+        }
+        Ok(frames)
+    }
+
+    fn handle_message_channel_data(&mut self, now_ms: u64, data: SendDataRequest<'_>) -> Vec<ConnectionOutput> {
+        let mut outputs = Vec::new();
+        match decode::<rdp::message_channel::ClientMessageChannelPdu>(data.user_data.as_ref()) {
+            Ok(rdp::message_channel::ClientMessageChannelPdu::AutoDetectResponse(pdu)) => {
+                self.record_autodetect_response(now_ms, &pdu.response);
+            }
+            Ok(rdp::message_channel::ClientMessageChannelPdu::MultitransportResponse(pdu)) => {
+                // A failure code is not a decode error: the client is correctly reporting
+                // that the sideband UDP attempt failed, and the session continues on the
+                // main transport either way.
+                debug!(
+                    request_id = pdu.request_id,
+                    success = pdu.is_success(),
+                    hr_response = format!("{:#x}", pdu.hr_response),
+                    "Received Initiate Multitransport Response"
+                );
+                // E_ABORT: the client could not establish the multitransport
+                // connection (MS-RDPBCGR 2.2.15.2), so no UDP handshake is coming.
+                if !pdu.is_success() {
+                    outputs.push(ConnectionOutput::MultitransportFailed);
+                }
+                // A success after finalization, the usual order with mstsc,
+                // completes the condition finalization could not see (see
+                // `udp_migration_allowed`), so EGFX can migrate from here on.
+                if pdu.is_success() && self.soft_sync_negotiated && !self.udp_migration_allowed {
+                    self.udp_migration_allowed = true;
+                    debug!("Multitransport confirmed after finalization, EGFX may migrate to UDP");
+                }
+                // (macrdp 12)
+                #[cfg(feature = "multitransport")]
+                self.mt_on_response(&pdu);
+            }
+            Err(error) => {
+                warn!(error = format!("{error:#}"), "Unhandled MCS message channel PDU");
+            }
+        }
+        outputs
+    }
+
+    /// Whether Advanced Input owns mouse delivery on this connection.
+    ///
+    /// A closed channel is removed from DRDYNVC, so core mouse input is delivered again after
+    /// the client closes it.
+    fn advanced_input_owns_mouse(&self) -> bool {
+        self.static_channels
+            .get_by_type::<dvc::DrdynvcServer>()
+            .and_then(|svc| svc.channel_processor_downcast_ref::<dvc::DrdynvcServer>())
+            .and_then(|drdynvc| {
+                let id = drdynvc.get_channel_id_by_type::<AInputHandler>()?;
+                drdynvc.dvc_by_id::<AInputHandler>(id)
+            })
+            .is_some_and(|ainput| ainput.processor().owns_mouse)
+    }
+
+    fn handle_input_event(&self, input: InputEventPdu) -> Vec<ConnectionOutput> {
+        let core_mouse = !self.advanced_input_owns_mouse();
+        let mouse_output = |event: MouseEvent| core_mouse.then_some(ConnectionOutput::Mouse(event));
+        input
+            .0
+            .into_iter()
+            .filter_map(|event| match event {
+                ironrdp_pdu::input::InputEvent::ScanCode(key) => {
+                    Some(ConnectionOutput::Keyboard((key.key_code, key.flags).into()))
+                }
+                ironrdp_pdu::input::InputEvent::Unicode(key) => {
+                    Some(ConnectionOutput::Keyboard((key.unicode_code, key.flags).into()))
+                }
+                ironrdp_pdu::input::InputEvent::Sync(sync) => Some(ConnectionOutput::Keyboard(sync.flags.into())),
+                ironrdp_pdu::input::InputEvent::Mouse(mouse) => mouse_output(mouse.into()),
+                ironrdp_pdu::input::InputEvent::MouseX(mouse) => mouse_output(mouse.into()),
+                ironrdp_pdu::input::InputEvent::MouseRel(mouse) => mouse_output(mouse.into()),
+                ironrdp_pdu::input::InputEvent::Unused(_) => None,
+            })
+            .collect()
+    }
+
+    fn handle_fastpath(&self, input: FastPathInput) -> Vec<ConnectionOutput> {
+        let core_mouse = !self.advanced_input_owns_mouse();
+        let mouse_output = |event: MouseEvent| core_mouse.then_some(ConnectionOutput::Mouse(event));
+        input
+            .input_events()
+            .iter()
+            .filter_map(|event| match *event {
+                FastPathInputEvent::KeyboardEvent(flags, key) => Some(ConnectionOutput::Keyboard((key, flags).into())),
+                FastPathInputEvent::UnicodeKeyboardEvent(flags, key) => {
+                    Some(ConnectionOutput::Keyboard((key, flags).into()))
+                }
+                FastPathInputEvent::SyncEvent(flags) => Some(ConnectionOutput::Keyboard(flags.into())),
+                FastPathInputEvent::MouseEvent(mouse) => mouse_output(mouse.into()),
+                FastPathInputEvent::MouseEventEx(mouse) => mouse_output(mouse.into()),
+                FastPathInputEvent::MouseEventRel(mouse) => mouse_output(mouse.into()),
+                FastPathInputEvent::QoeEvent(quality) => {
+                    warn!(quality, "Received QoE");
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn handle_io_channel_data(&mut self, data: SendDataRequest<'_>) -> ServerResult<Vec<ConnectionOutput>> {
+        let control: rdp::headers::ShareControlHeader = decode(data.user_data.as_ref()).map_err(ServerError::decode)?;
+
+        match control.share_control_pdu {
+            ShareControlPdu::Data(header) => match header.share_data_pdu {
+                rdp::headers::ShareDataPdu::Input(pdu) => {
+                    return Ok(self.handle_input_event(pdu));
+                }
+
+                rdp::headers::ShareDataPdu::ShutdownRequest => {
+                    return Ok(vec![ConnectionOutput::Disconnect]);
+                }
+
+                // Client requests the server stop or resume sending display
+                // updates. mstsc sends `desktop_rect: None` on minimize and
+                // `desktop_rect: Some(rect)` on refocus. Without honoring
+                // this, the server keeps streaming high-bitrate EGFX/H.264
+                // frames into a minimized client; on refocus the client
+                // must chew through the accumulated backlog before it can
+                // present the current frame, locking up its input dispatch
+                // for seconds. Flagging the shared `display_suppressed`
+                // lets the display backend skip frame emission while it's
+                // set.
+                rdp::headers::ShareDataPdu::SuppressOutput(pdu) => {
+                    let suppress = pdu.desktop_rect.is_none();
+                    self.display_suppressed.store(suppress, Ordering::Relaxed);
+                    debug!(suppress, "Client suppress-output state changed");
+                }
+
+                // Client asks the server to redraw a rectangle — typical on
+                // refocus after a minimize. Clear the suppress flag so the
+                // backend resumes emission and treat this as "client wants
+                // updates again." (The flag would also be cleared by the
+                // `SuppressOutput { Some(rect) }` that usually accompanies
+                // this; clearing here is belt-and-braces against clients
+                // that send only one of the two.)
+                rdp::headers::ShareDataPdu::RefreshRectangle(_) => {
+                    if self.display_suppressed.swap(false, Ordering::Relaxed) {
+                        debug!("Client RefreshRectangle cleared suppress-output state");
+                    }
+                }
+
+                rdp::headers::ShareDataPdu::FrameAcknowledge(_) if self.autodetect.is_some() => {}
+                unexpected => {
+                    warn!(?unexpected, "Unexpected share data pdu");
+                }
+            },
+
+            unexpected => {
+                warn!(?unexpected, "Unexpected share control");
+            }
+        }
+
+        Ok(Vec::new())
+    }
+
+    /// Encodes window orders as Fast-Path Orders updates, all fragments back to back.
+    ///
+    /// Fails when RemoteApp, or the support level an order requires, was not negotiated, or when
+    /// the update exceeds the graphics limit.
+    fn encode_windowing_orders(
+        &self,
+        server_max_request_size: u32,
+        orders: &[WindowingOrder],
+    ) -> ServerResult<Vec<u8>> {
+        let remote_app = self
+            .remote_app
+            .as_ref()
+            .ok_or_else(|| ServerError::reason("window orders", "RemoteApp was not negotiated"))?;
+        if !remote_app
+            .rail
+            .support_level
+            .contains(rdp::capability_sets::RailSupportLevel::SHELL_INTEGRATION_SUPPORTED)
+            && orders.iter().any(|order| match order {
+                WindowingOrder::Window(order) => match &order.body {
+                    WindowOrderBody::Icon(icon) => icon.overlay,
+                    WindowOrderBody::State(state) => state.overlay_description.is_some() || state.icon_overlay_null,
+                    WindowOrderBody::Deleted => false,
+                },
+                _ => false,
+            })
+        {
+            return Err(ServerError::reason(
+                "window orders",
+                "shell integration support was not negotiated",
+            ));
+        }
+        if remote_app.window_list.support_level != rdp::capability_sets::WindowSupportLevel::SupportedEx
+            && orders.iter().any(WindowingOrder::requires_extended_support)
+        {
+            return Err(ServerError::reason(
+                "window orders",
+                "extended Window List support was not negotiated",
+            ));
+        }
+        let count = u16::try_from(orders.len()).map_err(|error| ServerError::custom("window order count", error))?;
+        let maximum = usize::try_from(server_max_request_size)
+            .map_err(|error| ServerError::custom("window update limit", error))?
+            .max(MAX_FASTPATH_UPDATE_SIZE)
+            .min(self.max_graphics_size.unwrap_or(0).max(MAX_FASTPATH_UPDATE_SIZE));
+        let length = orders
+            .iter()
+            .try_fold(2 /* numberOrders */, |length: usize, order| {
+                length.checked_add(order.size()).filter(|length| *length <= maximum)
+            })
+            .ok_or_else(|| ServerError::reason("window orders", "update exceeds the graphics limit"))?;
+        // INVARIANT: The buffer holds numberOrders plus each order's encoded size.
+        let mut data = vec![0; length];
+        let mut cursor = ironrdp_core::WriteCursor::new(&mut data);
+        cursor.write_u16(count);
+        for order in orders {
+            order.encode(&mut cursor).map_err(ServerError::encode)?;
+        }
+
+        let mut update = Vec::with_capacity(data.len());
+        let mut fragments = UpdateFragmenter::new(UpdateCode::Orders, data);
+        let mut buffer = vec![0; fragments.size_hint()];
+        while let Some(written) = fragments.next(&mut buffer) {
+            update.extend_from_slice(&buffer[..written]);
+        }
+        Ok(update)
+    }
+
+    /// Encodes a Server Set Error Info PDU carrying `error_info`.
+    ///
+    /// Returns `None` for a client that did not set RNS_UD_CS_SUPPORT_ERRINFO_PDU, which must not
+    /// be sent the PDU ([MS-RDPBCGR 3.3.5.7.1]). `pduSource` is 0 ([MS-RDPBCGR 2.2.5.1.1]).
+    ///
+    /// [MS-RDPBCGR 2.2.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a21a1bd9-2303-49c1-90ec-3932435c248c
+    /// [MS-RDPBCGR 3.3.5.7.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/e895ef8f-829a-4166-ad29-7d64d200c136
+    fn encode_error_info(
+        &self,
+        io_channel_id: u16,
+        user_channel_id: u16,
+        error_info: ErrorInfo,
+    ) -> ServerResult<Option<Vec<u8>>> {
+        if !self.client_supports_errinfo {
+            return Ok(None);
+        }
+        let pdu = rdp::headers::ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(error_info));
+        encode_share_data_pdu(pdu, 0, io_channel_id, user_channel_id).map(Some)
+    }
 }
 
 /// Advance a stream that is now past the security upgrade: mark the acceptor
@@ -1435,7 +3533,7 @@ async fn complete_security_upgrade<S>(
     security: &RdpServerSecurity,
     framed: &mut TokioFramed<S>,
     acceptor: &mut Acceptor,
-    auth_observer: Option<&SharedConnectionHandler>,
+    credentials_handler: &mut ServerCredentialsHandler,
 ) -> ServerResult<()>
 where
     S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
@@ -1448,20 +3546,19 @@ where
         // uses this value in practice.
         let client_name = "rdp-client".to_owned();
 
-        let result = ironrdp_acceptor::accept_credssp(
+        let result = ironrdp_acceptor::accept_credssp_with(
             framed,
             acceptor,
             &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
             client_name.into(),
             pub_key.clone(),
             None,
+            credentials_handler,
         )
         .await;
-        // (macrdp divergence 18) After `mark_security_upgrade_as_done`, so a pre-TLS
-        // negotiation blip can't report a failed login.
-        with_connection_handler(auth_observer, |h| {
+        with_connection_handler(credentials_handler.auth_observer.as_ref(), |h| {
             let reason = result.as_ref().err().map(ToString::to_string);
-            h.on_authenticated(result.is_ok(), reason.as_deref());
+            h.on_authenticated_from(credentials_handler.peer, result.is_ok(), reason.as_deref());
         });
         result.map_err_kind("accept_credssp", ServerErrorKind::Connector)?;
     }
@@ -1476,43 +3573,85 @@ where
 /// exceeding it is not an error, it just degrades to an abrupt drop.
 const EVICTION_GRACE: Duration = Duration::from_millis(750);
 
+/// How long the server waits for the client to close a connection that an error ended, whether or not the error sent
+/// the client a last PDU.
+/// The errors that send one happen before the session streams anything, so the client has little left to read.
+/// After an error that sent nothing, only a client that stays connected holds the server, and one that has already gone
+/// ends the wait at once.
+/// A client that never closes the connection holds the server for this long, so the next client waits too, unless it
+/// takes the session over, which waits at most [`EVICTION_GRACE`].
+const ERROR_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long the server waits for the client to close a session that ended without an error.
+/// The client may still be decoding frames sent before the reason and the ultimatum, so this matches
+/// [`FINAL_FLUSH_TIMEOUT`].
+/// A client that never closes the connection holds the server for this long, so the next client waits too, unless it
+/// takes the session over, which waits at most [`EVICTION_GRACE`].
+const CLOSE_TIMEOUT: Duration = FINAL_FLUSH_TIMEOUT;
+
+/// How long the client loop, at its end, writes what is still queued (a
+/// Deactivate All, a disconnect reason, the rest of a frame). A peer that
+/// does not read must not hold the loop until TCP gives up. Longer than
+/// `EVICTION_GRACE`, because a resize goes on on the same connection.
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+const FINAL_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How long a candidate gets to complete negotiation and authentication before
 /// it is abandoned.
 ///
 /// This bound is load-bearing, not a tidiness measure: `negotiate_candidate`
 /// blocks on socket reads, so without it a peer that completes the TCP
-/// handshake and then sends NOTHING parks the probe forever — which stalls
-/// accepts for the rest of the session (the accept arm is gated on `!probing`)
-/// and, once the live session ends, hangs the whole accept loop on the handoff
-/// await with no way left to observe [`ServerEvent::Quit`]. Generous enough for
+/// handshake and then sends NOTHING parks the probe forever — which holds a
+/// pool slot for the rest of the session (the accept arm closes once
+/// [`MAX_CONCURRENT_CANDIDATES`] are in flight) and, once the live session
+/// ends, hangs the whole accept loop on the handoff await with no way left to
+/// observe [`ServerEvent::Quit`]. Generous enough for
 /// TLS + CredSSP over a slow link, which is sub-second on a healthy one.
 ///
-/// # Known limitation: one candidate is negotiated at a time
-///
-/// `run()`'s race holds a SINGLE probe slot (`probe`/`probing`), so a peer
-/// that has already cleared [`ConnectionHandler::on_accept`] and then merely
-/// STALLS its handshake (a well-formed X.224 Connection Request, then
-/// silence before TLS — `on_accept` cannot see this in advance, since it
-/// already returned `true` for this peer) occupies the slot for up to this
-/// whole timeout, during which the accept arm is gated off and no OTHER
-/// candidate — including a legitimate one — can even begin negotiating. The
-/// live session itself is unaffected either way (this only withholds
-/// PREEMPTION, never breaks it), and it is not a regression against master's
-/// queue-behind default. But it means `on_accept` bounds who may ATTEMPT a
-/// takeover, not how long one attempt can hold up every other. Closing this
-/// properly needs a small pool of concurrent probe slots rather than one;
-/// not done here.
+/// Up to [`MAX_CONCURRENT_CANDIDATES`] candidates negotiate at once, so a
+/// candidate that stalls its handshake holds one slot for this long, not the
+/// whole server.
 const CANDIDATE_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long the accept loop will wait, AFTER the live session has ended, for a
-/// candidate that is still mid-negotiation.
+/// How many candidates `run()`'s race negotiates at once under
+/// [`ConnectionPolicy::Preempt`].
+///
+/// With a single slot, a peer that cleared [`ConnectionHandler::on_accept`]
+/// and then stalled its handshake (silence after the TCP handshake, or a
+/// well-formed X.224 Connection Request and then nothing before TLS) kept
+/// every other newcomer in the listen backlog for up to
+/// [`CANDIDATE_NEGOTIATION_TIMEOUT`]; a handful of silent sockets, reopened as
+/// they timed out, kept the server from negotiating anyone, a legitimate
+/// client included. The same applied with no session live, since the first
+/// newcomer is then the connection being served and the next one the only
+/// candidate.
+///
+/// With a pool, stalling the server takes this many stalled handshakes at
+/// once, each paying a TCP handshake and getting through `on_accept`, which is
+/// where a per-address limit belongs (a rate limiter, an allowlist). When the
+/// pool is full, newcomers wait in the listen backlog until a slot frees.
+/// Each slot costs a pending handshake's buffers.
+///
+/// The pool bounds what one stalled handshake costs; it doesn't stop a peer
+/// that keeps eight open from filling it. Limiting that per address is the
+/// embedder's job, in `on_accept`. A connection with no peer address never
+/// reaches `on_accept`, so an embedder serving such a transport needs its own
+/// limit in front of the server.
+const MAX_CONCURRENT_CANDIDATES: usize = 8;
+
+/// How long the accept loop will wait, AFTER the live session has ended, for
+/// one of the candidates still mid-negotiation to authenticate.
+///
+/// One budget for the whole pool, not per candidate: the first candidate to
+/// authenticate within it is served next, a candidate that fails doesn't end
+/// the wait, and every candidate still negotiating when one wins, or when the
+/// budget runs out, is dropped (it can reconnect).
 ///
 /// Deliberately short and separate from [`CANDIDATE_NEGOTIATION_TIMEOUT`]:
 /// while this wait is in progress the loop is servicing nothing — no accepts,
 /// no [`ServerEvent`]s, not even [`ServerEvent::Quit`] — so it is the window in
-/// which an unauthenticated peer can make the server look hung. A candidate
-/// that cannot finish within it is dropped and simply reconnects; holding the
-/// whole listener for it is the worse trade.
+/// which an unauthenticated peer can make the server look hung; holding the
+/// whole listener for a slow candidate is the worse trade.
 const CANDIDATE_HANDOFF_GRACE: Duration = Duration::from_millis(750);
 
 /// How long a just-evicted peer is barred from preempting its way back in —
@@ -1604,18 +3743,17 @@ fn refuse_reconnect_from_evicted(
 /// [`RdpServer::serve_negotiated`], from `self`.
 struct NegotiationContext {
     opts: RdpServerOptions,
-    creds: Option<Credentials>,
+    creds: Option<Vec<Credentials>>,
+    credssp_backend: CredsspBackend,
     display: Arc<Mutex<Box<dyn RdpServerDisplay>>>,
-    /// (macrdp divergence 18) So a candidate's CredSSP outcome is audited too.
+    credential_validator: Option<Arc<dyn CredentialValidator>>,
+    requires_authenticated_credentials: bool,
+    /// Told the candidate's CredSSP outcome, see [`ConnectionHandler::on_authenticated`].
     connection_handler: Option<SharedConnectionHandler>,
+    /// Whether a graphics pipeline factory is configured, so the RDP Negotiation Response advertises the pipeline.
+    #[cfg(feature = "egfx")]
+    offers_graphics_pipeline: bool,
 }
-
-/// A candidate that has negotiated AND authenticated, and so has earned the
-/// right to evict the live session. Everything needed to resume at
-/// finalization, which [`RdpServer::serve_negotiated`] does once it wins --
-/// just [`PendingConnection::negotiate_and_authenticate`]'s own result type,
-/// named for what it means in this context.
-type NegotiatedCandidate = NegotiatedConnection<TcpStream>;
 
 /// Negotiate and authenticate a candidate connection against a cloned `ctx`,
 /// touching no `&mut self` — which is what lets this run inside
@@ -1628,22 +3766,44 @@ type NegotiatedCandidate = NegotiatedConnection<TcpStream>;
 /// [`ConnectionPolicy::Preempt`]). On any failure — a
 /// malformed or non-RDP handshake, TLS rejected, CredSSP rejected — returns
 /// `None` and the live session is left completely undisturbed.
-async fn negotiate_candidate(
+async fn negotiate_candidate<S>(
     ctx: &NegotiationContext,
-    stream: TcpStream,
-    peer: SocketAddr,
-) -> Option<(Box<NegotiatedCandidate>, SocketAddr)> {
+    incoming: IncomingConnection<S>,
+) -> Option<AuthenticatedConnection<S>>
+where
+    S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
+{
+    let IncomingConnection {
+        stream,
+        tls,
+        peer,
+        local_addr,
+        tag,
+        link_rtt_ms,
+    } = incoming;
     let size = ctx.display.lock().await.size().await;
     let capabilities = capabilities::capabilities(&ctx.opts, size);
-    let pending = PendingConnection::new(
+    let mut pending = PendingConnection::new(
         ctx.opts.security.clone(),
         size,
         capabilities,
         ctx.creds.clone(),
         ctx.opts.honor_client_desktop_size,
+        ctx.opts.honor_client_monitor_layout,
         ctx.opts.udp_bind_addr,
-    )
-    .observe_authentication(ctx.connection_handler.clone());
+        ServerCredentialsHandler {
+            validator: ctx.credential_validator.clone(),
+            require_authenticated: ctx.requires_authenticated_credentials,
+            auth_observer: ctx.connection_handler.clone(),
+            peer,
+            ..ServerCredentialsHandler::default()
+        },
+    );
+    pending.acceptor.set_credssp_backend(ctx.credssp_backend);
+    #[cfg(feature = "egfx")]
+    pending
+        .acceptor
+        .set_graphics_pipeline_offer(ctx.offers_graphics_pipeline);
 
     // NOTE: deliberately NO channel attachment here. Building the cliprdr /
     // sound / gfx backends means running user-supplied factories for a peer
@@ -1655,14 +3815,16 @@ async fn negotiate_candidate(
     // the static channel set until it processes the MCS Connect Initial, which
     // happens there, not in `accept_begin`.
 
-    let local_addr = stream.local_addr().ok();
-    let link_rtt_ms = tcp_srtt_ms(&stream);
-    match pending.negotiate_and_authenticate(stream, TransportTls::Managed).await {
+    match pending.negotiate_and_authenticate(stream, tls).await {
         Ok(Some(mut negotiated)) => {
             debug!(?peer, "candidate authenticated -- eligible to preempt the live session");
             negotiated.local_addr = local_addr;
-            negotiated.link_rtt_ms = link_rtt_ms;
-            Some((Box::new(negotiated), peer))
+            negotiated.link_rtt_ms = link_rtt_ms; // (macrdp 15)
+            Some(AuthenticatedConnection {
+                connection: Box::new(negotiated),
+                peer,
+                tag,
+            })
         }
         Ok(None) => {
             debug!(
@@ -1690,12 +3852,15 @@ async fn negotiate_candidate(
 /// the session and hang the loop outright once the session ended. Timing out is
 /// treated exactly like a failed negotiation — the candidate is dropped and the
 /// live session is untouched.
-async fn negotiate_candidate_bounded(
+async fn negotiate_candidate_bounded<S>(
     ctx: &NegotiationContext,
-    stream: TcpStream,
-    peer: SocketAddr,
-) -> Option<(Box<NegotiatedCandidate>, SocketAddr)> {
-    match tokio::time::timeout(CANDIDATE_NEGOTIATION_TIMEOUT, negotiate_candidate(ctx, stream, peer)).await {
+    incoming: IncomingConnection<S>,
+) -> Option<AuthenticatedConnection<S>>
+where
+    S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
+{
+    let peer = incoming.peer;
+    match tokio::time::timeout(CANDIDATE_NEGOTIATION_TIMEOUT, negotiate_candidate(ctx, incoming)).await {
         Ok(candidate) => candidate,
         Err(_) => {
             debug!(
@@ -1706,37 +3871,6 @@ async fn negotiate_candidate_bounded(
             None
         }
     }
-}
-
-/// (macrdp divergence 15) The kernel's smoothed TCP RTT for an accepted connection, in
-/// ms, via `getsockopt(TCP_CONNECTION_INFO)` (macOS). The kernel seeds srtt from the
-/// SYN/SYN-ACK exchange, so a value exists right at accept. `None` on error or on
-/// platforms without the option; a sub-ms LAN RTT maps to 1, keeping 0 for "unknown".
-#[cfg(target_os = "macos")]
-fn tcp_srtt_ms(stream: &TcpStream) -> Option<u32> {
-    use std::os::fd::AsRawFd as _;
-    let fd = stream.as_raw_fd();
-    // SAFETY: `tcp_connection_info` is a plain C struct, valid when zeroed.
-    let mut info: libc::tcp_connection_info = unsafe { core::mem::zeroed() };
-    let mut len = libc::socklen_t::try_from(size_of::<libc::tcp_connection_info>()).ok()?;
-    // SAFETY: fd is a live TCP socket owned by `stream`; `info`/`len` describe a
-    // properly sized, writable out-buffer for this socket option.
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_CONNECTION_INFO,
-            core::ptr::from_mut(&mut info).cast(),
-            &mut len,
-        )
-    };
-    // tcpi_srtt is already in milliseconds on macOS.
-    (rc == 0).then(|| info.tcpi_srtt.max(1))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn tcp_srtt_ms(_stream: &TcpStream) -> Option<u32> {
-    None
 }
 
 impl RdpServer {
@@ -1754,6 +3888,7 @@ impl RdpServer {
         handler: Box<dyn RdpServerInputHandler>,
         display: Box<dyn RdpServerDisplay>,
         static_channel_factories: Vec<Box<dyn StaticChannelFactory>>,
+        dynamic_channel_factories: Vec<Box<dyn DynamicChannelFactory>>,
         mut sound_factory: Option<Box<dyn SoundServerFactory>>,
         mut cliprdr_factory: Option<Box<dyn CliprdrServerFactory>>,
         mut rdpei_factory: Option<Box<dyn RdpeiServerFactory>>,
@@ -1761,12 +3896,7 @@ impl RdpServer {
         mut rdpeai_factory: Option<Box<dyn RdpeaiServerFactory>>,
         connection_handler: Option<Box<dyn ConnectionHandler>>,
         #[cfg(feature = "egfx")] mut gfx_factory: Option<Box<dyn GfxServerFactory>>,
-        display_suppressed: Option<Arc<AtomicBool>>,
         #[cfg(feature = "usb")] usb_factory: Option<Box<dyn DeviceFactory>>,
-        autodetect_rtt: Option<Arc<AtomicU32>>,
-        autodetect_baseline_rtt: Option<Arc<AtomicU32>>,
-        autodetect_bandwidth: Option<Arc<AtomicU32>>,
-        autodetect_bandwidth_generation: Option<Arc<AtomicU32>>,
     ) -> Self {
         let (ev_sender, ev_receiver) = ServerEvent::create_channel();
         if let Some(cliprdr) = cliprdr_factory.as_mut() {
@@ -1788,13 +3918,24 @@ impl RdpServer {
         if let Some(gfx) = gfx_factory.as_mut() {
             gfx.set_sender(ev_sender.clone());
         }
+        let bound_handler = Arc::new(StdMutex::new(None));
+        let bound_display = Arc::new(StdMutex::new(BoundDisplayState::default()));
 
         Self {
+            pending_session_server_id: Arc::new(()),
             opts,
-            handler: Arc::new(Mutex::new(handler)),
-            display: Arc::new(Mutex::new(display)),
-            static_channels: StaticChannelSet::new(),
+            handler: Arc::new(Mutex::new(Box::new(BoundInputSlot::new(
+                handler,
+                Arc::clone(&bound_handler),
+            )))),
+            display: Arc::new(Mutex::new(Box::new(BoundDisplaySlot::new(
+                display,
+                Arc::clone(&bound_display),
+            )))),
+            bound_handler,
+            bound_display,
             static_channel_factories,
+            dynamic_channel_factories,
             sound_factory,
             cliprdr_factory,
             rdpei_factory,
@@ -1803,100 +3944,36 @@ impl RdpServer {
             echo_handle: EchoServerHandle::new(ev_sender.clone()),
             #[cfg(feature = "egfx")]
             gfx_factory,
-            #[cfg(feature = "egfx")]
-            gfx_handle: None,
             #[cfg(feature = "usb")]
-            usb_man: usb_factory.map(ServerUsbManager::new),
+            usb_factory,
+            handle: RdpServerHandle {
+                sender: ev_sender.clone(),
+            },
             ev_sender,
             ev_receiver: Arc::new(Mutex::new(ev_receiver)),
+            staged_events: Vec::new(),
             creds: None,
+            credssp_backend: CredsspBackend::default(),
             credential_validator: None,
+            connection_binder: None,
+            pending_authenticated_credentials: Arc::new(StdMutex::new(None)),
             local_addr: None,
             connection_local_addr: None,
-            autodetect: None,
-            network_autodetect: false,
+            error_close_timeout: ERROR_CLOSE_TIMEOUT,
+            close_timeout: CLOSE_TIMEOUT,
+            connection_peer_addr: None,
+            autodetect_enabled: false,
             heartbeat: None,
             connection_handler: connection_handler.map(|h| Rc::new(RefCell::new(h))),
             recently_evicted: None,
-            display_suppressed: display_suppressed.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
-            autodetect_rtt: {
-                // Reset to the sentinel: an injected handle must not expose a stale value before the first measurement.
-                let handle = autodetect_rtt.unwrap_or_else(|| Arc::new(AtomicU32::new(u32::MAX)));
-                handle.store(u32::MAX, Ordering::Relaxed);
-                handle
-            },
-            autodetect_baseline_rtt: {
-                let handle = autodetect_baseline_rtt.unwrap_or_else(|| Arc::new(AtomicU32::new(u32::MAX)));
-                handle.store(u32::MAX, Ordering::Relaxed);
-                handle
-            },
-            autodetect_bandwidth: {
-                let handle = autodetect_bandwidth.unwrap_or_else(|| Arc::new(AtomicU32::new(u32::MAX)));
-                handle.store(u32::MAX, Ordering::Relaxed);
-                handle
-            },
-            autodetect_bandwidth_generation: autodetect_bandwidth_generation
-                .unwrap_or_else(|| Arc::new(AtomicU32::new(0))),
             auto_reconnect_cookie: None,
             previous_auto_reconnect_cookie: None,
             auto_reconnect_sent: false,
-            pending_udp_accept_abort: None,
-            soft_sync_negotiated: false,
-            udp_migration_allowed: false,
-            egfx_on_udp: false,
-            early_tunnel_payloads: VecDeque::new(),
-            macrdp: MacrdpServerState::default(),
-        }
-    }
-
-    /// (macrdp) Installs macrdp's channel factories and its dedicated audio channel.
-    /// Called once by the builder, right after [`Self::new`].
-    pub(crate) fn install_macrdp_channels(&mut self, mut channels: MacrdpChannelFactories) {
-        if let Some(rdpdr) = channels.rdpdr_drive.as_mut() {
-            rdpdr.set_sender(self.ev_sender.clone());
-        }
-        if let Some(usb) = channels.urbdrc.as_mut() {
-            usb.set_sender(self.ev_sender.clone());
-        }
-        if let Some(camera) = channels.camera.as_mut() {
-            camera.set_sender(self.ev_sender.clone());
-        }
-        // Bounded to ~1 s of audio at the steady-state 42.78 waves/s (1029
-        // samples/wave at 44.1 kHz), so a stalled dispatch backpressures the
-        // capture loop (losses land in the capture ring) instead of queueing here.
-        let (audio_sender, audio_receiver) = mpsc::channel::<crate::AudioWave>(50);
-        if let Some(snd) = self.sound_factory.as_mut() {
-            snd.set_audio_sender(audio_sender);
-        }
-        self.macrdp.audio_receiver = Some(Arc::new(Mutex::new(audio_receiver)));
-        self.macrdp.channels = channels;
-    }
-
-    /// (macrdp divergence 24) Install a flag the server raises once per served
-    /// connection (not on a deactivation–reactivation, not for a losing preemption
-    /// candidate), so the input handler can reset per-connection state.
-    pub fn set_input_reset_handle(&mut self, handle: Arc<AtomicBool>) {
-        self.macrdp.input_reset_request = Some(handle);
-    }
-
-    /// (macrdp divergence 15) Install a cell the server fills with each accepted
-    /// connection's kernel-smoothed TCP RTT in ms (0 = unknown).
-    pub fn set_link_rtt_handle(&mut self, handle: Arc<AtomicU32>) {
-        self.macrdp.link_rtt_ms = Some(handle);
-    }
-
-    /// (macrdp divergence 15) Publish this connection's accept-time TCP RTT (0 = unknown).
-    fn store_link_rtt(&self, rtt_ms: u32) {
-        if let Some(cell) = &self.macrdp.link_rtt_ms {
-            cell.store(rtt_ms, Ordering::Relaxed);
-            debug!(rtt_ms, "sampled TCP link RTT at accept");
-        }
-    }
-
-    /// (macrdp divergence 24) Raise the input-reset flag for a newly served connection.
-    fn raise_input_reset(&self) {
-        if let Some(flag) = &self.macrdp.input_reset_request {
-            flag.store(true, Ordering::Relaxed);
+            auto_reconnect_on_request: false,
+            logon_notification_on_request: false,
+            #[cfg(feature = "egfx")]
+            egfx_core_frame_ack_limit: false,
+            macrdp: macrdp::MacrdpServerState::default(),
         }
     }
 
@@ -1904,11 +3981,12 @@ impl RdpServer {
         builder::RdpServerBuilder::new()
     }
 
-    /// Set or clear the credential validator for TLS-mode connections.
+    /// Set or clear the credential validator for accepted client credentials.
     ///
-    /// When set, credentials received from the client during
-    /// `SecureSettingsExchange` are validated through this callback before
-    /// the session is established. If the validator returns
+    /// When set, credentials surfaced by the acceptor are validated through
+    /// this callback before the session is established. This includes
+    /// `SecureSettingsExchange` (`ClientInfoPdu`) credentials and, when
+    /// available, CredSSP/Hybrid delegated credentials. If the validator returns
     /// [`CredentialDecision::Reject`] (or a [`CredentialValidationError`]),
     /// the connection is rejected. Passing `None` clears any previously
     /// configured validator.
@@ -1921,8 +3999,6 @@ impl RdpServer {
     /// the builder's `with_credential_validator` method
     /// ([`RdpServer::builder`]); this setter exists for dynamic
     /// post-construction reconfiguration.
-    ///
-    /// Not used for CredSSP/Hybrid connections (those use pre-loaded credentials).
     pub fn set_credential_validator(&mut self, validator: Option<Arc<dyn CredentialValidator>>) {
         self.credential_validator = validator;
     }
@@ -1939,6 +4015,13 @@ impl RdpServer {
     /// RDP Security. The [`ServerAutoReconnect`] `logon_id` identifies the
     /// session; the server generates replacement randoms with a CSPRNG.
     ///
+    /// A server with a connection binder (see [`Self::set_connection_binder`]) sends no cookie, because it refuses
+    /// every auto-reconnect attempt, and a cookie set while a binder is set logs a warning saying so.
+    ///
+    /// With [`Self::set_auto_reconnect_on_request`] the cookie is sent only on
+    /// request, and the server regenerates it when the embedder vouches for a
+    /// connection instead of after every accepted connection.
+    ///
     /// Pass `None` (the default) to send no cookie.
     ///
     /// Most callers should configure this at construction time via the builder
@@ -1948,9 +4031,83 @@ impl RdpServer {
     ///
     /// [`ServerAutoReconnect`]: ironrdp_pdu::rdp::session_info::ServerAutoReconnect
     pub fn set_auto_reconnect_cookie(&mut self, cookie: Option<rdp::session_info::ServerAutoReconnect>) {
+        if cookie.is_some() && self.connection_binder.is_some() {
+            warn!("Auto-reconnect cookie not sent, because a server with a connection binder refuses auto-reconnect");
+        }
         self.auto_reconnect_cookie = cookie;
         self.previous_auto_reconnect_cookie = None;
         self.auto_reconnect_sent = false;
+    }
+
+    /// Send a cookie only to a connection the embedder vouches for, by
+    /// sending [`ServerEvent::SetAutoReconnectCookie`] (through
+    /// [`Self::auto_reconnect_cookie_handle`]) once it has authenticated the
+    /// user itself, or to a client that returned with a verified cookie.
+    ///
+    /// For embedders that accept a connection before the user has proved
+    /// anything, for instance to draw their own logon screen after a
+    /// credential validator hands off: by default the cookie goes to every
+    /// connection at activation, and such a connection could present it on
+    /// reconnecting and skip that screen.
+    ///
+    /// The regeneration on connect that MS-RDPBCGR 5.5 describes then happens
+    /// when the embedder vouches for a connection: the cookie it sends replaces
+    /// the current one and the previous one stops working at once, and a client
+    /// that returns with a verified cookie is given a new one. A connection that
+    /// is never vouched for changes nothing, so it can neither receive a cookie
+    /// nor invalidate the one a legitimate user holds. An embedder that
+    /// authenticates a different user must therefore vouch for that connection,
+    /// or the previous user's cookie stays valid.
+    ///
+    /// A vouch belongs to the connection that was current when it was sent. If
+    /// that connection is replaced before the server reads the vouch, the vouch
+    /// is dropped and the replacement gets no cookie until the embedder vouches
+    /// for it.
+    ///
+    /// A server with a connection binder (see [`Self::set_connection_binder`]) sends no cookie and refuses every
+    /// auto-reconnect attempt, because a reconnect can't restore a credential-bound connection safely, so this option
+    /// has no effect there.
+    pub fn set_auto_reconnect_on_request(&mut self, on_request: bool) {
+        self.auto_reconnect_on_request = on_request;
+    }
+
+    /// Tell a client that its user has logged on only when the embedder says so, by sending
+    /// [`ServerEvent::LogonCompleted`] (through [`RdpServerHandle::logon_completed`]), instead of at activation.
+    ///
+    /// For embedders that activate a connection before the user has logged on, for instance to draw their own
+    /// logon screen: a client such as the Microsoft RDP client reports a completed logon once it gets the
+    /// notification, which [MS-RDPBCGR 3.3.5.10.1] sends after the user has logged on.
+    ///
+    /// Each connection gets at most one notification, and none on a Deactivation-Reactivation Sequence.
+    /// Like a vouch for the auto-reconnect cookie (see [`Self::set_auto_reconnect_on_request`]), the signal
+    /// belongs to the connection that was current when it was sent: if that connection is replaced before the
+    /// server reads it, it is dropped and the replacement is not notified until the embedder signals again.
+    /// The signal carries no connection identity: it is dropped by draining the queue at the connection boundary,
+    /// before serving the next connection, so a producer must stop signalling for a connection before the next one
+    /// starts, or its late signal counts for the next connection.
+    ///
+    /// [MS-RDPBCGR 3.3.5.10.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/3061e2df-ae7c-41fe-8743-650a9cb70365
+    pub fn set_logon_notification_on_request(&mut self, on_request: bool) {
+        self.logon_notification_on_request = on_request;
+    }
+
+    /// Choose whether the client's `maxUnacknowledgedFrameCount` caps the EGFX
+    /// frame window. Off by default.
+    ///
+    /// The value comes from the [2.2.1.3] Frame Acknowledge Capability Set
+    /// (TS_FRAME_ACKNOWLEDGE_CAPABILITYSET), which is defined for surface-command
+    /// frames acknowledged with TS_FRAME_ACKNOWLEDGE_PDU. EGFX acknowledges its
+    /// frames with its own [2.2.2.13] RDPGFX_FRAME_ACKNOWLEDGE_PDU, and Windows 10
+    /// mstsc sends 1, which would allow one EGFX frame per round trip. When on,
+    /// the value caps [`GraphicsPipelineServer::set_max_frames_in_flight`] for
+    /// each capability exchange, including reactivation.
+    ///
+    /// [2.2.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/e4d498fd-822b-408d-b8b3-1c216f21265b
+    /// [2.2.2.13]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/0241e258-77ef-4a58-b426-5039ed6296ce
+    /// [`GraphicsPipelineServer::set_max_frames_in_flight`]: ironrdp_egfx::server::GraphicsPipelineServer::set_max_frames_in_flight
+    #[cfg(feature = "egfx")]
+    pub fn set_egfx_core_frame_ack_limit(&mut self, enabled: bool) {
+        self.egfx_core_frame_ack_limit = enabled;
     }
 
     /// Returns a handle for replacing the cookie while [`Self::run`] owns this
@@ -1969,11 +4126,24 @@ impl RdpServer {
         }
     }
 
+    /// Returns a handle for redirecting the active client to another server while [`Self::run`] owns this server.
+    pub fn server_redirection_handle(&self) -> ServerRedirectionHandle {
+        ServerRedirectionHandle {
+            sender: self.ev_sender.clone(),
+        }
+    }
+
     fn supports_auto_reconnect(&self) -> bool {
-        matches!(
-            &self.opts.security,
-            RdpServerSecurity::Tls(_) | RdpServerSecurity::Hybrid(_)
-        )
+        // A server with a connection binder refuses every auto-reconnect attempt in `client_accepted`, because the
+        // acceptor doesn't bind one, so it issues no cookie either.
+        // A client that presented a cookie would be refused without being told why if it doesn't advertise error-info
+        // support (MS-RDPBCGR 3.3.5.7.1), and would reconnect again at once.
+        // Without a cookie its reconnect is an ordinary logon that the binder binds.
+        self.connection_binder.is_none()
+            && matches!(
+                &self.opts.security,
+                RdpServerSecurity::Tls(_) | RdpServerSecurity::Hybrid(_)
+            )
     }
 
     fn verify_auto_reconnect_cookie(&self, reconnect: &rdp::client_info::ClientAutoReconnect) -> bool {
@@ -2080,8 +4250,92 @@ impl RdpServer {
         Ok(())
     }
 
+    /// Tells the client that the user has logged on, as [MS-RDPBCGR 3.3.5.10.1] "Sending Save Session Info PDU"
+    /// asks after every logon.
+    ///
+    /// A client that set INFO_LOGONNOTIFY gets the logged-on user and domain, in the long form when it supports
+    /// long credentials.
+    /// Any other client gets a plain notification, as does one whose user this server does not know or whose user
+    /// or domain does not fit the fixed fields of the logon information, rather than a truncated name or a failed
+    /// connection.
+    /// The session ID it reports is the logon ID of the auto-reconnect cookie, so both name the same session, or 0
+    /// when the server holds no cookie.
+    ///
+    /// Each connection is sent one notification, after its first activation or, on request, once the embedder
+    /// signals the logon; a Deactivation-Reactivation Sequence does not log the user on again.
+    ///
+    /// [MS-RDPBCGR 3.3.5.10.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/3061e2df-ae7c-41fe-8743-650a9cb70365
+    async fn send_logon_notification(
+        &self,
+        writer: &mut impl FramedWrite,
+        request: LogonNotificationRequest,
+        io_channel_id: u16,
+        user_channel_id: u16,
+    ) -> ServerResult<()> {
+        let LogonNotificationRequest {
+            client_info_flags,
+            long_credentials,
+        } = request;
+        use rdp::session_info::{InfoData, InfoType, LogonInfo, LogonInfoVersion1, LogonInfoVersion2};
+
+        let encode = |info_type, info_data| {
+            let pdu = rdp::headers::ShareDataPdu::SaveSessionInfo(rdp::session_info::SaveSessionInfoPdu {
+                info_type,
+                info_data,
+            });
+            encode_share_data_pdu(pdu, user_channel_id, io_channel_id, user_channel_id)
+        };
+
+        let logon_info = if client_info_flags.contains(rdp::client_info::ClientInfoFlags::LOGON_NOTIFY) {
+            self.pending_authenticated_credentials
+                .lock()
+                .expect("authenticated credentials lock poisoned")
+                .as_ref()
+                .map(|credentials| LogonInfo {
+                    session_id: self.auto_reconnect_cookie.as_ref().map_or(0, |cookie| cookie.logon_id),
+                    user_name: credentials.username.clone(),
+                    domain_name: credentials.domain.clone().unwrap_or_default(),
+                })
+        } else {
+            None
+        };
+
+        let logon = logon_info.map(|logon_info| {
+            if long_credentials {
+                // UNTESTED: the Size field ironrdp-pdu writes here is 18, as in the MS-RDPBCGR 4.3.1 example and what
+                // Windows Server sends (see FreeRDP's libfreerdp/core/info.c), not the 576 the 2.2.10.1.1.2 layout
+                // implies; the Microsoft RDP client accepts it. When changing the encoder, check that a client
+                // that set LONG_CREDENTIALS_SUPPORTED still reports the logon.
+                (
+                    InfoType::LogonLong,
+                    InfoData::LogonInfoV2(LogonInfoVersion2 { logon_info }),
+                )
+            } else {
+                (InfoType::Logon, InfoData::LogonInfoV1(LogonInfoVersion1 { logon_info }))
+            }
+        });
+        let plain = || encode(InfoType::PlainNotify, InfoData::PlainNotify).map(|data| (InfoType::PlainNotify, data));
+        let (info_type, data) = match logon.map(|(info_type, info_data)| (info_type, encode(info_type, info_data))) {
+            Some((info_type, Ok(data))) => (info_type, data),
+            Some((_, Err(error))) => {
+                debug!(%error, "Logon information does not fit, sending a plain logon notification");
+                plain()?
+            }
+            None => plain()?,
+        };
+
+        writer
+            .write_all(&data)
+            .await
+            .map_err(|e| ServerError::io("send logon notification", e))?;
+        debug!(?info_type, "Sent logon notification (Save Session Info PDU)");
+
+        Ok(())
+    }
+
     async fn send_next_auto_reconnect_cookie(
         &mut self,
+        conn: &mut ConnectionState,
         writer: &mut impl FramedWrite,
         io_channel_id: u16,
         user_channel_id: u16,
@@ -2092,17 +4346,21 @@ impl RdpServer {
 
         Self::send_auto_reconnect_cookie(cookie.clone(), writer, io_channel_id, user_channel_id).await?;
         self.commit_auto_reconnect_rotation(cookie);
+        conn.auto_reconnect_issued = true;
 
         Ok(())
     }
 
     async fn rotate_auto_reconnect_cookie(
         &mut self,
+        conn: &mut ConnectionState,
         writer: &mut impl FramedWrite,
         io_channel_id: u16,
         user_channel_id: u16,
     ) -> ServerResult<()> {
-        if !self.supports_auto_reconnect() {
+        // On request, the hourly update goes only to a connection that was issued a cookie.
+        let may_rotate = !self.auto_reconnect_on_request || conn.auto_reconnect_issued;
+        if !self.supports_auto_reconnect() || !may_rotate {
             return Ok(());
         }
 
@@ -2119,6 +4377,7 @@ impl RdpServer {
 
     async fn update_auto_reconnect_cookie(
         &mut self,
+        conn: &mut ConnectionState,
         cookie: Option<rdp::session_info::ServerAutoReconnect>,
         writer: &mut impl FramedWrite,
         io_channel_id: u16,
@@ -2137,119 +4396,70 @@ impl RdpServer {
         Self::send_auto_reconnect_cookie(cookie.clone(), writer, io_channel_id, user_channel_id).await?;
         self.auto_reconnect_cookie = Some(cookie);
         self.previous_auto_reconnect_cookie = None;
+        conn.auto_reconnect_issued = true;
         self.auto_reconnect_sent = true;
 
         Ok(())
     }
 
+    /// Set or clear a post-auth connection binder.
+    ///
+    /// When set, the binder is called only when authenticated credentials are
+    /// available. The returned display/input handlers replace the server
+    /// defaults for the accepted connection.
+    ///
+    /// A client can't auto-reconnect to a bound connection, so with a binder the server sends no auto-reconnect cookie
+    /// and refuses a client that presents one.
+    pub fn set_connection_binder(&mut self, binder: Option<Arc<dyn ConnectionBinder>>) {
+        self.connection_binder = binder;
+    }
+
+    fn install_bound_connection(&mut self, bound: BoundConnection) {
+        let mut display = self.bound_display.lock().expect("bound display lock poisoned");
+        display.clear();
+        display.display = Some(bound.display);
+        *self.bound_handler.lock().expect("bound input lock poisoned") = Some(bound.input);
+    }
+
+    fn clear_bound_connection(&mut self) {
+        self.bound_display.lock().expect("bound display lock poisoned").clear();
+        self.bound_handler.lock().expect("bound input lock poisoned").take();
+        self.pending_authenticated_credentials
+            .lock()
+            .expect("authenticated credentials lock poisoned")
+            .take();
+    }
+
+    /// Returns the raw event sender for requests not exposed by [`Self::handle`].
+    ///
+    /// Prefer the typed handle for quit, credential updates, and listener-address queries.
     pub fn event_sender(&self) -> &mpsc::UnboundedSender<ServerEvent> {
         &self.ev_sender
     }
 
-    #[cfg(feature = "usb")]
-    fn remove_usb_device(&mut self, dvc_id: DynamicChannelId) {
-        let Some(usb_man) = self.usb_man.as_mut() else {
-            warn!("Missing USB device factory");
-            return;
-        };
-
-        let Some(device) = usb_man.router.remove(&dvc_id) else {
-            trace!(dvc_id, "Closed USB device is absent from request router");
-            return;
-        };
-
-        // Set the terminal state before failing waiters: a woken PendingRequest
-        // must not enqueue CANCEL_REQUEST for a removed DVC. The pending map is
-        // shared, so dropping the router entry no longer drops it.
-        device.mark_closed();
-        let pending_requests = device.drain_pending();
-        debug!(
-            dvc_id,
-            pending_requests, "Removed closed USB device from request router"
-        );
-    }
-
-    /// Returns the shared "display suppressed" flag — `true` while the
-    /// connected client has sent `SuppressOutput { desktop_rect: None }`
-    /// (e.g., mstsc minimized).
+    /// Returns a runtime handle that can be cloned before running the server.
     ///
-    /// Display backends should hold a clone of this `Arc` and skip frame
-    /// emission while it's set, so the client doesn't accumulate a backlog
-    /// of frames it can't present until refocus. Cleared by the per-
-    /// connection PDU handler on `SuppressOutput { Some(rect) }` or
-    /// `RefreshRectangle`.
+    /// Prefer this typed interface for its supported requests; [`Self::event_sender`] exposes the
+    /// same queue for other [`ServerEvent`] variants.
     ///
-    /// **Caveat:** some clients (notably mstsc) send
-    /// `SuppressOutput { desktop_rect: None }` during their connect
-    /// handshake *before* their display surface is fully initialized; a
-    /// backend that honors the flag blindly will block that first frame
-    /// and leave the client with a half-initialized surface that doesn't
-    /// recover on un-suppress (visible as a frozen desktop on first
-    /// connect). Backends are advised to defer acting on the flag until
-    /// after the first frame has been delivered to the client, and to
-    /// debounce transient flaps (some clients pulse this PDU under wire
-    /// pressure on heavy CPU/IO loads) — e.g., only engage the gate once
-    /// the flag has been steady-`true` for ~1 s.
-    ///
-    /// The display backend typically needs to share this flag with the
-    /// server before any client connects (so the same `Arc` is read by
-    /// the backend's polling thread and written by the per-connection
-    /// PDU handler). To inject the shared instance at construction time,
-    /// use [`RdpServerBuilder::with_display_suppressed_handle`](crate::RdpServerBuilder::with_display_suppressed_handle).
-    ///
-    /// [crate::RdpServerBuilder]: crate::RdpServerBuilder
-    pub fn display_suppressed_handle(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.display_suppressed)
-    }
-
-    /// Returns a handle to the latest NetworkAutoDetect RTT in milliseconds
-    /// (`u32::MAX` until the first measurement, and while auto-detect is
-    /// disabled). The server updates it on each RTT Measure Response; backends
-    /// clone the handle to read a fresh network RTT for flow control. Inject a
-    /// shared instance at construction with
-    /// [`RdpServerBuilder::with_autodetect_rtt_handle`](crate::RdpServerBuilder::with_autodetect_rtt_handle).
-    pub fn autodetect_rtt_handle(&self) -> Arc<AtomicU32> {
-        Arc::clone(&self.autodetect_rtt)
-    }
-
-    /// Returns a handle to the session-lifetime lowest RTT in milliseconds
-    /// (`baseRTT` per MS-RDPBCGR 2.2.14.1.5; `u32::MAX` until the first
-    /// measurement, and while auto-detect is disabled). Unlike
-    /// [`Self::autodetect_rtt_handle`], this figure never rises: pair it with
-    /// that handle's average to derive queueing delay
-    /// (`averageRTT - baseRTT`), which `autodetect_rtt_handle` alone cannot
-    /// give since its figure is a sliding-window value that rises as low
-    /// samples age out. Inject a shared instance at construction with
-    /// [`RdpServerBuilder::with_autodetect_baseline_rtt_handle`](crate::RdpServerBuilder::with_autodetect_baseline_rtt_handle).
-    pub fn autodetect_baseline_rtt_handle(&self) -> Arc<AtomicU32> {
-        Arc::clone(&self.autodetect_baseline_rtt)
-    }
-
-    /// Returns a handle to the latest NetworkAutoDetect measured bandwidth in
-    /// kilobits per second (`u32::MAX` until the first measurement completes,
-    /// and while auto-detect is disabled). The server updates it whenever a
-    /// Bandwidth Measure Results response completes a measurement; backends
-    /// clone the handle to read the figure the server also reports to the
-    /// client on the wire. Inject a shared instance at construction with
-    /// [`RdpServerBuilder::with_autodetect_bandwidth_handle`](crate::RdpServerBuilder::with_autodetect_bandwidth_handle).
-    pub fn autodetect_bandwidth_handle(&self) -> Arc<AtomicU32> {
-        Arc::clone(&self.autodetect_bandwidth)
-    }
-
-    /// Returns a handle that increments every time a Bandwidth Measure
-    /// transaction completes, whether or not it produced a usable figure.
-    /// Pairs with [`Self::autodetect_bandwidth_handle`]: load this with
-    /// `Ordering::Acquire` to detect a fresh measurement window (the
-    /// bandwidth figure itself repeats too often to be its own freshness
-    /// signal), then read the bandwidth handle for the value. The server
-    /// increments this with `Ordering::Release` after storing the value, so
-    /// the bandwidth read is at least as new as the generation observed. It
-    /// is not an exact pair: If the next window closes between the two reads,
-    /// the value can already belong to that later window. Inject a shared
-    /// instance at construction with
-    /// [`RdpServerBuilder::with_autodetect_bandwidth_generation_handle`](crate::RdpServerBuilder::with_autodetect_bandwidth_generation_handle).
-    pub fn autodetect_bandwidth_generation_handle(&self) -> Arc<AtomicU32> {
-        Arc::clone(&self.autodetect_bandwidth_generation)
+    /// ```no_run
+    /// # async fn example(mut server: ironrdp_server::RdpServer) -> ironrdp_server::ServerResult<()> {
+    /// let handle = server.handle().clone();
+    /// let control = async {
+    ///     let _addr = handle.local_addr().await?;
+    ///     handle.set_credentials(ironrdp_server::Credentials {
+    ///         username: "alice".to_owned(),
+    ///         password: "password".to_owned(),
+    ///         domain: None,
+    ///     })?;
+    ///     handle.quit("shutdown requested")
+    /// };
+    /// tokio::try_join!(server.run(), control)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn handle(&self) -> &RdpServerHandle {
+        &self.handle
     }
 
     /// Returns the shared ECHO server handle for runtime probe requests and RTT measurements.
@@ -2263,18 +4473,11 @@ impl RdpServer {
     /// separate from the ECHO DVC. It supports bandwidth measurement
     /// in addition to RTT and works even when DVC is unavailable.
     ///
-    /// Send probes via [`ServerEvent::AutoDetectRttRequest`] and
-    /// query results with [`rtt_snapshot()`](Self::rtt_snapshot).
+    /// Send probes via [`ServerEvent::AutoDetectRttRequest`]. The display
+    /// backend reads the results through [`DisplayContext::autodetect`]. Each connection measures its own network
+    /// path, starting from scratch.
     pub fn enable_autodetect(&mut self) {
-        self.autodetect = Some(AutoDetectManager::new());
-    }
-
-    /// Enable the optional mstsc connection quality report (macrdp 37).
-    /// Negotiate a bounded login measurement, then measure RTT every five seconds.
-    /// Legacy surface updates also gain frame markers if the client accepts them.
-    pub fn enable_network_autodetect(&mut self) {
-        self.network_autodetect = true;
-        self.enable_autodetect();
+        self.autodetect_enabled = true;
     }
 
     /// Enable periodic Server Heartbeat PDUs (MS-RDPBCGR 2.2.16.1).
@@ -2288,26 +4491,14 @@ impl RdpServer {
         self.heartbeat = Some(config);
     }
 
-    /// Get the latest auto-detect RTT snapshot.
-    ///
-    /// Returns `None` if auto-detect is not enabled or no measurements
-    /// have been received yet.
-    pub fn rtt_snapshot(&self) -> Option<RttSnapshot> {
-        self.autodetect.as_ref().and_then(|ad| ad.snapshot())
-    }
+    /// Builds this connection's channel backends into `acceptor` and returns the
+    /// connection's state, holding the handles those backends were given.
+    async fn attach_channels(&self, acceptor: &mut Acceptor) -> ConnectionState {
+        if let Some(max_message_size) = self.opts.max_static_channel_message_size {
+            acceptor.set_max_static_message_size(max_message_size);
+        }
+        let autodetect_handles = AutoDetectHandles::default();
 
-    /// Returns the shared EGFX server handle for proactive frame submission.
-    ///
-    /// Available after `build_server_with_handle()` returns `Some` during
-    /// channel setup. Display handlers use this to call
-    /// `send_avc420_frame()` / `send_avc444_frame()` and then signal the
-    /// event loop via `ServerEvent::Egfx`.
-    #[cfg(feature = "egfx")]
-    pub fn gfx_handle(&self) -> Option<&crate::gfx::GfxServerHandle> {
-        self.gfx_handle.as_ref()
-    }
-
-    fn attach_channels(&mut self, acceptor: &mut Acceptor, monitor_count: u32) {
         if let Some(cliprdr_factory) = self.cliprdr_factory.as_deref() {
             let backend = cliprdr_factory.build_cliprdr_backend();
 
@@ -2316,10 +4507,17 @@ impl RdpServer {
             acceptor.attach_static_channel(cliprdr);
         }
 
+        let mut rdpsnd_dvc = None;
         if let Some(factory) = self.sound_factory.as_deref() {
             let backend = factory.build_backend();
 
-            acceptor.attach_static_channel(RdpsndServer::new(backend));
+            if factory.transport() == RdpsndTransport::Dynamic {
+                let (rdpsnd, dvc) = RdpsndServer::new_dynamic(backend);
+                acceptor.attach_static_channel(rdpsnd);
+                rdpsnd_dvc = Some(dvc);
+            } else {
+                acceptor.attach_static_channel(RdpsndServer::new(backend));
+            }
         }
 
         if let Some(factory) = self.rdpdr_factory.as_deref() {
@@ -2328,18 +4526,28 @@ impl RdpServer {
             acceptor.attach_static_channel(RdpdrServer::new(backend));
         }
 
-        // (macrdp divergence 11) macrdp's RDPDR, also right after RDPSND as MS-RDPEFS
-        // requires.
-        if let Some(factory) = self.macrdp.channels.rdpdr_drive.as_deref() {
-            acceptor.attach_static_channel(crate::rdpdr_drive::build_rdpdr_drive(factory, self.ev_sender.clone()));
-        }
+        let dvc = dvc::DrdynvcServer::new().with_dynamic_channel(AInputHandler::new());
+        let dvc = match rdpsnd_dvc {
+            Some(rdpsnd_dvc) => dvc.with_dynamic_channel(rdpsnd_dvc),
+            None => dvc,
+        };
 
-        let dcs_backend = DisplayControlBackend::new(Arc::clone(&self.display), monitor_count);
-        let dvc = dvc::DrdynvcServer::new()
-            .with_dynamic_channel(AInputHandler {
-                handler: Arc::clone(&self.handler),
-            })
-            .with_dynamic_channel(DisplayControlServer::new(Box::new(dcs_backend)));
+        // `monitor_count` is only asked when the channel is offered, since its
+        // contract is tied to the channel opening. Both queries share one guard,
+        // so no other task can interleave between them.
+        let display_control_monitors = {
+            let mut display = self.display.lock().await;
+            if display.offers_display_control().await {
+                Some(display.monitor_count().await)
+            } else {
+                None
+            }
+        };
+        let dvc = if let Some(monitor_count) = display_control_monitors {
+            dvc.with_dynamic_channel(DisplayControlServer::new(display_control_capabilities(monitor_count)))
+        } else {
+            dvc
+        };
 
         let dvc = {
             let echo_handle = self.echo_handle.clone();
@@ -2360,25 +4568,24 @@ impl RdpServer {
         };
 
         #[cfg(feature = "egfx")]
-        let dvc = {
+        let (dvc, gfx_handle) = {
             let mut dvc = dvc;
+            let mut gfx_handle = None;
             if let Some(gfx_factory) = self.gfx_factory.as_deref() {
-                if let Some((bridge, handle)) = gfx_factory.build_server_with_handle() {
-                    self.gfx_handle = Some(handle);
-                    dvc = dvc.with_dynamic_channel(bridge);
-                } else {
-                    let handler = gfx_factory.build_gfx_handler();
-                    let gfx_server = ironrdp_egfx::server::GraphicsPipelineServer::new(handler);
-                    dvc = dvc.with_dynamic_channel(gfx_server);
-                }
+                let gfx_context = GfxContext {
+                    autodetect: autodetect_handles.clone(),
+                };
+                let (processor, handle) = crate::gfx::build_server_and_handle(gfx_factory, gfx_context);
+                gfx_handle = Some(handle);
+                dvc = dvc.with_dynamic_channel(processor);
             }
-            dvc
+            (dvc, gfx_handle)
         };
 
         #[cfg(feature = "usb")]
         let dvc = {
             let mut dvc = dvc;
-            if self.usb_man.is_some() {
+            if self.usb_factory.is_some() {
                 dvc = dvc.with_dynamic_channel(UrbdrcControlServer::new(Box::new(UsbControlHandle::new(
                     self.ev_sender.clone(),
                 ))));
@@ -2386,29 +4593,45 @@ impl RdpServer {
             dvc
         };
 
-        // (macrdp divergences 16/19/25) macrdp's dynamic channels, advertised only
-        // when their factory is set.
-        #[cfg(feature = "multitransport")]
-        let dvc = self.mt_attach_audio_dvcs(dvc);
-        let dvc = {
-            let channels = &self.macrdp.channels;
-            let mut dvc = dvc;
-            if let Some(factory) = channels.urbdrc.as_deref() {
-                dvc = dvc.with_dynamic_channel(factory.build_processor());
-            }
-            if let Some(factory) = channels.camera.as_deref() {
-                dvc = dvc.with_dynamic_channel(factory.build_processor());
-            }
-            if let Some(factory) = channels.audin.as_deref() {
-                dvc = dvc.with_dynamic_channel(factory.build_processor());
-            }
-            dvc
+        let dvc = self
+            .dynamic_channel_factories
+            .iter()
+            .fold(dvc, |channels, factory| factory.attach(channels));
+        let dvc = match self.opts.max_dynamic_channel_message_size {
+            Some(max_message_size) => dvc.with_max_message_size(max_message_size),
+            None => dvc,
         };
-
         acceptor.attach_static_channel(dvc);
 
         for factory in &self.static_channel_factories {
             factory.attach(acceptor);
+        }
+
+        ConnectionState {
+            remote_app: None,
+            max_graphics_size: None,
+            static_channels: StaticChannelSet::new(),
+            client_supports_heartbeat: false,
+            client_supports_errinfo: false,
+            autodetect: self.autodetect_enabled.then(AutoDetectManager::new),
+            autodetect_handles,
+            display_suppressed: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "egfx")]
+            gfx_handle,
+            #[cfg(feature = "usb")]
+            usb_man: ServerUsbManager::default(),
+            pending_udp_accept_abort: None,
+            soft_sync_negotiated: false,
+            udp_migration_allowed: false,
+            egfx_on_udp: false,
+            early_tunnel_payloads: VecDeque::new(),
+            auto_reconnect_issued: false,
+            pending_logon_notification: None,
+            pointer_cache_size: 0,
+            color_pointer_cache_size: 0,
+            // (macrdp 12)
+            #[cfg(feature = "multitransport")]
+            macrdp: macrdp::MacrdpConnectionState::default(),
         }
     }
 
@@ -2416,15 +4639,17 @@ impl RdpServer {
     /// belongs to the SESSION just replaced, keeping only the small set of
     /// lifecycle/control events meant to survive across connections.
     ///
-    /// Called immediately before serving a preemption winner. The channel is
-    /// shared across every connection the server ever serves and is read by
-    /// whichever connection drains it next -- so any event the outgoing
-    /// session produced but never got around to consuming (its OWN eviction
-    /// notice, a queued clipboard message, an RDPSND wave, an EGFX frame)
-    /// would otherwise be delivered to its replacement. That is at best stale
-    /// (an audio wave from a session that no longer exists) and at worst a
-    /// real leak (the previous peer's clipboard content, handed unprompted to
-    /// the client that just replaced it).
+    /// Called before every connection starts negotiating, and immediately
+    /// before serving a preemption winner. The channel is shared across every
+    /// connection the server ever serves and is read by whichever connection
+    /// drains it next -- so any event the outgoing session produced but never
+    /// got around to consuming (its OWN eviction notice, a queued clipboard
+    /// message, an RDPSND wave, an EGFX frame) would otherwise be delivered to
+    /// its replacement. That is at best stale (an audio wave from a session
+    /// that no longer exists), at worst a real leak (the previous peer's
+    /// clipboard content, handed unprompted to the client that just replaced
+    /// it) or a broken connection (an EGFX frame on a dynamic channel the new
+    /// client has not opened yet).
     ///
     /// An ALLOWLIST of what to KEEP, not a denylist of `EvictedByOtherConnection`
     /// alone, and deliberately so: this mirrors what `run()`'s own top-level
@@ -2434,9 +4659,15 @@ impl RdpServer {
     /// event")` catch-all and is discarded). A new per-session `ServerEvent`
     /// variant is excluded here by default, instead of silently leaking across
     /// a takeover boundary until someone remembers to add it to a denylist.
+    ///
+    /// `SetAutoReconnectCookie` carries a cookie across the boundary only when
+    /// the embedder is replacing the stored cookie on its own account. With
+    /// [`RdpServer::set_auto_reconnect_on_request`] it is a vouch for one
+    /// connection, so a vouch the replaced connection never consumed is dropped
+    /// here instead of reaching the connection that replaced it. So is
+    /// `LogonCompleted`, which always speaks for one connection.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     async fn discard_stale_session_events(&mut self) {
-        use tokio::sync::mpsc::error::TryRecvError;
-
         let ev_receiver = Arc::clone(&self.ev_receiver);
         let mut ev_receiver = ev_receiver.lock().await;
 
@@ -2444,17 +4675,31 @@ impl RdpServer {
         // events onto the back of the same queue we are draining.
         let mut keep = Vec::new();
         let mut discarded = 0usize;
-        loop {
-            match ev_receiver.try_recv() {
-                Ok(
-                    event @ (ServerEvent::Quit(_)
-                    | ServerEvent::GetLocalAddr(_)
-                    | ServerEvent::SetCredentials(_)
-                    | ServerEvent::SetAutoReconnectCookie(_)),
-                ) => keep.push(event),
-                Ok(_other) => discarded += 1,
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        let mut filter_event = |event: ServerEvent| {
+            let survives = match &event {
+                ServerEvent::Quit(_)
+                | ServerEvent::GetLocalAddr(_)
+                | ServerEvent::SetCredentials(_)
+                | ServerEvent::SetCredentialList(_)
+                | ServerEvent::SetAutoReconnectCookie(None) => true,
+                // On request, a cookie is a vouch that the connection that was
+                // current when it was sent has authenticated its user. That
+                // connection is gone, and the one replacing it has proved
+                // nothing.
+                ServerEvent::SetAutoReconnectCookie(Some(_)) => !self.auto_reconnect_on_request,
+                _ => false,
+            };
+            if survives {
+                keep.push(event);
+            } else {
+                discarded += 1;
             }
+        };
+        for event in self.staged_events.drain(..) {
+            filter_event(event);
+        }
+        while let Ok(event) = ev_receiver.try_recv() {
+            filter_event(event);
         }
 
         if discarded > 0 {
@@ -2468,20 +4713,8 @@ impl RdpServer {
             let _ = self.ev_sender.send(event);
         }
 
-        // (macrdp divergence 2) The replaced session's audio rides its own channel;
-        // up to ~1 s of it may still be queued. If its task somehow still holds the
-        // receiver, skip: the next connection's lag model drops stale waves anyway.
-        if let Some(audio_receiver) = &self.macrdp.audio_receiver
-            && let Ok(mut audio_receiver) = audio_receiver.try_lock()
-        {
-            let mut stale_waves = 0usize;
-            while audio_receiver.try_recv().is_ok() {
-                stale_waves += 1;
-            }
-            if stale_waves > 0 {
-                debug!(stale_waves, "dropped audio the replaced session never shipped");
-            }
-        }
+        // (macrdp 2) The replaced session's audio rides its own channel.
+        self.discard_stale_macrdp_audio();
     }
 
     /// Build the cheap, cloned snapshot a preempting candidate negotiates
@@ -2490,31 +4723,25 @@ impl RdpServer {
         NegotiationContext {
             opts: self.opts.clone(),
             creds: self.creds.clone(),
+            credssp_backend: self.credssp_backend,
             display: Arc::clone(&self.display),
+            credential_validator: self.credential_validator.clone(),
+            requires_authenticated_credentials: self.connection_binder.is_some(),
             connection_handler: self.connection_handler.clone(),
+            #[cfg(feature = "egfx")]
+            offers_graphics_pipeline: self.gfx_factory.is_some(),
         }
     }
 
     /// Serve a candidate that already won the preemption race: negotiation and
-    /// authentication are done, so this is where its channel backends are
-    /// finally built (see the body comment below for why only now) before
-    /// handing off to the same finalization the normal path uses. From here
-    /// on, a preemption winner is indistinguishable from a normally-accepted
+    /// authentication are done, so it hands off to the same finalization the
+    /// normal path uses, which builds its channel backends. From here on, a
+    /// preemption winner is indistinguishable from a normally-accepted
     /// connection.
-    async fn serve_negotiated(&mut self, candidate: Box<NegotiatedCandidate>) -> ServerResult<()> {
-        self.display_suppressed.store(false, Ordering::Relaxed);
-        self.raise_input_reset();
-
-        let mut candidate = candidate;
-        // Only NOW build the channel backends: this connection has
-        // authenticated and is about to be served, so the factories run
-        // exactly once per served session, as they always have. Still ahead of
-        // `accept_finalize`, which is where the acceptor first consumes the
-        // static channel set (the MCS Connect Initial); `accept_begin`, already
-        // done, stops at the security-upgrade gate before that.
-        let monitor_count = self.display.lock().await.monitor_count().await;
-        self.attach_channels(&mut candidate.acceptor, monitor_count);
-
+    async fn serve_negotiated<S>(&mut self, candidate: Box<NegotiatedConnection<S>>) -> ServerResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
+    {
         self.finalize_negotiated(*candidate).await
     }
 
@@ -2526,8 +4753,9 @@ impl RdpServer {
     /// have `TCP_NODELAY` set; [`RdpServer::run`] does that for the
     /// connections it accepts itself.
     ///
-    /// Equivalent to [`run_connection_with`](Self::run_connection_with) with
-    /// [`TransportTls::Managed`].
+    /// Equivalent to [`run_connection_with`](Self::run_connection_with) with [`TransportTls::Managed`], including how
+    /// it treats events queued before the call and how it closes the connection (see `Queued events` and `Closing the
+    /// connection` there).
     pub async fn run_connection<S>(&mut self, stream: S) -> ServerResult<()>
     where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
@@ -2551,6 +4779,33 @@ impl RdpServer {
     /// advances the state machine via [`Acceptor::mark_security_upgrade_as_done`].
     /// Everything past the handshake, including the optional Hybrid CredSSP
     /// exchange and finalization, is identical to the managed path.
+    ///
+    /// # Queued events
+    ///
+    /// Before negotiation starts, this method drops every event still waiting
+    /// on the server-global channel, except `Quit`, `GetLocalAddr`,
+    /// `SetCredentials` and `SetAutoReconnectCookie`. What a previous session
+    /// queued but never consumed (EGFX frames, RDPSND waves, clipboard
+    /// messages) would otherwise be written to this client before its
+    /// channels exist. The same applies to anything an embedder queued through
+    /// [`event_sender`](Self::event_sender) before calling this method:
+    /// queue events for a connection only after this method has started.
+    ///
+    /// This is a drain, not a barrier: an event that a producer of the previous
+    /// session sends after it has run still reaches this connection. The
+    /// backends the server built for that session are dropped before this
+    /// method returns, but a task the embedder runs with its own
+    /// [`event_sender`](Self::event_sender) clone or one of the server's
+    /// handles is not, so stop such producers before starting the next
+    /// connection.
+    ///
+    /// # Closing the connection
+    ///
+    /// When the session ends, or an error ends the connection once the client is accepted, this method shuts the stream
+    /// down and then reads and discards what the client still sends until the client closes its side, so the client can
+    /// read the server's last PDUs.
+    /// It returns when the client closes, or once the wait reaches five seconds at the end of a session or one second
+    /// after an error.
     ///
     /// # Use case for [`TransportTls::AlreadyDone`]
     ///
@@ -2612,46 +4867,87 @@ impl RdpServer {
     where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
-        let result = self.run_connection_inner(stream, tls).await;
-
-        // The static channels belong to the connection that negotiated them,
-        // and their backends own real resources: an rdpsnd handler is stopped
-        // through `Drop`, so an audio backend keeps capturing until the set is
-        // replaced. `run` cleared the set itself, which left embedders driving
-        // connections through this method with the previous session's backends
-        // still live until the next client attached new ones.
-        self.release_connection_channels().await;
+        // The stream has no address, and `serve_connection` leaves its connection address set.
+        self.connection_peer_addr = None;
+        // Boxing keeps this future and `run_connection` below `clippy::large_futures`.
+        // Callers therefore do not need to store a large future.
+        let result = Box::pin(self.run_connection_inner(stream, tls)).await;
+        // Given for this connection only; see `set_connection_local_addr`.
         self.connection_local_addr = None;
-
         result
     }
 
-    async fn release_connection_channels(&mut self) {
-        self.static_channels = StaticChannelSet::new();
-        // Dropping the display channel cancels queued layouts. A synchronous
-        // request_layout already holding this lock cannot be aborted, so drain
-        // it before on_disconnected resets shared state or the next client starts.
-        drop(self.display.lock().await);
+    /// Completes negotiation and security setup without starting session finalization.
+    ///
+    /// The returned [`PendingSession`] owns the TCP connection until consumed or dropped.
+    /// Fixed server credentials, the validator, and capability settings are snapshotted when this handshake starts.
+    /// In `HYBRID_EX`, the validator configured at handshake start runs before early authorization is reported.
+    /// Changing the validator later does not revalidate those credentials.
+    /// Other modes run the captured validator during [`Self::run_connection_session`] finalization.
+    pub async fn run_connection_handshake(&mut self, stream: TcpStream) -> ServerResult<PendingSession> {
+        self.connection_local_addr = None;
+        let local_addr = stream
+            .local_addr()
+            .map_err(|error| ServerError::io("get local address", error))?;
+        let pending = self.prepare_pending_connection(stream.peer_addr().ok()).await;
+        let Some(mut connection) = pending
+            .negotiate_and_authenticate(stream, TransportTls::Managed)
+            .await?
+        else {
+            return Err(ServerError::reason(
+                "TLS handshake failed",
+                "TLS negotiation did not complete",
+            ));
+        };
+        connection.local_addr = Some(local_addr);
+        let captured_identity = captured_credssp_identity(connection.acceptor.received_credentials())?;
+
+        Ok(PendingSession {
+            connection,
+            captured_identity,
+            server_id: Arc::clone(&self.pending_session_server_id),
+        })
+    }
+
+    /// Consumes a pending connection and starts RDP finalization and session processing.
+    ///
+    /// The pending connection must originate from this server instance.
+    /// Dropping this future cancels session startup and closes the pending connection.
+    pub async fn run_connection_session(&mut self, pending: PendingSession) -> ServerResult<()> {
+        if !Arc::ptr_eq(&self.pending_session_server_id, &pending.server_id) {
+            return Err(ServerError::reason(
+                "pending session",
+                "belongs to a different server instance",
+            ));
+        }
+        self.connection_peer_addr = None;
+        self.connection_local_addr = None;
+        self.discard_stale_session_events().await;
+        Box::pin(self.finalize_negotiated(pending.connection)).await
     }
 
     async fn run_connection_inner<S>(&mut self, stream: S, tls: TransportTls) -> ServerResult<()>
     where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
-        // Per-connection state must start fresh: if the previous client
-        // disconnected while it had sent `SuppressOutput { None }` (e.g.,
-        // closed the mstsc window while minimized so the matching resume
-        // PDU never arrived), the flag would still read `true` here and the
-        // display backend would silently drop frames for the entire new
-        // session until/unless the new client happens to send a
-        // `RefreshRectangle` or `SuppressOutput { Some(rect) }`. Resetting
-        // here also covers backends that share an externally-created Arc via
-        // `set_display_suppressed_handle()`.
-        self.display_suppressed.store(false, Ordering::Relaxed);
-        self.raise_input_reset();
+        let pending = self.prepare_pending_connection(self.connection_peer_addr).await;
+        let Some(negotiated) = pending.negotiate_and_authenticate(stream, tls).await? else {
+            return Ok(());
+        };
+
+        self.finalize_negotiated(negotiated).await
+    }
+
+    /// `peer` is reported with the CredSSP outcome; see [`ConnectionHandler::on_authenticated_from`].
+    async fn prepare_pending_connection(&mut self, peer: Option<SocketAddr>) -> PendingConnection {
+        self.clear_bound_connection();
+
+        // Before negotiation, so nothing the previous session left queued can
+        // reach this client ahead of its own channels. See
+        // `discard_stale_session_events`.
+        self.discard_stale_session_events().await;
 
         let size = self.display.lock().await.size().await;
-        let monitor_count = self.display.lock().await.monitor_count().await;
         let capabilities = capabilities::capabilities(&self.opts, size);
         let mut pending = PendingConnection::new(
             self.opts.security.clone(),
@@ -2659,50 +4955,31 @@ impl RdpServer {
             capabilities,
             self.creds.clone(),
             self.opts.honor_client_desktop_size,
+            self.opts.honor_client_monitor_layout,
             self.opts.udp_bind_addr,
-        )
-        .observe_authentication(self.connection_handler.clone());
-
+            ServerCredentialsHandler {
+                validator: self.credential_validator.clone(),
+                require_authenticated: self.connection_binder.is_some(),
+                auth_observer: self.connection_handler.clone(),
+                peer,
+                ..ServerCredentialsHandler::default()
+            },
+        );
+        pending.acceptor.set_credssp_backend(self.credssp_backend);
+        // The response that advertises the graphics pipeline goes out before any channel is attached, so only the
+        // factory configured here can be known at that point, not a pipeline a `DynamicChannelFactory` adds.
+        #[cfg(feature = "egfx")]
+        pending.acceptor.set_graphics_pipeline_offer(self.gfx_factory.is_some());
+        // (macrdp 12) macrdp's own UDP offer.
         #[cfg(feature = "multitransport")]
-        self.mt_offer(pending.acceptor_mut());
-
-        self.attach_channels(pending.acceptor_mut(), monitor_count);
-
-        // (macrdp 32) Bounded: see `SERVE_NEGOTIATION_TIMEOUT`.
-        let negotiated = match tokio::time::timeout(
-            SERVE_NEGOTIATION_TIMEOUT,
-            pending.negotiate_and_authenticate(stream, tls),
-        )
-        .await
-        {
-            Ok(negotiated) => negotiated?,
-            Err(_) => {
-                warn!(
-                    timeout = ?SERVE_NEGOTIATION_TIMEOUT,
-                    "client did not finish negotiating and authenticating in time -- dropping the connection"
-                );
-                return Err(ServerError::io(
-                    "timed out waiting for the client to negotiate and authenticate",
-                    std::io::Error::from(std::io::ErrorKind::TimedOut),
-                ));
-            }
-        };
-        let Some(negotiated) = negotiated else {
-            return Ok(());
-        };
-
-        self.finalize_negotiated(negotiated).await
+        self.mt_offer(&mut pending.acceptor);
+        pending
     }
 
-    /// Finalize a connection that has already negotiated (and, under Hybrid,
-    /// authenticated) via [`PendingConnection::negotiate_and_authenticate`].
-    /// Dispatches on which [`NegotiatedTransport`] variant it got: `Continued`
-    /// (no security upgrade happened, [`RdpServerSecurity::None`]) goes
-    /// straight to `accept_finalize` with no stream to shut down, while `Tls`
-    /// / `Offloaded` route through [`Self::finalize_and_shutdown`] for the
-    /// extra shutdown step — these three paths are NOT structurally identical
-    /// past this point, only past the handshake `negotiate_and_authenticate`
-    /// itself covers.
+    /// Finalize a connection that has already negotiated (and, under Hybrid, authenticated) via
+    /// [`PendingConnection::negotiate_and_authenticate`].
+    /// Every [`NegotiatedTransport`] variant goes through [`Self::finalize_and_shutdown`], which closes the stream once
+    /// the client could read the last PDUs.
     async fn finalize_negotiated<S>(&mut self, negotiated: NegotiatedConnection<S>) -> ServerResult<()>
     where
         S: AsyncRead + AsyncWrite + Sync + Send + Unpin,
@@ -2711,25 +4988,36 @@ impl RdpServer {
             transport,
             acceptor,
             local_addr,
+            authenticated_credentials,
             link_rtt_ms,
         } = negotiated;
-        if local_addr.is_some() {
-            self.connection_local_addr = local_addr;
-        }
+        // (macrdp 15) A preemption winner was sampled as a candidate.
         if let Some(rtt) = link_rtt_ms {
             self.store_link_rtt(rtt);
         }
+        self.clear_bound_connection();
+        let _binding = BoundConnectionGuard {
+            display: Arc::clone(&self.bound_display),
+            input: Arc::clone(&self.bound_handler),
+            credentials: Arc::clone(&self.pending_authenticated_credentials),
+        };
+        *self
+            .pending_authenticated_credentials
+            .lock()
+            .expect("authenticated credentials lock poisoned") = authenticated_credentials;
+        let local_addr = local_addr.or(self.connection_local_addr);
         match transport {
-            // No security upgrade happened, so there is no TLS session to shut
-            // down — matches the pre-existing `BeginResult::Continue` arm.
+            // No security upgrade happened, so there is no TLS session, but the client still has to read the last PDUs.
             NegotiatedTransport::Continued(framed) => {
-                self.accept_finalize(framed, acceptor).await?;
+                self.finalize_and_shutdown(local_addr, framed, acceptor, "connection")
+                    .await?;
             }
             NegotiatedTransport::Tls(framed) => {
-                self.finalize_and_shutdown(*framed, acceptor, "TLS connection").await?;
+                self.finalize_and_shutdown(local_addr, *framed, acceptor, "TLS connection")
+                    .await?;
             }
             NegotiatedTransport::Offloaded(framed) => {
-                self.finalize_and_shutdown(framed, acceptor, "TLS-offloaded stream")
+                self.finalize_and_shutdown(local_addr, framed, acceptor, "TLS-offloaded stream")
                     .await?;
             }
         }
@@ -2737,12 +5025,12 @@ impl RdpServer {
         Ok(())
     }
 
-    /// Finalize an upgraded stream and shut it down afterwards. The
-    /// negotiation and authentication that used to precede this now live in
-    /// [`negotiate_and_authenticate`], which the preemption candidate path
-    /// shares.
+    /// Finalize a stream and close it afterwards, as [`close_after_last_pdu`] does.
+    /// Negotiation and authentication happen before this, in [`negotiate_and_authenticate`], which the preemption
+    /// candidate path shares.
     async fn finalize_and_shutdown<S>(
         &mut self,
+        local_addr: Option<SocketAddr>,
         framed: TokioFramed<S>,
         acceptor: Acceptor,
         shutdown_label: &str,
@@ -2755,12 +5043,10 @@ impl RdpServer {
         // `PendingConnection::negotiate_and_authenticate` before this function
         // ever runs -- upstream's un-refactored equivalent still does that
         // work at this point, since it has no separate negotiation step.
-        let framed = self.accept_finalize(framed, acceptor).await?;
+        let framed = self.accept_finalize(local_addr, framed, acceptor).await?;
         debug!("Shutting down {}", shutdown_label);
-        let (mut inner, _) = framed.into_inner();
-        if let Err(e) = inner.shutdown().await {
-            debug!(?e, "{} shutdown error", shutdown_label);
-        }
+        let (inner, _) = framed.into_inner();
+        close_after_last_pdu(inner, self.close_timeout).await;
 
         Ok(())
     }
@@ -2804,14 +5090,48 @@ impl RdpServer {
 
         debug!("Listening for connections on {local_addr}");
         self.local_addr = Some(local_addr);
-        with_connection_handler(self.connection_handler.as_ref(), |h| h.on_server_ready());
+        with_connection_handler(self.connection_handler.as_ref(), |handler| handler.on_server_ready());
+
+        let mut source = TcpConnectionSource { listener };
+        self.serve(&mut source).await
+    }
+
+    /// Serve RDP connections from `source` until [`ServerEvent::Quit`] is
+    /// received or the event channel closes.
+    ///
+    /// This is [`run`](Self::run) for an embedder that accepts connections
+    /// itself: several transports, a WebSocket terminator, sockets handed over
+    /// by the service manager. `run` binds one TCP socket and calls this with
+    /// it, so everything that depends on [`RdpServerOptions::connection_policy`]
+    /// behaves the same here: a second connection that arrives mid-session is
+    /// queued, refused, or, under [`ConnectionPolicy::Preempt`], negotiated and
+    /// authenticated while the live session carries on, and takes it over only
+    /// if it succeeds. [`ConnectionHandler::on_accept`] and
+    /// [`ConnectionHandler::on_disconnected`] are called for connections that
+    /// have a [`peer`](IncomingConnection::peer).
+    ///
+    /// Connections are served one at a time, so the close of one, which waits for the client as
+    /// [`run_connection_with`](Self::run_connection_with) describes, delays the next, except that under
+    /// [`ConnectionPolicy::Preempt`] a client taking the session over waits at most 750 ms.
+    ///
+    /// An embedder that needs its own loop around the policy (its own hooks, its
+    /// own shutdown) calls [`serve_connection`](Self::serve_connection) instead.
+    ///
+    /// Unlike `run`, this binds no socket, since the source owns them.
+    /// [`ServerEvent::GetLocalAddr`] is answered with the address `run` bound
+    /// earlier on this server, if it was ever called, and with `None` otherwise.
+    pub async fn serve<C>(&mut self, source: &mut C) -> ServerResult<()>
+    where
+        C: ConnectionSource,
+    {
+        let mut source_open = true;
 
         // A candidate that wins a preemption race has ALREADY cleared
         // `on_accept` and fully authenticated by the time it lands here, so it
         // carries a negotiated candidate rather than a raw stream: the next
         // iteration resumes it at finalization, with no second `on_accept`
         // call (that hook is stateful for rate limiters) and no renegotiation.
-        let mut pending: Option<(Box<NegotiatedCandidate>, SocketAddr)> = None;
+        let mut pending: Option<AuthenticatedConnection<C::Stream>> = None;
 
         // Say so out loud: under these modes the bar to evict a live session is
         // NOT authentication, whatever the option's name suggests. Restrict who
@@ -2827,29 +5147,20 @@ impl RdpServer {
             );
         }
 
-        loop {
-            enum Entry {
-                Fresh(TcpStream, SocketAddr),
-                Negotiated(Box<NegotiatedCandidate>, SocketAddr),
-            }
+        if self.connection_binder.is_some() && self.auto_reconnect_cookie.is_some() {
+            warn!(
+                "An auto-reconnect cookie is configured with a connection binder, which refuses auto-reconnect, so no \
+                 cookie is sent"
+            );
+        }
 
-            let entry = match pending.take() {
-                Some((candidate, peer)) => {
-                    // The eviction event is queued on the server-global channel
-                    // but consumed by whichever connection happens to drain it.
-                    // If the incumbent was too wedged to take it within
-                    // `EVICTION_GRACE` (very plausibly the case — being wedged
-                    // is why it was evicted), it is still queued now, and the
-                    // WINNER's `client_loop` would drain it and disconnect
-                    // itself, reporting a bogus
-                    // `ERRINFO_DISCONNECTED_BY_OTHERCONNECTION` to the client
-                    // that just took the session over. Discard any such
-                    // leftover before serving it; every other event is put back
-                    // in order.
-                    self.discard_stale_session_events().await;
-                    Entry::Negotiated(candidate, peer)
-                }
+        loop {
+            let next = match pending.take() {
+                Some(winner) => NextConnection::Authenticated(winner),
                 None => {
+                    if !self.staged_events.is_empty() {
+                        self.discard_stale_session_events().await;
+                    }
                     let ev_receiver = Arc::clone(&self.ev_receiver);
                     let mut ev_receiver = ev_receiver.lock().await;
                     let accepted = tokio::select! {
@@ -2865,6 +5176,9 @@ impl RdpServer {
                                 ServerEvent::SetCredentials(creds) => {
                                     self.set_credentials(Some(creds));
                                 }
+                                ServerEvent::SetCredentialList(creds) => {
+                                    self.set_credential_list(creds);
+                                }
                                 ServerEvent::SetAutoReconnectCookie(cookie) => {
                                     self.set_auto_reconnect_cookie(cookie);
                                 }
@@ -2874,307 +5188,60 @@ impl RdpServer {
                             }
                             continue;
                         },
-                        Ok((stream, peer)) = listener.accept() => {
+                        accepted = source.accept(), if source_open => {
                             drop(ev_receiver);
-                            // RDP output is small writes the peer is waiting
-                            // on: a frame, a pointer update, a channel PDU.
-                            // Nagle holds the trailing partial segment of each
-                            // until the previous is acknowledged, which
-                            // against a peer using delayed acknowledgements is
-                            // dead time on every one. Not worth refusing a
-                            // connection over, though.
-                            if let Err(error) = stream.set_nodelay(true) {
-                                warn!(?peer, %error, "Failed to set TCP_NODELAY; interactive latency may suffer");
+                            match accepted {
+                                Ok(Some(incoming)) => incoming,
+                                Ok(None) => {
+                                    debug!("The connection source is closed; no more connections will be accepted");
+                                    source_open = false;
+                                    continue;
+                                }
+                                Err(error) => {
+                                    warn!(%error, "Accept failed");
+                                    continue;
+                                }
                             }
-                            (stream, peer)
                         },
                         else => break,
                     };
-                    Entry::Fresh(accepted.0, accepted.1)
+                    NextConnection::Incoming(accepted)
                 }
             };
 
-            let peer = match &entry {
-                Entry::Fresh(_, peer) | Entry::Negotiated(_, peer) => *peer,
-            };
-            if let Entry::Fresh(stream, _) = &entry {
-                self.connection_local_addr = stream.local_addr().ok();
-            }
+            let peer = next.peer();
             debug!(?peer, "Received connection");
 
             // A `Negotiated` winner already passed `on_accept` as a candidate,
             // inside the race below — its negotiation would not even have
             // started otherwise. Re-running it here would double-count for a
-            // stateful handler (a rate limiter's window, an audit record).
-            let accepted = matches!(entry, Entry::Negotiated(..))
-                || with_connection_handler(self.connection_handler.as_ref(), |h| h.on_accept(peer)).unwrap_or(true);
+            // stateful handler (a rate limiter's window, an audit record). A
+            // connection with no peer address has nothing to pass to the hook.
+            let accepted = matches!(next, NextConnection::Authenticated(_))
+                || peer
+                    .and_then(|peer| with_connection_handler(self.connection_handler.as_ref(), |h| h.on_accept(peer)))
+                    .unwrap_or(true);
 
             if !accepted {
                 debug!(?peer, "Connection rejected by handler");
-                if let Entry::Fresh(stream, _) = entry {
-                    drop(stream);
-                }
                 continue;
-            }
-
-            // (macrdp divergence 15) Sample the kernel's smoothed TCP RTT while the
-            // concrete socket is still reachable (`run_connection` takes a generic
-            // stream). A preemption winner was sampled as a candidate instead and is
-            // stored in `finalize_negotiated`.
-            if let Entry::Fresh(stream, _) = &entry {
-                self.store_link_rtt(tcp_srtt_ms(stream).unwrap_or(0));
             }
 
             let started = tokio::time::Instant::now();
 
-            let (result, preempted_by) = match self.opts.connection_policy {
-                ConnectionPolicy::Preempt => {
-                    // Serve this connection while still accepting: a newcomer that
-                    // clears `on_accept` AND fully authenticates
-                    // (`negotiate_candidate`) takes over, instead of queuing behind
-                    // the live session. Cancelling `conn` runs the same
-                    // per-connection teardown a client-side disconnect does.
-                    //
-                    // `conn` borrows `self` for the whole race, so the candidate's
-                    // `on_accept` and its negotiation work from clones taken here.
-                    // The handler is shared, not taken: the live connection's own
-                    // hooks (`on_connection_info`) must still reach it (#1969).
-                    let handler = self.connection_handler.clone();
-                    let ctx = self.negotiation_context();
-                    let ev_sender = self.ev_sender.clone();
-                    let mut recently_evicted = self.recently_evicted.take();
-
-                    let outcome = {
-                        // Uses the anyhow-returning inner method, not the public
-                        // `run_connection` (`ServerResult`-returning as of
-                        // upstream's typed-error migration, #1242): `conn`'s
-                        // declared `Result<()>` (anyhow) must match
-                        // `serve_negotiated`'s return type across both match
-                        // arms, and `on_disconnected` below still expects
-                        // `Option<&anyhow::Error>` -- the same reason upstream's
-                        // own accept loop bypasses the public wrapper too.
-                        let mut conn: core::pin::Pin<Box<dyn Future<Output = ServerResult<()>> + '_>> = match entry {
-                            Entry::Fresh(stream, _) => {
-                                Box::pin(self.run_connection_inner(stream, TransportTls::Managed))
-                            }
-                            Entry::Negotiated(candidate, _) => Box::pin(self.serve_negotiated(candidate)),
-                        };
-                        let mut probe: PreemptProbe<'_> = Box::pin(core::future::pending());
-                        let mut probing = false;
-
-                        loop {
-                            // This `select!` must only YIELD — never mutate
-                            // `probe`, whose futures it still borrows.
-                            let race = tokio::select! {
-                                res = &mut conn => PreemptRace::Ended(res),
-                                accepted = listener.accept(), if !probing => PreemptRace::Accepted(accepted),
-                                candidate = &mut probe => PreemptRace::Probed(candidate),
-                            };
-
-                            match race {
-                                // The session ended on its own. A candidate still
-                                // negotiating is NOT discarded — that would reset a
-                                // legitimate client that happened to connect just
-                                // as the old session ended; finish it and serve it
-                                // next if it authenticates.
-                                PreemptRace::Ended(res) => {
-                                    if probing {
-                                        // BOUNDED: nothing else is being serviced
-                                        // during this await, so a candidate that
-                                        // is not nearly done is dropped rather
-                                        // than allowed to stall the listener.
-                                        pending = match tokio::time::timeout(CANDIDATE_HANDOFF_GRACE, &mut probe).await
-                                        {
-                                            Ok(candidate) => candidate,
-                                            Err(_) => {
-                                                debug!(
-                                                    "a candidate was still negotiating when the session ended -- \
-                                                 dropping it rather than stalling the accept loop; it can reconnect"
-                                                );
-                                                None
-                                            }
-                                        };
-                                    }
-                                    break (res, None, recently_evicted);
-                                }
-                                PreemptRace::Accepted(Ok((next_stream, next_peer))) => {
-                                    // Same reason as the primary accept above: RDP
-                                    // is small latency-sensitive writes, so a
-                                    // candidate that goes on to win the race and
-                                    // become the live session needs this too, not
-                                    // just the one accept path upstream's own
-                                    // (non-preemption) loop happens to have.
-                                    if let Err(error) = next_stream.set_nodelay(true) {
-                                        warn!(
-                                            ?next_peer,
-                                            %error,
-                                            "Failed to set TCP_NODELAY on a candidate; interactive latency may suffer"
-                                        );
-                                    }
-                                    // A peer evicted moments ago may not bounce
-                                    // straight back and retake the session; each
-                                    // attempt re-arms the window, so a reconnect
-                                    // storm can never win. See `recently_evicted`.
-                                    let bounced_back = refuse_reconnect_from_evicted(
-                                        &mut recently_evicted,
-                                        next_peer.ip(),
-                                        Instant::now(),
-                                        REPREEMPT_COOLDOWN,
-                                        REPREEMPT_MAX_LOCKOUT,
-                                    );
-                                    // Gate the candidate through `on_accept` BEFORE
-                                    // it may negotiate, and so before it can
-                                    // preempt anything: otherwise a candidate the
-                                    // rate limiter would reject could still evict
-                                    // the live session and only be rejected
-                                    // afterwards, once the damage was done.
-                                    let candidate_accepted = !bounced_back
-                                        && with_connection_handler(handler.as_ref(), |h| h.on_accept(next_peer))
-                                            .unwrap_or(true);
-
-                                    if candidate_accepted {
-                                        probing = true;
-                                        // BOUNDED: see `CANDIDATE_NEGOTIATION_TIMEOUT`.
-                                        // An unbounded probe is a remote hang of
-                                        // the whole accept loop.
-                                        probe = Box::pin(negotiate_candidate_bounded(&ctx, next_stream, next_peer));
-                                    } else if bounced_back {
-                                        info!(
-                                            ?next_peer,
-                                            "ignoring a reconnect from the peer just evicted -- it is \
-                                         auto-reconnecting into the session that replaced it"
-                                        );
-                                        drop(next_stream);
-                                    } else {
-                                        debug!(?next_peer, "candidate rejected by handler while a session was live");
-                                        drop(next_stream);
-                                    }
-                                }
-                                PreemptRace::Accepted(Err(error)) => {
-                                    warn!(?error, "accept failed while a session was live");
-                                }
-                                PreemptRace::Probed(candidate) => {
-                                    probing = false;
-                                    probe = Box::pin(core::future::pending());
-                                    // `negotiate_candidate` already logged the
-                                    // reason when it declines, so there is nothing
-                                    // to do in the `None` case.
-                                    if let Some((candidate, new_peer)) = candidate {
-                                        info!(
-                                            old_peer = ?peer,
-                                            ?new_peer,
-                                            "an authenticated client connected -- evicting the existing session"
-                                        );
-                                        let _ = ev_sender.send(ServerEvent::EvictedByOtherConnection);
-                                        let now = Instant::now();
-                                        recently_evicted = Some(EvictedPeer {
-                                            ip: peer.ip(),
-                                            evicted_at: now,
-                                            last_try: now,
-                                        });
-                                        // Let the incumbent observe the event and
-                                        // put the reason on the wire before it
-                                        // goes; bounded, so a wedged peer cannot
-                                        // stall the takeover.
-                                        match tokio::time::timeout(EVICTION_GRACE, &mut conn).await {
-                                            Ok(res) => {
-                                                break (res, Some((candidate, new_peer)), recently_evicted);
-                                            }
-                                            Err(_) => {
-                                                debug!(old_peer = ?peer, "evicted session did not wind down in time");
-                                                break (Ok(()), Some((candidate, new_peer)), recently_evicted);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    };
-
-                    let (result, preempted_by, evicted) = outcome;
-                    // Only remember an eviction that actually replaced this
-                    // session; a session that ended on its own terms leaves nobody
-                    // barred from connecting.
-                    self.recently_evicted = if preempted_by.is_some() { evicted } else { None };
-                    if preempted_by.is_some() {
-                        // Can't do this INSIDE the race above: `conn` (built from
-                        // `self.run_connection`/`self.serve_negotiated`) borrows
-                        // `self` mutably for the whole race, so no other &mut self
-                        // call is possible there. `self` is free again here, and
-                        // the ~750ms EVICTION_GRACE this waited through is
-                        // immaterial to what this closes -- a real ARC reconnect
-                        // takes far longer than that to occur.
-                        self.invalidate_auto_reconnect_cookie_on_eviction();
-                    }
-                    (result, preempted_by)
-                }
-                ConnectionPolicy::Reject => {
-                    // Serve while still accepting, but close any newcomer
-                    // instead of racing it (Preempt) or queuing it (Queue): the
-                    // extra connection fails fast rather than hanging in the
-                    // backlog (#1483). The session arm is polled first (biased),
-                    // so a client reconnecting the instant a session ends is
-                    // taken by the outer loop, not rejected here.
-                    let result = match entry {
-                        Entry::Fresh(stream, _) => {
-                            let mut conn = core::pin::pin!(self.run_connection_inner(stream, TransportTls::Managed));
-                            loop {
-                                tokio::select! {
-                                    biased;
-                                    res = &mut conn => break res,
-                                    accepted = listener.accept() => match accepted {
-                                        Ok((extra, extra_peer)) => {
-                                            debug!(?extra_peer, "Session active; rejecting connection");
-                                            drop(extra);
-                                        }
-                                        Err(error) => warn!(?error, "accept failed while a session was live"),
-                                    },
-                                }
-                            }
-                        }
-                        // Unreachable: Reject never produces a Negotiated candidate.
-                        Entry::Negotiated(candidate, _) => self.serve_negotiated(candidate).await,
-                    };
-                    (result, None)
-                }
-                ConnectionPolicy::Queue => {
-                    let result = match entry {
-                        // Same anyhow-vs-ServerResult reasoning as the preemption
-                        // branch above.
-                        Entry::Fresh(stream, _) => self.run_connection_inner(stream, TransportTls::Managed).await,
-                        // Unreachable in practice: `pending` is only ever populated
-                        // by the preemption branch above.
-                        Entry::Negotiated(candidate, _) => self.serve_negotiated(candidate).await,
-                    };
-                    (result, None)
-                }
-            };
+            let outcome = self.serve_connection(next, source).await;
             let duration = started.elapsed();
-
-            if let Some((candidate, new_peer)) = preempted_by {
-                pending = Some((candidate, new_peer));
-            }
+            let SessionOutcome { result, successor } = outcome;
+            pending = successor;
 
             if let Err(ref error) = result {
-                error!(?error, "Connection error");
+                info!(?peer, ?error, "Connection ended");
             }
 
-            // NOT redundant with `run_connection_with`'s own reset (added
-            // upstream, #1721) despite resetting the same field: a preemption
-            // winner reaches this point via `serve_negotiated`, which never
-            // calls `run_connection`/`run_connection_with` at all -- so this
-            // is the only reset that path gets. Removing this because
-            // `run_connection_with` "already handles it" would silently
-            // reintroduce #1721's leak (channel backends, e.g. rdpsnd's audio
-            // capture, held open until the next client) for every preemption
-            // takeover.
-            self.release_connection_channels().await;
-            self.connection_local_addr = None;
-            #[cfg(feature = "multitransport")]
-            self.mt_teardown();
-
-            if let Some(action) = with_connection_handler(self.connection_handler.as_ref(), |h| {
-                h.on_disconnected(peer, duration, result.as_ref().err())
+            if let Some(action) = peer.and_then(|peer| {
+                with_connection_handler(self.connection_handler.as_ref(), |h| {
+                    h.on_disconnected(peer, duration, result.as_ref().err())
+                })
             }) {
                 if action == PostConnectionAction::Stop {
                     debug!(?peer, "Handler requested stop after disconnect");
@@ -3186,55 +5253,338 @@ impl RdpServer {
         Ok(())
     }
 
-    pub fn get_svc_processor<T: SvcProcessor + 'static>(&mut self) -> Option<&mut T> {
-        self.static_channels
-            .get_by_type_mut::<T>()
-            .and_then(|svc| svc.channel_processor_downcast_mut())
-    }
-
-    pub fn get_channel_id_by_type<T: SvcProcessor + 'static>(&self) -> Option<StaticChannelId> {
-        self.static_channels.get_channel_id_by_type::<T>()
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "private per-connection dispatch; the parameters are the connection's negotiated identifiers and transports"
-    )]
-    async fn dispatch_pdu(
+    /// Serve one connection under [`RdpServerOptions::connection_policy`],
+    /// accepting from `source` while it lasts, and return when it ends.
+    ///
+    /// This is the part of [`serve`](Self::serve) that applies the policy, for
+    /// an embedder that wants its own accept loop around it: its own hooks, its
+    /// own shutdown, work between sessions. Pass a connection from the source
+    /// as [`NextConnection::Incoming`]; under [`ConnectionPolicy::Preempt`] the
+    /// outcome may carry the connection that replaced it, and that goes to the
+    /// next call as [`NextConnection::Authenticated`]. Nothing about it is
+    /// negotiated or gated again, so the embedder must not run its own accept
+    /// hooks for it a second time.
+    ///
+    /// A connection passed as `Incoming` is not gated here. [`serve`](Self::serve)
+    /// calls [`ConnectionHandler::on_accept`] and
+    /// [`ConnectionHandler::on_disconnected`] around this method, and an
+    /// embedder with its own loop does the equivalent in it, which is what lets
+    /// that gate be asynchronous. Only a newcomer that arrives while a session
+    /// runs is gated inside, since the embedder has no other point at which to
+    /// do it.
+    ///
+    /// While the session runs, a newcomer from `source` is, per the policy: left
+    /// where it is until the session ends ([`Queue`](ConnectionPolicy::Queue)),
+    /// closed ([`Reject`](ConnectionPolicy::Reject)), or negotiated and
+    /// authenticated alongside the live session ([`Preempt`](ConnectionPolicy::Preempt)).
+    /// Under `Preempt` the newcomer is gated by [`ConnectionHandler::on_accept`]
+    /// before it may negotiate. A connection the embedder wants to vet in other
+    /// ways, or asynchronously, has to be vetted by the source before
+    /// [`ConnectionSource::accept`] returns it, within the cancel safety that
+    /// method requires. Only one that gets through, and, under
+    /// [`RdpServerSecurity::Hybrid`], completes CredSSP, ends the live session.
+    ///
+    /// The connection that replaced a session has already ended it, so serve the
+    /// [`AuthenticatedConnection`] from the outcome; dropping it unserved
+    /// disconnects that client without a session to show for it.
+    ///
+    /// The events that [`serve`](Self::serve) handles between connections
+    /// ([`ServerEvent::Quit`] among them) are not read here, so the embedder's
+    /// loop must read them, or stop the server by dropping this future. The live
+    /// session reads its own events as it always has.
+    ///
+    /// `serve` warns once when `Preempt` is selected under a security mode that
+    /// does not authenticate the client before it can evict a session. This
+    /// method does not, since it runs once per session; an embedder choosing
+    /// `Preempt` outside [`RdpServerSecurity::Hybrid`] is the one who knows that
+    /// the only bar to a takeover is then what its source and
+    /// [`ConnectionHandler::on_accept`] check.
+    /// Nor does it repeat `serve`'s warning that an auto-reconnect cookie configured with a connection binder is never
+    /// sent.
+    pub async fn serve_connection<C>(
         &mut self,
-        action: Action,
-        bytes: bytes::BytesMut,
-        writer: &mut impl FramedWrite,
-        io_channel_id: u16,
-        user_channel_id: u16,
-        message_channel_id: Option<u16>,
-        udp_transport: Option<&multitransport::UdpTransportHandle>,
-    ) -> ServerResult<RunState> {
-        match action {
-            Action::FastPath => {
-                let input = decode(&bytes).map_err(ServerError::decode)?;
-                Self::handle_fastpath(&self.handler, input).await;
-            }
-
-            Action::X224 => {
-                if self
-                    .handle_x224(
-                        writer,
-                        io_channel_id,
-                        user_channel_id,
-                        message_channel_id,
-                        &bytes,
-                        udp_transport,
-                    )
-                    .await?
-                {
-                    debug!("Got disconnect request");
-                    return Ok(RunState::Disconnect);
-                }
-            }
+        connection: NextConnection<C::Stream>,
+        source: &mut C,
+    ) -> SessionOutcome<C::Stream>
+    where
+        C: ConnectionSource,
+    {
+        let peer = connection.peer();
+        self.connection_peer_addr = peer;
+        match &connection {
+            NextConnection::Incoming(incoming) => self.connection_local_addr = incoming.local_addr,
+            // The eviction event is queued on the server-global channel but
+            // consumed by whichever connection happens to drain it. If the
+            // incumbent was too wedged to take it within `EVICTION_GRACE`
+            // (very plausibly the case, being wedged is why it was evicted), it
+            // is still queued now, and the WINNER's `client_loop` would drain it
+            // and disconnect itself, reporting a bogus
+            // `ERRINFO_DISCONNECTED_BY_OTHERCONNECTION` to the client that just
+            // took the session over. Discard any such leftover before serving
+            // it; every other event is put back in order.
+            NextConnection::Authenticated(_) => self.discard_stale_session_events().await,
         }
+        // (macrdp 15) A fresh connection's accept-time TCP RTT, before its offer
+        // is decided (0 = unknown). A winner is stored in `finalize_negotiated`.
+        if let NextConnection::Incoming(incoming) = &connection {
+            self.store_link_rtt(incoming.link_rtt_ms.unwrap_or(0));
+        }
+        self.clear_bound_connection();
+        let mut source_open = true;
 
-        Ok(RunState::Continue)
+        let (result, successor) = match self.opts.connection_policy {
+            ConnectionPolicy::Preempt => {
+                // Serve this connection while still accepting: a newcomer that
+                // clears `on_accept` AND fully authenticates
+                // (`negotiate_candidate`) takes over, instead of queuing behind
+                // the live session. Cancelling `conn` runs the same
+                // per-connection teardown a client-side disconnect does.
+                //
+                // `conn` borrows `self` for the whole race, so the candidate's
+                // `on_accept` and its negotiation work from clones taken here.
+                // The handler is shared, not taken: the live connection's own
+                // hooks (`on_connection_info`) must still reach it (#1969).
+                let handler = self.connection_handler.clone();
+                // UNTESTED: candidates authenticate against the credentials captured here
+                // at session entry; a `SetCredentials` handled during the session reaches
+                // only connections accepted after it ends. This decides which password can
+                // evict a live session, and `RdpServerHandle::set_credentials` documents it.
+                // When changing it, update that rustdoc and add a takeover test.
+                let ctx = self.negotiation_context();
+                let ev_sender = self.ev_sender.clone();
+                let mut recently_evicted = self.recently_evicted.take();
+                // A candidate that finished negotiating just as the session ended on
+                // its own, and so replaced nothing.
+                let mut handoff: Option<AuthenticatedConnection<C::Stream>> = None;
+
+                let outcome = {
+                    // Uses the anyhow-returning inner method, not the public
+                    // `run_connection` (`ServerResult`-returning as of
+                    // upstream's typed-error migration, #1242): `conn`'s
+                    // declared `Result<()>` (anyhow) must match
+                    // `serve_negotiated`'s return type across both match
+                    // arms, and `on_disconnected` below still expects
+                    // `Option<&anyhow::Error>` -- the same reason upstream's
+                    // own accept loop bypasses the public wrapper too.
+                    let mut conn: core::pin::Pin<Box<dyn Future<Output = ServerResult<()>> + '_>> = match connection {
+                        NextConnection::Incoming(incoming) => {
+                            Box::pin(self.run_connection_inner(incoming.stream, incoming.tls))
+                        }
+                        NextConnection::Authenticated(winner) => Box::pin(self.serve_negotiated(winner.connection)),
+                    };
+                    // INVARIANT: a probe is removed from `probes` as soon as it
+                    // resolves, so a finished future is never polled again.
+                    let mut probes: Vec<PreemptProbe<'_, C::Stream>> = Vec::new();
+
+                    loop {
+                        // This `select!` must only YIELD — never mutate
+                        // `probes`, whose futures it still borrows.
+                        let room = probes.len() < MAX_CONCURRENT_CANDIDATES;
+                        let probing = !probes.is_empty();
+                        let race = tokio::select! {
+                            res = &mut conn => PreemptRace::Ended(res),
+                            accepted = source.accept(), if room && source_open => PreemptRace::Accepted(accepted),
+                            (index, candidate) = next_probe(&mut probes), if probing => {
+                                PreemptRace::Probed(index, candidate)
+                            }
+                        };
+
+                        match race {
+                            // The session ended on its own. A candidate still
+                            // negotiating is NOT discarded — that would reset a
+                            // legitimate client that happened to connect just
+                            // as the old session ended; finish it and serve it
+                            // next if it authenticates.
+                            PreemptRace::Ended(res) => {
+                                // BOUNDED: nothing else is being serviced
+                                // during this await, so candidates that
+                                // are not nearly done are dropped rather
+                                // than allowed to stall the listener. The
+                                // first to authenticate is served next; an
+                                // empty pool resolves at once with none.
+                                let first_winner = async {
+                                    while !probes.is_empty() {
+                                        let (index, candidate) = next_probe(&mut probes).await;
+                                        // Upholds the pool's INVARIANT. The removed probe is a
+                                        // `#[must_use]` future, hence the explicit drop.
+                                        drop(probes.swap_remove(index));
+                                        if candidate.is_some() {
+                                            return candidate;
+                                        }
+                                    }
+                                    None
+                                };
+                                handoff = match tokio::time::timeout(CANDIDATE_HANDOFF_GRACE, first_winner).await {
+                                    Ok(candidate) => candidate,
+                                    Err(_) => {
+                                        debug!(
+                                            "a candidate was still negotiating when the session ended -- \
+                                         dropping it rather than stalling the accept loop; it can reconnect"
+                                        );
+                                        None
+                                    }
+                                };
+                                break (res, None, recently_evicted);
+                            }
+                            PreemptRace::Accepted(Ok(Some(next))) => {
+                                let next_peer = next.peer;
+                                // A peer evicted moments ago may not bounce
+                                // straight back and retake the session; each
+                                // attempt re-arms the window, so a reconnect
+                                // storm can never win. See `recently_evicted`.
+                                // A connection without an address cannot be
+                                // recognised, so it is never held to this.
+                                let bounced_back = next_peer.is_some_and(|addr| {
+                                    refuse_reconnect_from_evicted(
+                                        &mut recently_evicted,
+                                        addr.ip(),
+                                        Instant::now(),
+                                        REPREEMPT_COOLDOWN,
+                                        REPREEMPT_MAX_LOCKOUT,
+                                    )
+                                });
+                                // Gate the candidate through `on_accept` BEFORE
+                                // it may negotiate, and so before it can
+                                // preempt anything: otherwise a candidate the
+                                // rate limiter would reject could still evict
+                                // the live session and only be rejected
+                                // afterwards, once the damage was done.
+                                let candidate_accepted = !bounced_back
+                                    && next_peer.is_none_or(|addr| {
+                                        with_connection_handler(handler.as_ref(), |h| h.on_accept(addr)).unwrap_or(true)
+                                    });
+
+                                if candidate_accepted {
+                                    // BOUNDED: see `CANDIDATE_NEGOTIATION_TIMEOUT`.
+                                    // An unbounded probe is a remote hang of
+                                    // the whole accept loop.
+                                    probes.push(Box::pin(negotiate_candidate_bounded(&ctx, next)));
+                                } else if bounced_back {
+                                    info!(
+                                        ?next_peer,
+                                        "ignoring a reconnect from the peer just evicted -- it is \
+                                     auto-reconnecting into the session that replaced it"
+                                    );
+                                } else {
+                                    debug!(?next_peer, "candidate rejected by handler while a session was live");
+                                }
+                            }
+                            PreemptRace::Accepted(Ok(None)) => {
+                                debug!("The connection source is closed; no more connections will be accepted");
+                                source_open = false;
+                            }
+                            PreemptRace::Accepted(Err(error)) => {
+                                warn!(%error, "accept failed while a session was live");
+                            }
+                            PreemptRace::Probed(index, candidate) => {
+                                // Upholds the pool's INVARIANT. The removed probe is a
+                                // `#[must_use]` future, hence the explicit drop.
+                                drop(probes.swap_remove(index));
+                                // `negotiate_candidate` already logged the
+                                // reason when it declines, so there is nothing
+                                // to do in the `None` case.
+                                if let Some(winner) = candidate {
+                                    info!(
+                                        old_peer = ?peer,
+                                        new_peer = ?winner.peer,
+                                        "an authenticated client connected -- evicting the existing session"
+                                    );
+                                    let _ = ev_sender.send(ServerEvent::EvictedByOtherConnection);
+                                    let now = Instant::now();
+                                    recently_evicted = peer.map(|addr| EvictedPeer {
+                                        ip: addr.ip(),
+                                        evicted_at: now,
+                                        last_try: now,
+                                    });
+                                    // Let the incumbent observe the event and
+                                    // put the reason on the wire before it
+                                    // goes; bounded, so a wedged peer cannot
+                                    // stall the takeover.
+                                    match tokio::time::timeout(EVICTION_GRACE, &mut conn).await {
+                                        Ok(res) => {
+                                            break (res, Some(winner), recently_evicted);
+                                        }
+                                        Err(_) => {
+                                            debug!(old_peer = ?peer, "evicted session did not wind down in time");
+                                            break (Ok(()), Some(winner), recently_evicted);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+
+                let (result, preempted_by, evicted) = outcome;
+                // Only remember an eviction that actually replaced this
+                // session; a session that ended on its own terms leaves nobody
+                // barred from connecting.
+                self.recently_evicted = if preempted_by.is_some() { evicted } else { None };
+                if preempted_by.is_some() {
+                    // Can't do this INSIDE the race above: `conn` (built from
+                    // `self.run_connection`/`self.serve_negotiated`) borrows
+                    // `self` mutably for the whole race, so no other &mut self
+                    // call is possible there. `self` is free again here, and
+                    // the ~750ms EVICTION_GRACE this waited through is
+                    // immaterial to what this closes -- a real ARC reconnect
+                    // takes far longer than that to occur.
+                    self.invalidate_auto_reconnect_cookie_on_eviction();
+                }
+                let successor = preempted_by.or(handoff);
+                (result, successor)
+            }
+            ConnectionPolicy::Reject => {
+                // Serve while still accepting, but close any newcomer
+                // instead of racing it (Preempt) or queuing it (Queue): the
+                // extra connection fails fast rather than hanging in the
+                // backlog (#1483). The session arm is polled first (biased),
+                // so a client reconnecting the instant a session ends is
+                // taken by the outer loop, not rejected here.
+                let result = match connection {
+                    NextConnection::Incoming(incoming) => {
+                        let mut conn = Box::pin(self.run_connection_inner(incoming.stream, incoming.tls));
+                        loop {
+                            tokio::select! {
+                                biased;
+                                res = &mut conn => break res,
+                                accepted = source.accept(), if source_open => match accepted {
+                                    Ok(Some(extra)) => {
+                                        debug!(extra_peer = ?extra.peer, "Session active; rejecting connection");
+                                    }
+                                    Ok(None) => {
+                                        debug!("The connection source is closed; no more connections will be accepted");
+                                        source_open = false;
+                                    }
+                                    Err(error) => warn!(%error, "accept failed while a session was live"),
+                                },
+                            }
+                        }
+                    }
+                    // Unreachable: Reject never produces a Negotiated candidate.
+                    NextConnection::Authenticated(winner) => Box::pin(self.serve_negotiated(winner.connection)).await,
+                };
+                (result, None)
+            }
+            ConnectionPolicy::Queue => {
+                let result = match connection {
+                    // Same anyhow-vs-ServerResult reasoning as the preemption
+                    // branch above.
+                    NextConnection::Incoming(incoming) => {
+                        Box::pin(self.run_connection_inner(incoming.stream, incoming.tls)).await
+                    }
+                    // Unreachable in practice: `pending` is only ever populated
+                    // by the preemption branch above.
+                    NextConnection::Authenticated(winner) => Box::pin(self.serve_negotiated(winner.connection)).await,
+                };
+                (result, None)
+            }
+        };
+
+        // Neither path above goes through `run_connection_with`, which clears
+        // this for embedders.
+        self.connection_local_addr = None;
+
+        SessionOutcome { result, successor }
     }
 
     async fn dispatch_display_update(
@@ -3274,19 +5624,235 @@ impl RdpServer {
         Ok((RunState::Continue, encoder))
     }
 
-    /// (macrdp divergences 16/19) Ship a DRDYNVC Create Request for a per-device DVC
-    /// opened from the event loop.
-    async fn write_drdynvc_create(
-        &self,
-        create_msg: ironrdp_svc::SvcMessage,
-        writer: &mut impl FramedWrite,
+    /// Queues the clipboard PDUs for `message`.
+    /// Sends `completion` after they are written, or at once when nothing is queued.
+    fn dispatch_clipboard_event(
+        conn: &mut ConnectionState,
+        writer: &mut QueuedWriter<'_>,
         user_channel_id: u16,
+        message: ClipboardMessage,
+        completion: Option<WriteCompletion>,
+        is_current: impl FnOnce() -> bool,
     ) -> ServerResult<()> {
-        let Some(drdynvc_channel_id) = self.get_channel_id_by_type::<dvc::DrdynvcServer>() else {
-            warn!("No DRDYNVC channel id, dropping the device channel's Create Request");
+        if !is_current() {
+            return Ok(());
+        }
+        let complete_now = |completion: Option<WriteCompletion>| {
+            if let Some(completion) = completion {
+                completion.written();
+            }
+        };
+        let (Some(channel_id), Some(cliprdr)) = (
+            conn.get_channel_id_by_type::<CliprdrServer>(),
+            conn.get_svc_processor::<CliprdrServer>(),
+        ) else {
+            warn!("No clipboard channel, dropping event");
+            complete_now(completion);
             return Ok(());
         };
-        let data = server_encode_svc_messages(vec![create_msg], drdynvc_channel_id, user_channel_id)
+        let messages = match message {
+            ClipboardMessage::SendInitiateCopy(formats) => cliprdr.initiate_copy(&formats),
+            ClipboardMessage::SendInitiateFileCopy(files) => cliprdr.initiate_file_copy(files),
+            ClipboardMessage::SendInitiateFileCopyWithSnapshot { files, snapshot } => {
+                cliprdr.initiate_file_copy_with_snapshot(files, snapshot)
+            }
+            ClipboardMessage::SendFormatData(data) => cliprdr.submit_format_data(data),
+            ClipboardMessage::SendInitiatePaste(format) => cliprdr.initiate_paste(format),
+            ClipboardMessage::SendFileContentsRequest(request) => cliprdr.request_file_contents(request),
+            ClipboardMessage::SendFileContentsResponse(response) => cliprdr.submit_file_contents(response),
+            ClipboardMessage::Error(error) => {
+                error!(?error, "Handling clipboard event");
+                complete_now(completion);
+                return Ok(());
+            }
+        };
+        // A refused clipboard request must not disconnect an otherwise healthy session.
+        let messages = match messages {
+            Ok(messages) => messages,
+            Err(error) => {
+                error!(?error, "Failed to send clipboard event");
+                complete_now(completion);
+                return Ok(());
+            }
+        };
+        let data =
+            server_encode_svc_messages(messages.into(), channel_id, user_channel_id).map_err(ServerError::encode)?;
+        let queued = match completion {
+            Some(completion) => writer.queue_with_completion(data, completion),
+            None => writer.queue_pdu(data, None),
+        };
+        queued.map_err(|error| ServerError::io("write_all", error))
+    }
+
+    fn dispatch_rdpsnd_event(
+        conn: &mut ConnectionState,
+        writer: &mut QueuedWriter<'_>,
+        user_channel_id: u16,
+        drop_stale_wave: bool,
+        message: RdpsndServerMessage,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> ServerResult<()> {
+        // Once negotiated on AUDIO_PLAYBACK_DVC, the stream stays there.
+        if let Some(drdynvc_channel_id) = conn.get_channel_id_by_type::<dvc::DrdynvcServer>()
+            && let Some(drdynvc) = conn.get_svc_processor::<dvc::DrdynvcServer>()
+            && let Some(channel_id) = drdynvc.get_channel_id_by_type::<RdpsndDvcServer>()
+            && let Some(mut rdpsnd) = drdynvc.dvc_by_id_mut::<RdpsndDvcServer>(channel_id)
+            && rdpsnd.processor().is_ready()
+        {
+            let rdpsnd = rdpsnd.processor_mut();
+            let msgs = match message {
+                RdpsndServerMessage::Wave(data, ts) => {
+                    if drop_stale_wave {
+                        debug!("Dropping stale wave");
+                        return Ok(());
+                    }
+                    rdpsnd.wave(data, ts)
+                }
+                RdpsndServerMessage::SetVolume { left, right } => rdpsnd.set_volume(left, right),
+                RdpsndServerMessage::Close => rdpsnd.close_pdu(),
+                RdpsndServerMessage::Error(error) => {
+                    error!(?error, "Handling rdpsnd event");
+                    return Ok(());
+                }
+            }
+            .map_err_kind("failed to send rdpsnd event", ServerErrorKind::Pdu)?;
+            let messages =
+                dvc::encode_dvc_messages(channel_id, msgs, ChannelFlags::SHOW_PROTOCOL).map_err(ServerError::encode)?;
+            let data = server_encode_svc_messages(messages, drdynvc_channel_id, user_channel_id)
+                .map_err(ServerError::encode)?;
+            let queued = match permit {
+                Some(permit) => writer.queue_with_completion(data, WriteCompletion::Rdpsnd(permit)),
+                None => writer.queue_pdu(data, None),
+            };
+            return queued.map_err(|e| ServerError::io("write_all", e));
+        }
+
+        let Some(rdpsnd) = conn.get_svc_processor::<RdpsndServer>() else {
+            warn!("No rdpsnd channel, dropping event");
+            return Ok(());
+        };
+        let msgs = match message {
+            RdpsndServerMessage::Wave(data, ts) => {
+                if drop_stale_wave {
+                    debug!("Dropping stale wave");
+                    return Ok(());
+                }
+                // The event channel outlives a single connection, so a
+                // wave queued by the previous client's sound handler can
+                // be the first event a new connection dispatches, before
+                // its own rdpsnd channel has negotiated a format. There is
+                // no channel to carry it yet; failing the whole connection
+                // over it would turn every audio-enabled disconnect into a
+                // failed next connect.
+                if !rdpsnd.is_ready() {
+                    debug!("Dropping wave: rdpsnd channel not negotiated yet");
+                    return Ok(());
+                }
+                rdpsnd.wave(data, ts)
+            }
+            RdpsndServerMessage::SetVolume { left, right } => {
+                // Same stale-event case as a wave: set_volume needs the
+                // client's format flags, which a new connection does not
+                // have until its rdpsnd channel negotiates.
+                if !rdpsnd.is_ready() {
+                    debug!("Dropping volume change: rdpsnd channel not negotiated yet");
+                    return Ok(());
+                }
+                rdpsnd.set_volume(left, right)
+            }
+            RdpsndServerMessage::Close => {
+                // Before the exchange opens, a Close would precede the Server Audio Formats and Version PDU, and a
+                // client that negotiated on AUDIO_PLAYBACK_DVC, or never joined RDPSND, has no stream here to close.
+                if !rdpsnd.is_ready() {
+                    debug!("Dropping close: rdpsnd channel not negotiated");
+                    return Ok(());
+                }
+                rdpsnd.close()
+            }
+            RdpsndServerMessage::Error(error) => {
+                error!(?error, "Handling rdpsnd event");
+                return Ok(());
+            }
+        }
+        .map_err_kind("failed to send rdpsnd event", ServerErrorKind::Pdu)?;
+        let channel_id = conn
+            .get_channel_id_by_type::<RdpsndServer>()
+            .ok_or_else(|| ServerError::channel("SVC channel not found"))?;
+        let data = server_encode_svc_messages(msgs.into(), channel_id, user_channel_id).map_err(ServerError::encode)?;
+        let queued = match permit {
+            Some(permit) => writer.queue_with_completion(data, WriteCompletion::Rdpsnd(permit)),
+            None => writer.queue_pdu(data, None),
+        };
+        queued.map_err(|e| ServerError::io("write_all", e))
+    }
+
+    async fn dispatch_rdpeai_event(
+        conn: &mut ConnectionState,
+        writer: &mut impl FramedWrite,
+        user_channel_id: u16,
+        msg: RdpeaiServerMessage,
+    ) -> ServerResult<()> {
+        let Some(drdynvc) = conn.get_svc_processor::<dvc::DrdynvcServer>() else {
+            warn!("No drdynvc channel, dropping AUDIO_INPUT event");
+            return Ok(());
+        };
+        let channel_id = match &msg {
+            RdpeaiServerMessage::OpenOnChannel { channel_id, .. }
+            | RdpeaiServerMessage::ChangeFormatOnChannel { channel_id, .. } => Some(*channel_id),
+            _ => drdynvc.get_channel_id_by_type::<RdpeaiServer>(),
+        };
+        let Some(channel_id) = channel_id else {
+            warn!("No AUDIO_INPUT dynamic channel, dropping event");
+            return Ok(());
+        };
+        // dvc_by_id_mut already returns None for a channel that isn't yet
+        // Opened, and that case is handled just below; a separate
+        // is_channel_opened check here would only duplicate it.
+        let Some(mut rdpeai) = drdynvc.dvc_by_id_mut::<RdpeaiServer>(channel_id) else {
+            warn!("AUDIO_INPUT channel not opened or not found by id, dropping event");
+            return Ok(());
+        };
+        let result = match msg {
+            RdpeaiServerMessage::Open {
+                frames_per_packet,
+                initial_format,
+                capture_format,
+            }
+            | RdpeaiServerMessage::OpenOnChannel {
+                frames_per_packet,
+                initial_format,
+                capture_format,
+                ..
+            } => rdpeai
+                .processor_mut()
+                .open(frames_per_packet, initial_format, capture_format),
+            RdpeaiServerMessage::ChangeFormat { new_format }
+            | RdpeaiServerMessage::ChangeFormatOnChannel { new_format, .. } => {
+                rdpeai.processor_mut().change_format(new_format)
+            }
+            RdpeaiServerMessage::Error(error) => {
+                error!(?error, "Handling AUDIO_INPUT event");
+                return Ok(());
+            }
+        };
+        // open()/change_format() reject calls that race the channel's current
+        // state (e.g. Open before negotiation finishes); that is an expected,
+        // recoverable condition per their own doc comments, not a connection
+        // fault, so drop-and-warn like every other unavailability in this arm
+        // rather than tearing down the session.
+        let msgs = match result {
+            Ok(msgs) => msgs,
+            Err(error) => {
+                warn!(%error, "AUDIO_INPUT event rejected by current channel state, dropping");
+                return Ok(());
+            }
+        };
+        let dvc_messages =
+            dvc::encode_dvc_messages(channel_id, msgs, ChannelFlags::SHOW_PROTOCOL).map_err(ServerError::encode)?;
+        let drdynvc_channel_id = conn
+            .get_channel_id_by_type::<dvc::DrdynvcServer>()
+            .ok_or_else(|| ServerError::channel("DRDYNVC channel not found"))?;
+        let data = server_encode_svc_messages(dvc_messages, drdynvc_channel_id, user_channel_id)
             .map_err(ServerError::encode)?;
         writer
             .write_all(&data)
@@ -3294,20 +5860,33 @@ impl RdpServer {
             .map_err(|e| ServerError::io("write_all", e))
     }
 
+    /// `conn.client_supports_errinfo` is the client's `RNS_UD_CS_SUPPORT_ERRINFO_PDU`
+    /// early-capability opt-in: MS-RDPBCGR 3.3.5.7.1 forbids sending a Server
+    /// Set Error Info PDU to a client that did not set it, so the two arms below
+    /// that carry a disconnect reason drop the PDU (and just disconnect) when it
+    /// is `false`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "private per-connection dispatch; the parameters are the connection's negotiated identifiers and transports"
+    )]
     async fn dispatch_server_events(
         &mut self,
+        conn: &mut ConnectionState,
         events: &mut Vec<ServerEvent>,
-        writer: &mut impl FramedWrite,
+        writer: &mut QueuedWriter<'_>,
         io_channel_id: u16,
         user_channel_id: u16,
         message_channel_id: Option<u16>,
         udp_transport: Option<&multitransport::UdpTransportHandle>,
     ) -> ServerResult<RunState> {
-        // Only referenced under `#[cfg(feature = "egfx")]` below (the only
-        // channel this integration migrates); this keeps the parameter
-        // itself unconditional so callers don't need their own `egfx` gate.
-        #[cfg(not(feature = "egfx"))]
-        let _ = &udp_transport;
+        // Called by the event that needs it, so the time is read when that event is handled.
+        let pdu_context = || PduContext {
+            io_channel_id,
+            user_channel_id,
+            message_channel_id,
+            udp_available: udp_transport.is_some(),
+            now_ms: monotonic_now_ms(),
+        };
 
         // Avoid wave messages queuing up and causing extra delay. When a
         // batch carries more than `WAVE_KEEP` waves, drop the OLDEST ones
@@ -3320,21 +5899,157 @@ impl RdpServer {
         // actual delay, add IO priority, encode audio, use UDP, etc. 4 frames
         // is roughly low hundreds of ms in regular setups.
         const WAVE_KEEP: usize = 4;
-        let wave_total = events
-            .iter()
-            .filter(|e| matches!(e, ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(..))))
-            .count();
-        let mut wave_skip = wave_total.saturating_sub(WAVE_KEEP);
+        let remaining_current_waves = |pending: &[ServerEvent]| {
+            pending
+                .iter()
+                .filter(|e| match e {
+                    ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(..)) => true,
+                    ServerEvent::RdpsndWithValidity {
+                        message: RdpsndServerMessage::Wave(..),
+                        is_current,
+                        ..
+                    } => is_current(),
+                    _ => false,
+                })
+                .count()
+        };
+        // (macrdp 4) CLIPRDR first, RDPDR last.
         #[cfg(feature = "egfx")]
-        prioritize_batch(events);
-        for event in events.drain(..) {
-            let Some((event, _completion_permit)) = live_clipboard_event(event) else {
+        macrdp::prioritize_batch(events);
+        let mut pending = core::mem::take(events).into_iter();
+        while let Some(event) = pending.next() {
+            // Validity-guarded stateful events and audio waves wait for earlier queued writes to finish so a stale
+            // event does not mutate channel state or consume a `WAVE_KEEP` slot during a stalled write.
+            if 0 < writer.queued_bytes()
+                && matches!(
+                    &event,
+                    ServerEvent::ClipboardWithValidity { .. }
+                        | ServerEvent::SessionClipboard { .. }
+                        | ServerEvent::ClipboardLease { .. }
+                        | ServerEvent::Rdpsnd(..)
+                        | ServerEvent::RdpsndWithValidity { .. }
+                        | ServerEvent::RdpeaiWithValidity { .. }
+                )
+            {
+                *events = core::iter::once(event).chain(pending).collect();
+                return Ok(RunState::Continue);
+            }
+            let Some((event, permit)) = live_clipboard_event(event) else {
                 continue;
             };
             trace!(?event, "Dispatching");
             match event {
+                ServerEvent::DynamicChannelWithCompletion {
+                    batch,
+                    completion,
+                    permit,
+                    is_current,
+                } => {
+                    let channel_id = batch.channel_id();
+                    if completion.is_closed() || !is_current() {
+                        trace!(channel_id, "Discarding canceled or stale dynamic channel write");
+                        continue;
+                    }
+                    let batch = match dvc::DvcMessageBatch::try_new(channel_id, batch.into_messages()) {
+                        Ok(batch) => batch,
+                        Err(error) => {
+                            warn!(channel_id, %error, "Invalid dynamic channel data batch, rejecting write");
+                            continue;
+                        }
+                    };
+                    if !conn.get_svc_processor::<dvc::DrdynvcServer>().is_some_and(|drdynvc| {
+                        drdynvc.is_channel_opened(channel_id)
+                            && drdynvc.tunnel_for_outgoing_channel(channel_id).is_none()
+                    }) {
+                        warn!(
+                            channel_id,
+                            "Dynamic channel is not open on the main transport, rejecting write"
+                        );
+                        continue;
+                    }
+                    let Some(drdynvc_channel_id) = conn.get_channel_id_by_type::<dvc::DrdynvcServer>() else {
+                        warn!(channel_id, "No DRDYNVC channel, rejecting dynamic channel write");
+                        continue;
+                    };
+                    let data = server_encode_svc_messages(batch.into_messages(), drdynvc_channel_id, user_channel_id)
+                        .map_err(ServerError::encode)?;
+                    // The writer future checks `completion` and `is_current`
+                    // again right before it writes the PDU, and completes it
+                    // after the write.
+                    writer
+                        .queue_with_completion(
+                            data,
+                            WriteCompletion::DynamicChannel {
+                                channel_id,
+                                completion,
+                                _permit: permit,
+                                is_current,
+                            },
+                        )
+                        .map_err(|error| ServerError::io("write dynamic channel data", error))?;
+                }
+                ServerEvent::StaticChannelWithCompletion {
+                    name,
+                    payload,
+                    completion,
+                    permit,
+                    is_current,
+                } => {
+                    if completion.is_closed() || !is_current() {
+                        trace!(channel = ?name.as_str(), "Discarding canceled static channel write");
+                        continue;
+                    }
+                    let Some(channel_id) = conn.get_channel_id_by_name(&name) else {
+                        warn!(channel = ?name.as_str(), "Static channel was not joined, rejecting write");
+                        continue;
+                    };
+                    let fragmented = ironrdp_svc::CHANNEL_CHUNK_LENGTH < payload.len();
+                    let mut message = ironrdp_svc::SvcMessage::from(payload);
+                    if fragmented {
+                        message = message.with_flags(ChannelFlags::SHOW_PROTOCOL);
+                    }
+                    let data = server_encode_svc_messages(vec![message], channel_id, user_channel_id)
+                        .map_err(ServerError::encode)?;
+                    // The writer future checks `completion` and `is_current`
+                    // again right before it writes the PDU, and completes it
+                    // after the write.
+                    writer
+                        .queue_with_completion(
+                            data,
+                            WriteCompletion::StaticChannel {
+                                channel_id,
+                                completion,
+                                _permit: permit,
+                                is_current,
+                            },
+                        )
+                        .map_err(|error| ServerError::io("write static channel data", error))?;
+                }
+                ServerEvent::StaticChannelJoined(name, reply) => {
+                    let joined = conn.get_channel_id_by_name(&name).is_some();
+                    if reply.send(joined).is_err() {
+                        trace!(channel = ?name.as_str(), "Static channel query stopped waiting for its answer");
+                    }
+                }
+                ServerEvent::WindowingOrders(mut request) => {
+                    if request.completion.as_ref().is_none_or(oneshot::Sender::is_closed) {
+                        continue;
+                    }
+                    let update = match conn.encode_windowing_orders(self.opts.max_request_size, &request.orders) {
+                        Ok(update) => update,
+                        Err(error) => {
+                            request.complete(Err(error));
+                            continue;
+                        }
+                    };
+                    // All fragments go in one queued PDU, so they stay contiguous on the wire.
+                    writer
+                        .queue_with_completion(update, WriteCompletion::WindowingOrders(request))
+                        .map_err(|error| ServerError::io("write window orders", error))?;
+                }
                 ServerEvent::Quit(reason) => {
                     debug!("Got quit event: {reason}");
+                    *events = pending.collect();
                     return Ok(RunState::Disconnect);
                 }
                 // Session takeover: tell the client WHY it is being
@@ -3343,48 +6058,48 @@ impl RdpServer {
                 // against the preempting client — see the variant's docs).
                 ServerEvent::EvictedByOtherConnection => {
                     debug!("evicting this connection -- another client took the session over");
-                    // KNOWN GAP: MS-RDPBCGR 3.3.5.7.1 says the Set Error Info
-                    // PDU MUST NOT be sent to a client that did not set
-                    // RNS_UD_CS_SUPPORT_ERRINFO_PDU in its Client Core Data
-                    // `earlyCapabilityFlags`, and this sends it unconditionally.
-                    // `AcceptorResult` exposes no early-capability field today,
-                    // so the check is not currently expressible here; the
-                    // pre-existing `send_access_denied` has the identical gap.
-                    // Closing it needs an ironrdp-acceptor API addition.
-                    let pdu = rdp::headers::ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(
-                        ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::DisconnectedByOtherconnection),
-                    ));
                     // Best-effort: if the evicted peer's socket is already
                     // half-dead the write fails, which is fine — it is leaving
                     // either way, and the caller falls back to cancelling it.
-                    // pduSource=0, not user_channel_id -- MS-RDPBCGR 2.2.5.1.1
-                    // requires it for TS_SET_ERROR_INFO_PDU specifically.
-                    match encode_share_data_pdu(pdu, 0, io_channel_id, user_channel_id) {
-                        Ok(bytes) => {
-                            if let Err(error) = writer.write_all(&bytes).await {
-                                debug!(%error, "could not send the eviction reason; disconnecting anyway");
-                            }
-                        }
-                        Err(error) => {
-                            warn!(%error, "could not encode the eviction reason; disconnecting anyway");
-                        }
-                    }
+                    send_reason_and_ultimatum(
+                        conn,
+                        writer,
+                        io_channel_id,
+                        user_channel_id,
+                        ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::DisconnectedByOtherconnection),
+                        "eviction reason",
+                    )
+                    .await;
+                    *events = pending.collect();
                     return Ok(RunState::Disconnect);
                 }
                 ServerEvent::Disconnect(error) => {
                     debug!(?error, "Got disconnect event");
-                    let pdu = rdp::headers::ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(error));
-                    // pduSource=0, not user_channel_id -- same MS-RDPBCGR
-                    // 2.2.5.1.1 requirement as the EvictedByOtherConnection
-                    // arm above; upstream's original call here (before this
-                    // merge) predated that parameter and used
-                    // user_channel_id, which this fixes to match.
-                    let data = encode_share_data_pdu(pdu, 0, io_channel_id, user_channel_id)?;
+                    send_reason_and_ultimatum(conn, writer, io_channel_id, user_channel_id, error, "disconnect reason")
+                        .await;
+                    *events = pending.collect();
+                    return Ok(RunState::Disconnect);
+                }
+                ServerEvent::Redirect(redirection) => {
+                    debug!(?redirection, "Got redirect event");
+                    let pdu = rdp::headers::ShareControlHeader {
+                        share_id: 0,
+                        pdu_source: user_channel_id,
+                        share_control_pdu: ShareControlPdu::ServerRedirect(*redirection),
+                    };
+                    let user_data = encode_vec(&pdu).map_err(ServerError::encode)?.into();
+                    let data = encode_vec(&X224(SendDataIndication {
+                        initiator_id: user_channel_id,
+                        channel_id: io_channel_id,
+                        user_data,
+                    }))
+                    .map_err(ServerError::encode)?;
                     writer
                         .write_all(&data)
                         .await
-                        .map_err(|e| ServerError::io("send server set error info", e))?;
-                    return Ok(RunState::Disconnect);
+                        .map_err(|e| ServerError::io("send server redirection", e))?;
+                    *events = pending.collect();
+                    return Ok(RunState::Redirected);
                 }
                 ServerEvent::GetLocalAddr(tx) => {
                     let _ = tx.send(self.local_addr);
@@ -3392,64 +6107,41 @@ impl RdpServer {
                 ServerEvent::SetCredentials(creds) => {
                     self.set_credentials(Some(creds));
                 }
+                ServerEvent::SetCredentialList(creds) => {
+                    self.set_credential_list(creds);
+                }
                 ServerEvent::SetAutoReconnectCookie(cookie) => {
-                    self.update_auto_reconnect_cookie(cookie, writer, io_channel_id, user_channel_id)
+                    self.update_auto_reconnect_cookie(conn, cookie, writer, io_channel_id, user_channel_id)
                         .await?;
                 }
-                ServerEvent::Rdpsnd(s) => {
-                    let Some(rdpsnd) = self.get_svc_processor::<RdpsndServer>() else {
-                        warn!("No rdpsnd channel, dropping event");
-                        continue;
-                    };
-                    let msgs = match s {
-                        RdpsndServerMessage::Wave(data, ts) => {
-                            if wave_skip > 0 {
-                                wave_skip -= 1;
-                                debug!("Dropping stale wave");
-                                continue;
-                            }
-                            // The event channel outlives a single connection, so a
-                            // wave queued by the previous client's sound handler can
-                            // be the first event a new connection dispatches, before
-                            // its own rdpsnd channel has negotiated a format. There is
-                            // no channel to carry it yet; failing the whole connection
-                            // over it would turn every audio-enabled disconnect into a
-                            // failed next connect.
-                            if !rdpsnd.is_ready() {
-                                debug!("Dropping wave: rdpsnd channel not negotiated yet");
-                                continue;
-                            }
-                            rdpsnd.wave(data, ts)
-                        }
-                        RdpsndServerMessage::SetVolume { left, right } => {
-                            // Same stale-event case as a wave: set_volume needs the
-                            // client's format flags, which a new connection does not
-                            // have until its rdpsnd channel negotiates.
-                            if !rdpsnd.is_ready() {
-                                debug!("Dropping volume change: rdpsnd channel not negotiated yet");
-                                continue;
-                            }
-                            rdpsnd.set_volume(left, right)
-                        }
-                        RdpsndServerMessage::Close => rdpsnd.close(),
-                        RdpsndServerMessage::Error(error) => {
-                            error!(?error, "Handling rdpsnd event");
-                            continue;
-                        }
+                ServerEvent::LogonCompleted => {
+                    if let Some(request) = conn.pending_logon_notification.take() {
+                        self.send_logon_notification(writer, request, io_channel_id, user_channel_id)
+                            .await?;
+                    } else {
+                        debug!("The client was already told of its logon");
                     }
-                    .map_err_kind("failed to send rdpsnd event", ServerErrorKind::Pdu)?;
-                    let channel_id = self
-                        .get_channel_id_by_type::<RdpsndServer>()
-                        .ok_or_else(|| ServerError::channel("SVC channel not found"))?;
-                    let data = server_encode_svc_messages(msgs.into(), channel_id, user_channel_id)
-                        .map_err(ServerError::encode)?;
-                    writer
-                        .write_all(&data)
-                        .await
-                        .map_err(|e| ServerError::io("write_all", e))?;
+                }
+                ServerEvent::Rdpsnd(message) => {
+                    let drop_stale_wave = matches!(&message, RdpsndServerMessage::Wave(..))
+                        && WAVE_KEEP <= remaining_current_waves(pending.as_slice());
+                    Self::dispatch_rdpsnd_event(conn, writer, user_channel_id, drop_stale_wave, message, None)?;
+                }
+                ServerEvent::RdpsndWithValidity {
+                    message,
+                    permit,
+                    is_current,
+                } => {
+                    if !is_current() {
+                        trace!("Discarding stale RDPSND event");
+                        continue;
+                    }
+                    let drop_stale_wave = matches!(&message, RdpsndServerMessage::Wave(..))
+                        && WAVE_KEEP <= remaining_current_waves(pending.as_slice());
+                    Self::dispatch_rdpsnd_event(conn, writer, user_channel_id, drop_stale_wave, message, permit)?;
                 }
                 ServerEvent::Rdpdr(msg) => {
-                    let Some(rdpdr) = self.get_svc_processor::<RdpdrServer>() else {
+                    let Some(rdpdr) = conn.get_svc_processor::<RdpdrServer>() else {
                         warn!("No rdpdr channel, dropping event");
                         continue;
                     };
@@ -3538,7 +6230,7 @@ impl RdpServer {
                         ),
                     }
                     .map_err_kind("failed to send rdpdr event", ServerErrorKind::Pdu)?;
-                    let channel_id = self
+                    let channel_id = conn
                         .get_channel_id_by_type::<RdpdrServer>()
                         .ok_or_else(|| ServerError::channel("SVC channel not found"))?;
                     let data =
@@ -3549,63 +6241,17 @@ impl RdpServer {
                         .map_err(|e| ServerError::io("write_all", e))?;
                 }
                 ServerEvent::Rdpeai(msg) => {
-                    let Some(drdynvc) = self.get_svc_processor::<dvc::DrdynvcServer>() else {
-                        warn!("No drdynvc channel, dropping AUDIO_INPUT event");
+                    Self::dispatch_rdpeai_event(conn, writer, user_channel_id, msg).await?;
+                }
+                ServerEvent::RdpeaiWithValidity { message, is_current } => {
+                    if !is_current() {
+                        trace!("Discarding stale AUDIO_INPUT event");
                         continue;
-                    };
-                    let Some(channel_id) = drdynvc.get_channel_id_by_type::<RdpeaiServer>() else {
-                        warn!("No AUDIO_INPUT dynamic channel, dropping event");
-                        continue;
-                    };
-                    // dvc_by_id_mut already returns None for a channel that isn't yet
-                    // Opened, and that case is handled just below; a separate
-                    // is_channel_opened check here would only duplicate it.
-                    let Some(mut rdpeai) = drdynvc.dvc_by_id_mut::<RdpeaiServer>(channel_id) else {
-                        warn!("AUDIO_INPUT channel not opened or not found by id, dropping event");
-                        continue;
-                    };
-                    let result = match msg {
-                        RdpeaiServerMessage::Open {
-                            frames_per_packet,
-                            initial_format,
-                            capture_format,
-                        } => rdpeai
-                            .processor_mut()
-                            .open(frames_per_packet, initial_format, capture_format),
-                        RdpeaiServerMessage::ChangeFormat { new_format } => {
-                            rdpeai.processor_mut().change_format(new_format)
-                        }
-                        RdpeaiServerMessage::Error(error) => {
-                            error!(?error, "Handling AUDIO_INPUT event");
-                            continue;
-                        }
-                    };
-                    // open()/change_format() reject calls that race the channel's current
-                    // state (e.g. Open before negotiation finishes); that is an expected,
-                    // recoverable condition per their own doc comments, not a connection
-                    // fault, so drop-and-warn like every other unavailability in this arm
-                    // rather than tearing down the session.
-                    let msgs = match result {
-                        Ok(msgs) => msgs,
-                        Err(error) => {
-                            warn!(%error, "AUDIO_INPUT event rejected by current channel state, dropping");
-                            continue;
-                        }
-                    };
-                    let dvc_messages = dvc::encode_dvc_messages(channel_id, msgs, ChannelFlags::SHOW_PROTOCOL)
-                        .map_err(ServerError::encode)?;
-                    let drdynvc_channel_id = self
-                        .get_channel_id_by_type::<dvc::DrdynvcServer>()
-                        .ok_or_else(|| ServerError::channel("DRDYNVC channel not found"))?;
-                    let data = server_encode_svc_messages(dvc_messages, drdynvc_channel_id, user_channel_id)
-                        .map_err(ServerError::encode)?;
-                    writer
-                        .write_all(&data)
-                        .await
-                        .map_err(|e| ServerError::io("write_all", e))?;
+                    }
+                    Self::dispatch_rdpeai_event(conn, writer, user_channel_id, message).await?;
                 }
                 ServerEvent::ClipboardLease { id, retain, .. } => {
-                    if let Some(clipboard) = self.get_svc_processor::<CliprdrServer>() {
+                    if let Some(clipboard) = conn.get_svc_processor::<CliprdrServer>() {
                         if retain {
                             clipboard.retain_remote_lock(id);
                         } else {
@@ -3613,55 +6259,86 @@ impl RdpServer {
                         }
                     }
                 }
-                ServerEvent::SessionClipboard { .. } => continue, // normalized above
-                ServerEvent::Clipboard(c) => {
-                    let Some(cliprdr) = self.get_svc_processor::<CliprdrServer>() else {
-                        warn!("No clipboard channel, dropping event");
+                ServerEvent::SessionClipboard { .. } => unreachable!("normalized before dispatch"),
+                ServerEvent::Clipboard(message) => {
+                    Self::dispatch_clipboard_event(
+                        conn,
+                        writer,
+                        user_channel_id,
+                        message,
+                        permit.map(WriteCompletion::ClipboardPermit),
+                        || true,
+                    )?;
+                }
+                ServerEvent::ClipboardWithCompletion(message, completion) => {
+                    Self::dispatch_clipboard_event(
+                        conn,
+                        writer,
+                        user_channel_id,
+                        message,
+                        Some(WriteCompletion::Clipboard(completion)),
+                        || true,
+                    )?;
+                }
+                ServerEvent::ClipboardWithValidity {
+                    message,
+                    completion,
+                    is_current,
+                } => {
+                    Self::dispatch_clipboard_event(
+                        conn,
+                        writer,
+                        user_channel_id,
+                        message,
+                        Some(WriteCompletion::Clipboard(completion)),
+                        is_current,
+                    )?;
+                }
+                ServerEvent::CreateDynamicChannel(build) => {
+                    let Some(drdynvc_channel_id) = conn.get_channel_id_by_type::<dvc::DrdynvcServer>() else {
+                        warn!("No DRDYNVC channel, rejecting dynamic channel creation");
                         continue;
                     };
-                    let msgs = match c {
-                        ClipboardMessage::SendInitiateCopy(formats) => cliprdr.initiate_copy(&formats),
-                        ClipboardMessage::SendInitiateFileCopy(files) => cliprdr.initiate_file_copy(files),
-                        ClipboardMessage::SendInitiateFileCopyWithSnapshot { files, snapshot } =>
-                            cliprdr.initiate_file_copy_with_snapshot(files, snapshot),
-                        ClipboardMessage::SendFormatData(data) => cliprdr.submit_format_data(data),
-                        ClipboardMessage::SendInitiatePaste(format) => cliprdr.initiate_paste(format),
-                        ClipboardMessage::SendFileContentsRequest(request) => cliprdr.request_file_contents(request),
-                        ClipboardMessage::SendFileContentsResponse(response) => cliprdr.submit_file_contents(response),
-                        ClipboardMessage::Error(error) => {
-                            error!(?error, "Handling clipboard event");
-                            continue;
-                        }
+                    let Some(drdynvc) = conn
+                        .get_svc_processor::<dvc::DrdynvcServer>()
+                        .filter(|dvc| dvc.is_ready())
+                    else {
+                        warn!("DRDYNVC is not ready, rejecting dynamic channel creation");
+                        continue;
                     };
-
-                    // A clipboard failure is a per-request problem at worst: a
-                    // stale or malformed request, a capability that was never
-                    // negotiated, backpressure on pending transfers. None of
-                    // that is a reason to disconnect a session whose display,
-                    // audio and input are healthy. The `ClipboardMessage::Error`
-                    // arm above already takes this view; propagating here made
-                    // the two paths disagree.
-                    let msgs = match msgs {
-                        Ok(msgs) => msgs,
-                        Err(error) => {
-                            error!(?error, "Failed to send clipboard event");
-                            continue;
-                        }
-                    };
-
-                    let channel_id = self
-                        .get_channel_id_by_type::<CliprdrServer>()
-                        .ok_or_else(|| ServerError::channel("SVC channel not found"))?;
-                    let data = server_encode_svc_messages(msgs.into(), channel_id, user_channel_id)
+                    let message = drdynvc
+                        .create_channel_boxed_with(build)
+                        .map_err_kind("create dynamic channel", ServerErrorKind::Pdu)?;
+                    let data = server_encode_svc_messages(vec![message], drdynvc_channel_id, user_channel_id)
                         .map_err(ServerError::encode)?;
                     writer
                         .write_all(&data)
                         .await
-                        .map_err(|e| ServerError::io("write_all", e))?;
+                        .map_err(|error| ServerError::io("create dynamic channel", error))?;
+                }
+                ServerEvent::CloseDynamicChannel { channel_id, is_current } => {
+                    if !is_current() {
+                        trace!(channel_id, "Discarding stale dynamic channel close");
+                        continue;
+                    }
+                    let drdynvc_channel_id = conn.get_channel_id_by_type::<dvc::DrdynvcServer>();
+                    let message = conn
+                        .get_svc_processor::<dvc::DrdynvcServer>()
+                        .and_then(|drdynvc| drdynvc.close_channel(channel_id));
+                    let (Some(drdynvc_channel_id), Some(message)) = (drdynvc_channel_id, message) else {
+                        trace!(channel_id, "Dynamic channel is not open, ignoring close");
+                        continue;
+                    };
+                    let data = server_encode_svc_messages(vec![message], drdynvc_channel_id, user_channel_id)
+                        .map_err(ServerError::encode)?;
+                    writer
+                        .write_all(&data)
+                        .await
+                        .map_err(|error| ServerError::io("close dynamic channel", error))?;
                 }
                 ServerEvent::Echo(msg) => match msg {
                     EchoServerMessage::SendRequest { payload } => {
-                        let Some(drdynvc) = self.get_svc_processor::<dvc::DrdynvcServer>() else {
+                        let Some(drdynvc) = conn.get_svc_processor::<dvc::DrdynvcServer>() else {
                             warn!("No drdynvc channel, dropping ECHO request");
                             continue;
                         };
@@ -3683,7 +6360,7 @@ impl RdpServer {
                             dvc::encode_dvc_messages(echo_channel_id, vec![request], ChannelFlags::SHOW_PROTOCOL)
                                 .map_err(ServerError::encode)?;
 
-                        let drdynvc_channel_id = self
+                        let drdynvc_channel_id = conn
                             .get_channel_id_by_type::<dvc::DrdynvcServer>()
                             .ok_or_else(|| ServerError::channel("DRDYNVC channel not found"))?;
 
@@ -3701,11 +6378,11 @@ impl RdpServer {
                         let create_dvc_msg = {
                             use crate::urbdrc::UsbRedirServer;
 
-                            let Some(usb_man) = self.usb_man.as_mut() else {
+                            let Some(usb_factory) = self.usb_factory.as_mut() else {
                                 warn!("Missing USB device factory");
                                 continue;
                             };
-                            let Some(drdynvc) = self
+                            let Some(drdynvc) = conn
                                 .static_channels
                                 .get_by_type_mut::<dvc::DrdynvcServer>()
                                 .and_then(|svc| svc.channel_processor_downcast_mut::<dvc::DrdynvcServer>())
@@ -3714,12 +6391,12 @@ impl RdpServer {
                                 continue;
                             };
 
-                            let Some(comp_iface) = usb_man.comp_iface_alloc.alloc() else {
+                            let Some(comp_iface) = conn.usb_man.comp_iface_alloc.alloc() else {
                                 warn!("Run out of URBDRC interface IDs");
                                 continue;
                             };
 
-                            let Some(device_backend) = usb_man.factory.create_device() else {
+                            let Some(device_backend) = usb_factory.create_device() else {
                                 warn!("Failed to create USB device backend");
                                 continue;
                             };
@@ -3727,7 +6404,7 @@ impl RdpServer {
                             drdynvc
                                 .create_channel_with(|dvc_id| {
                                     let handle = UsbDeviceHandle::new(self.ev_sender.clone(), dvc_id);
-                                    if usb_man.router.insert(dvc_id, handle.device()).is_some() {
+                                    if conn.usb_man.router.insert(dvc_id, handle.device()).is_some() {
                                         warn!(dvc_id = dvc_id, "Replacing USB device pending-request map");
                                     }
                                     Ok::<_, PduError>(
@@ -3741,7 +6418,7 @@ impl RdpServer {
                                 .map_err_kind("create URBDRC device channel", ServerErrorKind::Pdu)?
                         };
 
-                        let drdynvc_channel_id = self
+                        let drdynvc_channel_id = conn
                             .get_channel_id_by_type::<dvc::DrdynvcServer>()
                             .ok_or_else(|| ServerError::channel("DRDYNVC channel not found"))?;
                         let data =
@@ -3754,12 +6431,7 @@ impl RdpServer {
                             .map_err(|e| ServerError::io("write_all", e))?;
                     }
                     UrbdrcServerMessage::Device { dvc_id, dev_msg } => {
-                        let Some(device) = self
-                            .usb_man
-                            .as_ref()
-                            .and_then(|usb_man| usb_man.router.get(&dvc_id))
-                            .map(Arc::clone)
-                        else {
+                        let Some(device) = conn.usb_man.router.get(&dvc_id).map(Arc::clone) else {
                             warn!(dvc_id, "Missing USB device state");
                             continue;
                         };
@@ -3772,7 +6444,7 @@ impl RdpServer {
                             continue;
                         }
 
-                        let Some(drdynvc) = self.get_svc_processor::<dvc::DrdynvcServer>() else {
+                        let Some(drdynvc) = conn.get_svc_processor::<dvc::DrdynvcServer>() else {
                             warn!("No drdynvc channel, dropping URBDRC request");
                             continue;
                         };
@@ -3846,17 +6518,17 @@ impl RdpServer {
                             .map_err(ServerError::encode)?;
 
                         if close_dev {
-                            let close_message = self
+                            let close_message = conn
                                 .get_svc_processor::<dvc::DrdynvcServer>()
                                 .and_then(|drdynvc| drdynvc.close_channel(dvc_id))
                                 .ok_or_else(|| {
                                     ServerError::channel("URBDRC dynamic channel disappeared before close")
                                 })?;
-                            self.remove_usb_device(dvc_id);
+                            conn.remove_usb_device(dvc_id);
                             messages.push(close_message);
                         }
 
-                        let drdynvc_channel_id = self
+                        let drdynvc_channel_id = conn
                             .get_channel_id_by_type::<dvc::DrdynvcServer>()
                             .ok_or_else(|| ServerError::channel("DRDYNVC channel not found"))?;
 
@@ -3868,406 +6540,48 @@ impl RdpServer {
                             .map_err(|e| ServerError::io("write_all", e))?;
                     }
                     UrbdrcServerMessage::DeviceClosed { dvc_id } => {
-                        self.remove_usb_device(dvc_id);
+                        conn.remove_usb_device(dvc_id);
                     }
                 },
                 #[cfg(feature = "egfx")]
                 ServerEvent::Egfx(msg) => match msg {
                     EgfxServerMessage::SendMessages { messages } => {
-                        // (macrdp divergence 12) Once EGFX has migrated, it rides
-                        // macrdp's tunnel instead of TCP.
+                        // (macrdp 12) Once EGFX has migrated, it rides macrdp's
+                        // tunnel instead of TCP.
                         #[cfg(feature = "multitransport")]
-                        let Some(messages) = self.mt_route_egfx(messages)? else {
+                        let Some(messages) = conn.mt_route_egfx(messages)? else {
                             continue;
                         };
-                        self.dispatch_egfx_messages(messages, writer, user_channel_id, udp_transport)
-                            .await?;
+                        let outputs = conn.encode_egfx_messages(&pdu_context(), messages)?;
+                        if self
+                            .execute_connection_outputs(conn, writer, udp_transport, outputs)
+                            .await?
+                        {
+                            *events = pending.collect();
+                            return Ok(RunState::Disconnect);
+                        }
                         #[cfg(feature = "multitransport")]
-                        self.mt_soft_sync_on_egfx(writer, user_channel_id).await?;
+                        conn.mt_soft_sync_on_egfx(writer, user_channel_id).await?;
                     }
                 },
-                ServerEvent::AutoDetectRttRequest if self.network_autodetect => { /* The session timer owns pacing. */ }
                 ServerEvent::AutoDetectRttRequest => {
-                    // Auto-detect requests ride the MCS message channel
-                    // ([MS-RDPBCGR] 2.2.14.3). With none negotiated (the client
-                    // did not request it), there is nowhere to send them.
-                    if let (Some(ad), Some(message_channel_id)) = (self.autodetect.as_mut(), message_channel_id) {
-                        let now_ms = monotonic_now_ms();
-                        ad.expire_stale_probes(now_ms, crate::autodetect::RTT_PROBE_MAX_AGE_MS);
-                        let request = ad.send_rtt_request(now_ms);
-                        let data = encode_autodetect_request(request, message_channel_id, user_channel_id)?;
+                    for data in conn.drive_autodetect(&pdu_context())? {
                         writer
                             .write_all(&data)
                             .await
                             .map_err(|e| ServerError::io("write_all", e))?;
-
-                        // Report the measured characteristics to the client
-                        // ([MS-RDPBCGR] 2.2.14.1.5). The client does not reply. Sent only
-                        // once both RTT and bandwidth are known, and paced independently
-                        // of this probe cadence, so a fast caller does not turn into a
-                        // fast stream of unsolicited PDUs.
-                        if let Some(result) = ad.build_netchar_result(now_ms) {
-                            let data = encode_autodetect_request(result, message_channel_id, user_channel_id)?;
-                            writer
-                                .write_all(&data)
-                                .await
-                                .map_err(|e| ServerError::io("write_all", e))?;
-                        }
-
-                        // Periodically measure bandwidth: Start on one tick, Stop several
-                        // ticks later, with ordinary traffic in between counted by the
-                        // client, then a Bandwidth Measure Results PDU in reply. Until one
-                        // has completed there is no characteristics result to send at all.
-                        if let Some(pdu) = ad.build_bandwidth_measure() {
-                            let data = encode_autodetect_request(pdu, message_channel_id, user_channel_id)?;
-                            writer
-                                .write_all(&data)
-                                .await
-                                .map_err(|e| ServerError::io("write_all", e))?;
-                        }
                     }
                 }
-                // (macrdp divergence 11) Ship macrdp's RDPDR device-I/O requests.
-                ServerEvent::RdpdrDrive(crate::RdpdrDriveMessage::SendMessages(messages)) => {
-                    let Some(channel_id) = self.get_channel_id_by_type::<crate::RdpdrDriveServer>() else {
-                        warn!("No RDPDR channel, dropping device-I/O request");
-                        continue;
-                    };
-                    let data = server_encode_svc_messages(messages, channel_id, user_channel_id)
-                        .map_err(ServerError::encode)?;
-                    writer
-                        .write_all(&data)
-                        .await
-                        .map_err(|e| ServerError::io("write_all", e))?;
+                // (macrdp 11) macrdp's RDPDR device-I/O requests: see `macrdp::dispatch_rdpdr_drive`.
+                ServerEvent::RdpdrDrive(message) => {
+                    macrdp::dispatch_rdpdr_drive(conn, writer, user_channel_id, message).await?;
                 }
-                // (macrdp divergence 16) The URBDRC processor announced a device and needs
-                // a per-device DVC. Only the event loop can reach DrdynvcServer, so open
-                // the channel here and ship the resulting CreateRequest.
-                ServerEvent::Urbdrc(crate::UrbdrcServerMessage::OpenDeviceChannel) => {
-                    // Clone the sender + presenting-side callback before the `&mut self`
-                    // borrow below; the device processor keeps them to ship transfers and
-                    // to hand the device to the presenting side.
-                    let sender = self.ev_sender.clone();
-                    let device_cb = self.macrdp.channels.urbdrc.as_deref().and_then(|f| f.device_callback());
-                    let Some(drdynvc) = self.get_svc_processor::<dvc::DrdynvcServer>() else {
-                        warn!("No DRDYNVC channel, cannot open URBDRC device channel");
-                        continue;
-                    };
-                    let create_msg =
-                        match drdynvc.create_channel(crate::rdpeusb::UrbdrcDeviceProcessor::new(sender, device_cb)) {
-                            Ok(m) => m,
-                            Err(e) => {
-                                warn!(error = %e, "failed to create URBDRC device channel");
-                                continue;
-                            }
-                        };
-                    self.write_drdynvc_create(create_msg, writer, user_channel_id).await?;
-                }
-                // A UsbHandle ships a transfer on an open device channel. An encode error
-                // drops that transfer instead of ending the session: a URB the codec
-                // rejects must not kill an opt-in feature's connection (same principle as
-                // the URBDRC `process()` decode tolerance). A socket error stays fatal.
-                ServerEvent::Urbdrc(crate::UrbdrcServerMessage::SendMessages { channel_id, messages }) => {
-                    let Some(drdynvc_channel_id) = self.get_channel_id_by_type::<dvc::DrdynvcServer>() else {
-                        warn!("No DRDYNVC channel, dropping URBDRC transfer");
-                        continue;
-                    };
-                    let data = match dvc::encode_dvc_messages(channel_id, messages, ChannelFlags::empty())
-                        .and_then(|m| server_encode_svc_messages(m, drdynvc_channel_id, user_channel_id))
-                    {
-                        Ok(d) => d,
-                        Err(e) => {
-                            warn!(error = %e, "URBDRC: failed to encode a transfer request; dropping it (session kept alive)");
-                            continue;
-                        }
-                    };
-                    writer
-                        .write_all(&data)
-                        .await
-                        .map_err(|e| ServerError::io("write_all", e))?;
-                }
-                // (macrdp divergence 19) The MS-RDPECAM enumerator announced a camera and
-                // needs a per-device DVC with the client-given name. The device processor
-                // drives the negotiation and sample pull loop from its own start()/process()
-                // return values, so no sender is threaded into it.
-                ServerEvent::Camera(crate::CameraServerMessage::OpenDeviceChannel { channel_name, version }) => {
-                    let sink = self
-                        .macrdp
-                        .channels
-                        .camera
-                        .as_deref()
-                        .and_then(|f| f.build_sample_sink());
-                    let Some(drdynvc) = self.get_svc_processor::<dvc::DrdynvcServer>() else {
-                        warn!("No DRDYNVC channel, cannot open MS-RDPECAM device channel");
-                        continue;
-                    };
-                    let processor = crate::RdCameraDeviceProcessor::new(channel_name, version, sink);
-                    let create_msg = match drdynvc.create_channel(processor) {
-                        Ok(m) => m,
-                        Err(e) => {
-                            warn!(error = %e, "failed to create MS-RDPECAM device channel");
-                            continue;
-                        }
-                    };
-                    self.write_drdynvc_create(create_msg, writer, user_channel_id).await?;
+                // (macrdp 16) A `UsbHandle`'s transfer: see `macrdp::dispatch_urbdrc`.
+                ServerEvent::Urbdrc(message) => {
+                    macrdp::dispatch_urbdrc(conn, writer, user_channel_id, message).await?;
                 }
             }
         }
-
-        Ok(RunState::Continue)
-    }
-
-    /// Routes EGFX graphics data over the sideband UDP transport when one is
-    /// up and the channel has migrated, otherwise the normal TCP path.
-    ///
-    /// Opportunistically requests the migration (Soft-Sync,
-    /// [`dvc::DrdynvcServer::request_reliable_udp`]) the first time EGFX has
-    /// data to send after a transport exists: MS-RDPBCGR sequencing does not
-    /// give an earlier point where EGFX's dynamic channel id is known to be
-    /// open (dynamic channels open lazily, driven by the client, well after
-    /// the transport could have already come up during multitransport
-    /// bootstrapping). The request is made once per connection: A later attempt
-    /// gets an "already requested" error from
-    /// [`dvc::DrdynvcServer::request_reliable_udp`], which is expected and only
-    /// traced. The request declares the TCP path flushed for the channel
-    /// (SOFT_SYNC_TCP_FLUSHED, MS-RDPEDYC 2.2.5.1), so its data goes over the
-    /// tunnel from then on (3.3.5.3.1), whatever the client's response lists.
-    #[cfg(feature = "egfx")]
-    async fn dispatch_egfx_messages(
-        &mut self,
-        messages: Vec<ironrdp_svc::SvcMessage>,
-        writer: &mut impl FramedWrite,
-        user_channel_id: u16,
-        udp_transport: Option<&multitransport::UdpTransportHandle>,
-    ) -> ServerResult<()> {
-        let drdynvc_channel_id = self
-            .get_channel_id_by_type::<dvc::DrdynvcServer>()
-            .ok_or_else(|| ServerError::channel("DRDYNVC channel not found"))?;
-
-        let mut route_over_udp = false;
-
-        // `self.udp_migration_allowed` gates the Soft-Sync Request itself
-        // (`request_reliable_udp` below): MS-RDPEDYC 3.1.5.3/3.3.5.3.1 forbid
-        // it unless both peers negotiated SOFT_SYNC_TCP_TO_UDP and a
-        // successful Initiate Multitransport Response was actually received,
-        // neither of which the sideband transport's own handshake succeeding
-        // (`udp_transport.is_some()`) establishes on its own.
-        let mut newly_on_udp = None;
-        if self.udp_migration_allowed
-            && let Some(udp_transport) = udp_transport
-            && let Some(drdynvc) = self.get_svc_processor::<dvc::DrdynvcServer>()
-        {
-            let Some(egfx_dvc_id) = crate::gfx::egfx_channel_id(drdynvc) else {
-                trace!("EGFX channel not open yet, staying on TCP");
-                return self
-                    .write_egfx_over_tcp(messages, writer, drdynvc_channel_id, user_channel_id)
-                    .await;
-            };
-
-            // First time EGFX has data to send after the tunnel exists: ask
-            // to migrate it. "Already requested" (a previous batch already
-            // asked) and "channel not open" (raced with the client closing
-            // it) are both expected steady-state outcomes here, not errors.
-            match drdynvc.request_reliable_udp(vec![egfx_dvc_id]) {
-                Ok(request) => {
-                    let data = server_encode_svc_messages(vec![request], drdynvc_channel_id, user_channel_id)
-                        .map_err(ServerError::encode)?;
-                    writer
-                        .write_all(&data)
-                        .await
-                        .map_err(|e| ServerError::io("write_all", e))?;
-                    debug!(
-                        egfx_dvc_id,
-                        "Soft-Sync request sent, asking to move EGFX to reliable UDP"
-                    );
-                }
-                Err(error) => trace!(%error, "No Soft-Sync request sent"),
-            }
-
-            // From the request on, not from the client's response: The request
-            // carries SOFT_SYNC_TCP_FLUSHED, "no more data will be sent over
-            // TCP for the specified DVCs" (MS-RDPEDYC 2.2.5.1), and the server
-            // MUST keep using the tunnel it named immediately after sending it
-            // (3.3.5.3.1). The client does not read the tunnel until the
-            // request has arrived (3.2.5.3.1), so data that overtakes it waits.
-            route_over_udp =
-                drdynvc.tunnel_for_outgoing_channel(egfx_dvc_id) == Some(dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP);
-
-            if route_over_udp {
-                if !self.egfx_on_udp {
-                    newly_on_udp = Some(egfx_dvc_id);
-                }
-                for message in &messages {
-                    let payload = message.encode_unframed_pdu().map_err(ServerError::encode)?;
-                    udp_transport.send(payload).await;
-                }
-            }
-        }
-        if let Some(egfx_dvc_id) = newly_on_udp {
-            self.egfx_on_udp = true;
-            debug!(egfx_dvc_id, "EGFX is now sent over the UDP transport");
-        }
-
-        if route_over_udp {
-            return Ok(());
-        }
-        self.write_egfx_over_tcp(messages, writer, drdynvc_channel_id, user_channel_id)
-            .await
-    }
-
-    #[cfg(feature = "egfx")]
-    async fn write_egfx_over_tcp(
-        &mut self,
-        messages: Vec<ironrdp_svc::SvcMessage>,
-        writer: &mut impl FramedWrite,
-        drdynvc_channel_id: u16,
-        user_channel_id: u16,
-    ) -> ServerResult<()> {
-        let data =
-            server_encode_svc_messages(messages, drdynvc_channel_id, user_channel_id).map_err(ServerError::encode)?;
-        writer
-            .write_all(&data)
-            .await
-            .map_err(|e| ServerError::io("write_all", e))
-    }
-
-    /// Writes DRDYNVC output, sending the data of any channel the Soft-Sync
-    /// request moved over the tunnel and everything else over TCP.
-    ///
-    /// Once the request is sent the server MUST keep using the tunnel it named
-    /// for those channels (MS-RDPEDYC 3.3.5.3.1), and that covers a channel's
-    /// replies to the client as well as data the server sends unprompted.
-    /// Without a live tunnel everything goes over TCP.
-    async fn write_drdynvc_output(
-        &mut self,
-        messages: Vec<ironrdp_svc::SvcMessage>,
-        writer: &mut impl FramedWrite,
-        drdynvc_channel_id: u16,
-        user_channel_id: u16,
-        udp_transport: Option<&multitransport::UdpTransportHandle>,
-    ) -> ServerResult<()> {
-        let mut over_tcp = Vec::with_capacity(messages.len());
-        match (udp_transport, self.get_svc_processor::<dvc::DrdynvcServer>()) {
-            (Some(udp_transport), Some(drdynvc)) => {
-                for message in messages {
-                    let payload = message.encode_unframed_pdu().map_err(ServerError::encode)?;
-                    let tunneled = match decode::<dvc::pdu::DrdynvcServerPdu>(&payload) {
-                        Ok(dvc::pdu::DrdynvcServerPdu::Data(data)) => {
-                            drdynvc.tunnel_for_outgoing_channel(data.channel_id())
-                                == Some(dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP)
-                        }
-                        _ => false,
-                    };
-                    if tunneled {
-                        udp_transport.send(payload).await;
-                    } else {
-                        over_tcp.push(message);
-                    }
-                }
-            }
-            _ => over_tcp = messages,
-        }
-
-        if over_tcp.is_empty() {
-            return Ok(());
-        }
-        let data =
-            server_encode_svc_messages(over_tcp, drdynvc_channel_id, user_channel_id).map_err(ServerError::encode)?;
-        writer
-            .write_all(&data)
-            .await
-            .map_err(|e| ServerError::io("write drdynvc output", e))?;
-        Ok(())
-    }
-
-    /// Feeds tunnel payloads held back by [`Self::dispatch_udp_tunnel_payload`]
-    /// through, in arrival order, once the Soft-Sync response they were
-    /// waiting on has been processed.
-    async fn replay_early_tunnel_payloads(
-        &mut self,
-        writer: &mut impl FramedWrite,
-        user_channel_id: u16,
-        udp_transport: Option<&multitransport::UdpTransportHandle>,
-    ) -> ServerResult<()> {
-        if self.early_tunnel_payloads.is_empty()
-            || !self
-                .get_svc_processor::<dvc::DrdynvcServer>()
-                .is_some_and(|drdynvc| drdynvc.soft_sync_response_received())
-        {
-            return Ok(());
-        }
-        debug!(
-            count = self.early_tunnel_payloads.len(),
-            "Soft-Sync response received, processing the tunnel payloads held for it"
-        );
-        while let Some(payload) = self.early_tunnel_payloads.pop_front() {
-            self.dispatch_udp_tunnel_payload(&payload, writer, user_channel_id, udp_transport)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Decodes and dispatches one payload received over the sideband UDP
-    /// transport (MS-RDPEMT TunnelData): raw DRDYNVC bytes, per
-    /// [`dvc::DrdynvcServer::process_tunnel`]. Any resulting response
-    /// messages go back over TCP; only outgoing EGFX frames are proactively
-    /// routed onto the tunnel in this integration (see
-    /// [`Self::dispatch_egfx_messages`]).
-    ///
-    /// A malformed or unexpected tunnel payload is logged and dropped rather
-    /// than treated as a connection error: nothing about the primary TCP
-    /// session depends on the sideband transport's correctness.
-    async fn dispatch_udp_tunnel_payload(
-        &mut self,
-        payload: &[u8],
-        writer: &mut impl FramedWrite,
-        user_channel_id: u16,
-        udp_transport: Option<&multitransport::UdpTransportHandle>,
-    ) -> ServerResult<RunState> {
-        // A single guard: `get_channel_id_by_type` and `get_svc_processor`
-        // both key off the same registered processor's `TypeId`, so one
-        // succeeding without the other would mean `static_channels` itself
-        // is inconsistent, not a case this function can meaningfully
-        // distinguish from "no drdynvc channel".
-        let (Some(drdynvc_channel_id), Some(drdynvc)) = (
-            self.get_channel_id_by_type::<dvc::DrdynvcServer>(),
-            self.get_svc_processor::<dvc::DrdynvcServer>(),
-        ) else {
-            warn!("No drdynvc channel, dropping UDP tunnel payload");
-            return Ok(RunState::Continue);
-        };
-
-        // MS-RDPEDYC 3.3.5.3.2: the server MUST NOT begin to read tunnel data
-        // until the Soft-Sync response has arrived. Hold it rather than drop
-        // it; `replay_early_tunnel_payloads` feeds it through once the
-        // response is in.
-        if drdynvc.soft_sync_awaiting_response() {
-            if self.early_tunnel_payloads.len() < MAX_EARLY_TUNNEL_PAYLOADS {
-                trace!(
-                    len = payload.len(),
-                    "Holding a tunnel payload until the Soft-Sync response arrives"
-                );
-                self.early_tunnel_payloads.push_back(payload.to_vec());
-            } else {
-                warn!("Too many tunnel payloads ahead of the Soft-Sync response, dropping one");
-            }
-            return Ok(RunState::Continue);
-        }
-
-        let messages = match drdynvc.process_tunnel(payload) {
-            Ok(messages) => messages,
-            Err(error) => {
-                warn!(%error, "Failed to process UDP tunnel payload, dropping it");
-                return Ok(RunState::Continue);
-            }
-        };
-
-        if messages.is_empty() {
-            return Ok(RunState::Continue);
-        }
-
-        self.write_drdynvc_output(messages, writer, drdynvc_channel_id, user_channel_id, udp_transport)
-            .await?;
 
         Ok(RunState::Continue)
     }
@@ -4278,522 +6592,73 @@ impl RdpServer {
     )]
     async fn client_loop<R, W>(
         &mut self,
+        conn: &mut ConnectionState,
         reader: &mut Framed<R>,
         writer: &mut Framed<W>,
         io_channel_id: u16,
         user_channel_id: u16,
         message_channel_id: Option<u16>,
-        client_supports_heartbeat: bool,
-        client_supports_network_detection: bool,
-        client_supports_error_info: bool,
-        mut encoder: UpdateEncoder,
-        udp_transport: Rc<RefCell<Option<multitransport::UdpTransportHandle>>>,
-        pending_udp_accept: Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
+        encoder: UpdateEncoder,
+        udp_transport: &mut Option<multitransport::UdpTransportHandle>,
+        pending_udp_accept: &mut Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
     ) -> ServerResult<RunState>
     where
         R: FramedRead,
         W: FramedWrite,
     {
-        debug!("Starting client loop");
-        let heartbeat = if client_supports_heartbeat {
-            self.heartbeat
-        } else {
-            None
-        };
-        let mut display_updates = self.display.lock().await.updates().await?;
-        let mut writer = SharedWriter::new(writer);
-        let mut display_writer = writer.clone();
-        let mut event_writer = writer.clone();
-        let mut auto_reconnect_writer = writer.clone();
-        let mut heartbeat_writer = writer.clone();
-        let mut probe_writer = writer.clone();
-        let probe_channel = message_channel_id.filter(|_| self.network_autodetect && client_supports_network_detection);
-        let mut clipboard_timeout_writer = writer.clone();
-        let mut udp_tunnel_writer = writer.clone();
-        let mut audio_writer = writer.clone();
-        let audio_receiver = self.macrdp.audio_receiver.clone();
-        #[cfg(feature = "multitransport")]
-        let tunnel_inbound = self.mt_take_tunnel_inbound();
-        let udp_transport_for_events = Rc::clone(&udp_transport);
-        let udp_transport_for_pdus = Rc::clone(&udp_transport);
-        let write_counter = writer.write_counter();
-        let ev_receiver = Arc::clone(&self.ev_receiver);
-        let input_handler = Arc::clone(&self.handler);
-        let s = Rc::new(Mutex::new(self));
-
-        // (macrdp divergence 26) Read without the `Self` lock, which `dispatch_events` holds across its writes.
-        let (x224_tx, mut x224_rx) = mpsc::channel(64);
-        let read_pdus = async move {
-            loop {
-                let (action, bytes) = reader.read_pdu().await.map_err(|e| ServerError::io("read pdu", e))?;
-                match action {
-                    Action::FastPath => {
-                        let input = decode(&bytes).map_err(ServerError::decode)?;
-                        Self::handle_fastpath(&input_handler, input).await;
-                    }
-                    Action::X224 => x224_tx
-                        .send(bytes)
-                        .await
-                        .map_err(|_| ServerError::channel("X224 PDU queue closed"))?,
-                }
+        // The client loop queues its PDUs here, and `write_queued` puts them
+        // on the wire in queue order. The loop never waits for the socket, so
+        // it still reads input and frame acks while a large write is in
+        // progress.
+        let queue = OutboundQueue::default();
+        let write_queued = queue.write_queued(writer);
+        tokio::pin!(write_queued);
+        let state = {
+            let client_loop = self.client_loop_queued(
+                conn,
+                reader,
+                &queue,
+                io_channel_id,
+                user_channel_id,
+                message_channel_id,
+                encoder,
+                udp_transport,
+                pending_udp_accept,
+            );
+            tokio::pin!(client_loop);
+            tokio::select! {
+                state = &mut client_loop => state,
+                // `write_queued` returns `Ok` only after `finish`, which is called below.
+                Err(error) = &mut write_queued => return Err(error),
             }
         };
-
-        let this = Rc::clone(&s);
-        let x224_queue = &mut x224_rx;
-        let dispatch_pdu = async move {
-            while let Some(bytes) = x224_queue.recv().await {
-                // D8: per-PDU lock-acquisition + dispatch timing. The `this`
-                // mutex is shared with dispatch_events; when an outbound
-                // event batch is in flight, this lock wait is the latency
-                // that a FrameAcknowledge sees before it reaches its
-                // handler. Log when the dispatch itself or the lock wait
-                // exceeds 50ms.
-                let pdu_len = bytes.len();
-                let lock_start = Instant::now();
-                let mut this = this.lock().await;
-                let lock_wait_ms = u64::try_from(lock_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-                let dispatch_start = Instant::now();
-                let current_udp_transport = udp_transport_for_pdus.borrow().clone();
-                let result = this
-                    .dispatch_pdu(
-                        Action::X224,
-                        bytes,
-                        &mut writer,
-                        io_channel_id,
-                        user_channel_id,
-                        message_channel_id,
-                        current_udp_transport.as_ref(),
-                    )
-                    .await?;
-                let dispatch_ms = u64::try_from(dispatch_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-                if lock_wait_ms >= 50 {
-                    tracing::warn!(
-                        pdu_len,
-                        lock_wait_ms,
-                        dispatch_ms,
-                        "dispatch_pdu delayed acquiring this.lock, contended with outbound batch (dispatch_events/dispatch_display)"
+        // The writer writes what is queued (a Deactivate All, a disconnect
+        // reason, a reply queued before an error) before the loop ends,
+        // within a time limit. At the limit it stops, maybe mid-PDU, so the
+        // connection ends. An error end keeps its own error.
+        queue.finish();
+        match tokio::time::timeout(FINAL_FLUSH_TIMEOUT, &mut write_queued).await {
+            Ok(result) => {
+                if state.is_ok() {
+                    result?;
+                } else if let Err(error) = result {
+                    debug!(
+                        error = format!("{error:#}"),
+                        "Final flush after a client loop error failed"
                     );
-                } else if dispatch_ms >= 50 {
-                    tracing::warn!(
-                        pdu_len,
-                        lock_wait_ms,
-                        dispatch_ms,
-                        "dispatch_pdu ran long after acquiring this.lock immediately, handler or runtime stall, not lock contention"
-                    );
-                } else {
-                    tracing::debug!(pdu_len, lock_wait_ms, dispatch_ms, "dispatch_pdu");
-                }
-
-                match result {
-                    RunState::Continue => continue,
-                    state => return Ok(state),
                 }
             }
-            Ok(RunState::Disconnect)
-        };
-
-        let dispatch_display = async move {
-            let mut buffer = vec![0u8; 4096];
-
-            loop {
-                match display_updates.next_update().await {
-                    Ok(Some(update)) => {
-                        match Self::dispatch_display_update(
-                            update,
-                            &mut display_writer,
-                            user_channel_id,
-                            io_channel_id,
-                            &mut buffer,
-                            encoder,
-                        )
-                        .await?
-                        {
-                            (RunState::Continue, enc) => {
-                                encoder = enc;
-                                continue;
-                            }
-                            (state, _) => {
-                                break Ok(state);
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        // (macrdp divergence 36) Capture deliberately ended.
-                        // Distinguish this from a network drop so clients
-                        // don't automatically reconnect to a sleeping display.
-                        if client_supports_error_info {
-                            let info = ErrorInfo::ProtocolIndependentCode(
-                                ProtocolIndependentCode::RpcInitiatedDisconnect,
-                            );
-                            let pdu = rdp::headers::ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(info));
-                            if let Ok(bytes) = encode_share_data_pdu(pdu, 0, io_channel_id, user_channel_id) {
-                                // A stalled transport must not hold the capture lease.
-                                let _ = tokio::time::timeout(Duration::from_millis(250), display_writer.write_all(&bytes))
-                                    .await;
-                            }
-                        }
-                        break Ok(RunState::Disconnect);
-                    }
-                    Err(error) => {
-                        warn!(error = format!("{error:#}"), "next_updated failed");
-                    }
+            Err(_) => {
+                warn!(
+                    queued_bytes = queue.queued_bytes.get(),
+                    "The client did not read the last PDUs in time; ending the connection"
+                );
+                if state.is_ok() {
+                    return Err(ServerError::reason(
+                        "client loop",
+                        "the client did not read the last PDUs in time",
+                    ));
                 }
-            }
-        };
-
-        let this = Rc::clone(&s);
-        let mut ev_receiver = ev_receiver.lock().await;
-        let dispatch_events = async move {
-            let mut events = Vec::with_capacity(MAX_EVENT_BATCH);
-            loop {
-                let nevents = receive_event_batch(&mut ev_receiver, &mut events).await;
-                if nevents == 0 {
-                    debug!("No sever events.. stopping");
-                    break Ok(RunState::Disconnect);
-                }
-                // D7: per-batch dispatch_events timing. The events Vec can
-                // contain at most MAX_EVENT_BATCH entries; dispatch_server_events holds the
-                // `this` mutex AND the SharedWriter mutex for the full
-                // batch. Log batch size + total dispatch time so operators
-                // can see when an event batch ties up both locks.
-                let batch_size = events.len();
-                let lock_start = Instant::now();
-                let mut this = this.lock().await;
-                let lock_wait_ms = u64::try_from(lock_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-                let dispatch_start = Instant::now();
-                // Cloned out of the cell before the call, since `dispatch_server_events`
-                // is async and this must not hold the `RefCell` borrow across
-                // an await point. `UdpTransportHandle` is cheap to clone (see
-                // its own doc comment).
-                let current_udp_transport = udp_transport_for_events.borrow().clone();
-                let result = this
-                    .dispatch_server_events(
-                        &mut events,
-                        &mut event_writer,
-                        io_channel_id,
-                        user_channel_id,
-                        message_channel_id,
-                        current_udp_transport.as_ref(),
-                    )
-                    .await?;
-                let dispatch_ms = u64::try_from(dispatch_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-                if lock_wait_ms >= 50 || dispatch_ms >= 100 {
-                    tracing::warn!(
-                        batch_size,
-                        lock_wait_ms,
-                        dispatch_ms,
-                        "dispatch_events batch stalled, long write or lock contention"
-                    );
-                } else if batch_size > 1 {
-                    tracing::debug!(batch_size, lock_wait_ms, dispatch_ms, "dispatch_events batch");
-                }
-
-                match result {
-                    RunState::Continue => continue,
-                    state => break Ok(state),
-                }
-            }
-        };
-
-        let this = Rc::clone(&s);
-        let refresh_auto_reconnect_cookie = async move {
-            let mut interval = tokio::time::interval(AUTO_RECONNECT_COOKIE_UPDATE_INTERVAL);
-            interval.tick().await;
-
-            loop {
-                interval.tick().await;
-                let mut this = this.lock().await;
-                this.rotate_auto_reconnect_cookie(&mut auto_reconnect_writer, io_channel_id, user_channel_id)
-                    .await?;
-            }
-        };
-
-        let clipboard_state = Rc::clone(&s);
-        let drive_clipboard_timeouts = async move {
-            let mut timer = tokio::time::interval(Duration::from_secs(5));
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            timer.tick().await;
-            loop {
-                timer.tick().await;
-                let mut server = clipboard_state.lock().await;
-                let Some(channel) = server.get_channel_id_by_type::<CliprdrServer>() else {
-                    continue;
-                };
-                let Some(clipboard) = server.get_svc_processor::<CliprdrServer>() else {
-                    continue;
-                };
-                let messages = match clipboard.drive_timeouts() {
-                    Ok(messages) => messages,
-                    Err(error) => {
-                        warn!(?error, "clipboard timeout sweep failed");
-                        continue;
-                    }
-                };
-                let bytes = match server_encode_svc_messages(messages.into(), channel, user_channel_id) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        warn!(?error, "clipboard timeout encoding failed");
-                        continue;
-                    }
-                };
-                drop(server);
-                if !bytes.is_empty() {
-                    clipboard_timeout_writer
-                        .write_all(&bytes)
-                        .await
-                        .map_err(|e| ServerError::io("clipboard timeout write", e))?;
-                }
-            }
-            #[allow(unreachable_code)]
-            Ok::<RunState, ServerError>(RunState::Continue)
-        };
-        let this = Rc::clone(&s);
-        let probe_rtt = async move {
-            let Some(channel) = probe_channel else {
-                return core::future::pending::<ServerResult<RunState>>().await;
-            };
-            let mut timer = tokio::time::interval(Duration::from_secs(5));
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            timer.tick().await;
-            loop {
-                timer.tick().await;
-                let request = {
-                    let mut server = this.lock().await;
-                    let manager = server.autodetect.as_mut().expect("enabled during setup");
-                    let now = monotonic_now_ms();
-                    manager.expire_stale_probes(now, crate::autodetect::RTT_PROBE_MAX_AGE_MS);
-                    manager.send_rtt_request(now)
-                };
-                let bytes = encode_autodetect_request(request, channel, user_channel_id)?;
-                probe_writer
-                    .write_all(&bytes)
-                    .await
-                    .map_err(|e| ServerError::io("write network probe", e))?;
-            }
-        };
-        let send_heartbeats = async move {
-            let (Some(config), Some(message_channel_id)) = (heartbeat, message_channel_id) else {
-                return core::future::pending::<ServerResult<RunState>>().await;
-            };
-            // 2.2.16.1: `period` is in seconds. A zero period is meaningless
-            // (and would panic tokio's interval), so it is bumped to one.
-            let period = Duration::from_secs(u64::from(config.period_secs.max(1)));
-            let mut interval = tokio::time::interval(period);
-            // A stalled write (TCP back-pressure) can hold this future past
-            // several tick deadlines; Burst (the default) would then fire the
-            // missed ticks back-to-back and emit a run of consecutive
-            // heartbeats on an otherwise idle link. Skip fires at the next
-            // period boundary instead.
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            interval.tick().await; // first tick completes immediately; real waits start below
-
-            let mut writes_at_last_tick = write_counter.load(Ordering::Relaxed);
-            loop {
-                interval.tick().await;
-                let writes_now = write_counter.load(Ordering::Relaxed);
-                if writes_now != writes_at_last_tick {
-                    // 2.2.16.1: heartbeats SHOULD only be sent when no other
-                    // PDU went out in the interval; ordinary traffic doubles
-                    // as the liveness signal.
-                    writes_at_last_tick = writes_now;
-                    continue;
-                }
-                let data = encode_heartbeat(&config, message_channel_id, user_channel_id)?;
-                heartbeat_writer
-                    .write_all(&data)
-                    .await
-                    .map_err(|e| ServerError::io("send heartbeat", e))?;
-                // Re-read so the heartbeat's own write does not read as
-                // foreign traffic on the next tick.
-                writes_at_last_tick = write_counter.load(Ordering::Relaxed);
-            }
-        };
-
-        let this = Rc::clone(&s);
-        let dispatch_udp_tunnel = async move {
-            // Only the pass of `client_loop` that received a fresh
-            // `pending_udp_accept` waits on it; every other future in this
-            // `select!` is already dispatching over TCP while this resolves,
-            // so the session never stalls on it. The accepted transport (if
-            // any) is stashed in the shared cell so `dispatch_events`, running
-            // concurrently, can start using it as soon as it lands too.
-            //
-            // If a Deactivation-Reactivation cycle drops this future while
-            // `handle` is still unresolved, the background accept task (and
-            // whatever socket/handshake it is mid-negotiation on) is orphaned:
-            // Its eventual result has nowhere left to be delivered, and this
-            // session continues TCP-only for the rest of its lifetime. That is
-            // an accepted narrow-window tradeoff; the alternative is
-            // persisting in-flight `JoinHandle`s across reactivation, which
-            // this integration does not attempt. The orphaned task also keeps
-            // `udp_bind_addr` bound for up to `UDP_ACCEPT_TIMEOUT`, so a NEXT
-            // connection's own bind attempt during that window can collide
-            // with it too, not only a concurrently preempted session's (see
-            // `multitransport::accept`'s own doc comment on that failure
-            // mode); it degrades the same way, gracefully, to TCP-only.
-            if let Some(handle) = pending_udp_accept {
-                match handle.await {
-                    Ok(Some(transport)) => {
-                        *udp_transport.borrow_mut() = Some(transport);
-                    }
-                    Ok(None) => {
-                        debug!("UDP transport did not come up, continuing TCP-only for the rest of the session");
-                    }
-                    Err(error) if error.is_cancelled() => {
-                        debug!(
-                            "UDP transport accept stopped after the client declined, continuing TCP-only for the rest of the session"
-                        );
-                    }
-                    Err(error) => {
-                        warn!(%error, "UDP transport accept task panicked, continuing TCP-only for the rest of the session");
-                    }
-                }
-            }
-
-            // This future is the cell's only writer, so the handle cannot
-            // change under the loop below.
-            let current = udp_transport.borrow().clone();
-            let Some(transport) = current else {
-                return core::future::pending::<ServerResult<RunState>>().await;
-            };
-            loop {
-                let Some(payload) = transport.recv().await else {
-                    // Soft-Sync only moves channels onto a tunnel (MS-RDPEDYC
-                    // 2.2.5.1 has no TCP tunnel type), its request promised
-                    // no more of their data over TCP (SOFT_SYNC_TCP_FLUSHED),
-                    // and the tunnel lasts as long as the connection
-                    // (MS-RDPEMT 1.3.3). A client whose channels moved has
-                    // nowhere left to read them, so end the connection and let
-                    // it reconnect rather than keep a session it cannot draw.
-                    if this.lock().await.egfx_on_udp {
-                        warn!("UDP transport lost with EGFX on it, ending the connection");
-                        return Err(ServerError::reason(
-                            "UDP transport",
-                            "lost with dynamic channels moved onto it",
-                        ));
-                    }
-                    debug!("UDP transport closed, continuing TCP-only for the rest of the session");
-                    // Without this, `dispatch_egfx_messages` would keep seeing
-                    // `Some(dead_handle)` here and stay on the UDP branch,
-                    // silently dropping every future EGFX batch instead of
-                    // actually falling back to TCP as this log claims.
-                    *udp_transport.borrow_mut() = None;
-                    return core::future::pending::<ServerResult<RunState>>().await;
-                };
-                let mut this = this.lock().await;
-                let result = this
-                    .dispatch_udp_tunnel_payload(&payload, &mut udp_tunnel_writer, user_channel_id, Some(&transport))
-                    .await?;
-                match result {
-                    RunState::Continue => continue,
-                    state => break Ok(state),
-                }
-            }
-        };
-
-        // (macrdp divergences 2/3/8) Audio rides its own bounded channel and task, so
-        // a sustained inbound stream (a large clipboard paste) can't starve it, and a
-        // stalled writer drops stale waves instead of replaying them late. `Self` is
-        // locked only briefly per wave to build the PDU; the write happens outside it.
-        let this = Rc::clone(&s);
-        let dispatch_audio = async move {
-            let Some(audio_receiver) = audio_receiver else {
-                return core::future::pending::<ServerResult<RunState>>().await;
-            };
-            let mut audio_receiver = audio_receiver.lock().await;
-            // Fresh per connection: the task is created inside client_loop.
-            let mut lag = AudioLagModel::default();
-            loop {
-                let Some((data, ts, duration_ms)) = audio_receiver.recv().await else {
-                    debug!("audio channel closed; stopping audio dispatch");
-                    break Ok(RunState::Disconnect);
-                };
-                let wave_ms = AudioLagModel::wave_ms(data.len(), duration_ms);
-                if !lag.admit(Instant::now(), wave_ms) {
-                    continue;
-                }
-
-                let encoded = {
-                    let mut this = this.lock().await;
-                    // (macrdp divergence 12) The lossy tunnel takes the wave once that
-                    // path is live; static RDPSND stays silent then (no double play).
-                    #[cfg(feature = "multitransport")]
-                    let Some(data) = this.mt_route_lossy_audio(data, ts) else {
-                        drop(this);
-                        lag.shipped(wave_ms);
-                        continue;
-                    };
-                    let Some(rdpsnd) = this.get_svc_processor::<RdpsndServer>() else {
-                        warn!("No rdpsnd channel, dropping wave");
-                        continue;
-                    };
-                    // A wave captured before this connection's rdpsnd channel has
-                    // negotiated a format has nowhere to go yet.
-                    if !rdpsnd.is_ready() {
-                        debug!("Dropping wave: rdpsnd channel not negotiated yet");
-                        continue;
-                    }
-                    let msgs = match rdpsnd.wave(data, ts) {
-                        Ok(m) => m,
-                        Err(error) => {
-                            warn!(?error, "rdpsnd.wave failed");
-                            continue;
-                        }
-                    };
-                    let Some(channel_id) = this.get_channel_id_by_type::<RdpsndServer>() else {
-                        warn!("rdpsnd SVC channel id missing");
-                        continue;
-                    };
-                    server_encode_svc_messages(msgs.into(), channel_id, user_channel_id).map_err(ServerError::encode)?
-                };
-
-                audio_writer
-                    .write_all(&encoded)
-                    .await
-                    .map_err(|e| ServerError::io("write_all", e))?;
-                lag.shipped(wave_ms);
-            }
-        };
-
-        // (macrdp divergence 12) Client-to-server data from macrdp's tunnel (e.g. EGFX
-        // frame acks once EGFX migrated). Idle when there's no tunnel.
-        let this = Rc::clone(&s);
-        let dispatch_mt_tunnel = async move {
-            let _ = &this;
-            #[cfg(feature = "multitransport")]
-            if let Some(mut rx) = tunnel_inbound {
-                while let Some(pdu) = rx.recv().await {
-                    this.lock().await.mt_process_tunnel_inbound(&pdu);
-                }
-            }
-            core::future::pending::<ServerResult<RunState>>().await
-        };
-
-        let state = tokio::select!(
-            state = read_pdus => state,
-            state = dispatch_pdu => state,
-            state = dispatch_display => state,
-            state = dispatch_events => state,
-            state = refresh_auto_reconnect_cookie => state,
-            state = send_heartbeats => state,
-            state = probe_rtt => state,
-            state = drive_clipboard_timeouts => state,
-            state = dispatch_udp_tunnel => state,
-            state = dispatch_audio => state,
-            state = dispatch_mt_tunnel => state,
-        );
-
-        // (macrdp divergence 26) Frames left in the queue would otherwise have stayed in the socket for the
-        // reactivation's backlog.
-        if let Ok(RunState::DeactivationReactivation { .. }) = state {
-            let mut this = s.lock().await;
-            while let Ok(bytes) = x224_rx.try_recv() {
-                this.macrdp.read_ahead.push(bytes.to_vec());
             }
         }
 
@@ -4801,14 +6666,326 @@ impl RdpServer {
         state
     }
 
+    /// The client loop of [`Self::client_loop`]; it queues its PDUs on `queue`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "private per-connection entry point; the parameters are the connection's negotiated identifiers"
+    )]
+    async fn client_loop_queued<R>(
+        &mut self,
+        conn: &mut ConnectionState,
+        reader: &mut Framed<R>,
+        queue: &OutboundQueue,
+        io_channel_id: u16,
+        user_channel_id: u16,
+        message_channel_id: Option<u16>,
+        mut encoder: UpdateEncoder,
+        udp_transport: &mut Option<multitransport::UdpTransportHandle>,
+        pending_udp_accept: &mut Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
+    ) -> ServerResult<RunState>
+    where
+        R: FramedRead,
+    {
+        let mut writer = QueuedWriter::new(queue);
+        debug!("Starting client loop");
+        let heartbeat = if conn.client_supports_heartbeat {
+            self.heartbeat
+        } else {
+            None
+        };
+        let display_updates = self.display.lock().await.updates(conn.display_context()).await;
+        let mut display_updates = match display_updates {
+            Ok(display_updates) => display_updates,
+            Err(error) => {
+                if let ServerErrorKind::ErrorInfo(error_info) = *error.kind() {
+                    send_reason_and_ultimatum(
+                        conn,
+                        &mut writer,
+                        io_channel_id,
+                        user_channel_id,
+                        error_info,
+                        "display error reason",
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
+        };
+        // Replies to client PDUs, also those to UDP tunnel payloads, have a
+        // bound in the queue (see `MAX_QUEUED_REPLY_BYTES`).
+        let mut reply_writer = writer.for_replies();
+        let ev_receiver = Arc::clone(&self.ev_receiver);
+        let mut ev_receiver = ev_receiver.lock().await;
+        // (macrdp 2/3/8) Audio from macrdp's own bounded channel.
+        let macrdp_audio_receiver = self.macrdp_audio_receiver();
+        let mut macrdp_audio = macrdp::AudioDispatch::new(macrdp_audio_receiver.as_deref()).await;
+        // (macrdp 12) Client-to-server data from macrdp's tunnel.
+        let mut macrdp_tunnel = macrdp::TunnelInbound::take(conn);
+        let mut buffer = vec![0u8; 4096];
+        let mut events = Vec::with_capacity(MAX_EVENT_BATCH);
+
+        let mut cookie_interval = tokio::time::interval(AUTO_RECONNECT_COOKIE_UPDATE_INTERVAL);
+        cookie_interval.tick().await;
+        let mut cliprdr_interval = tokio::time::interval(CLIPRDR_DRIVE_TIMEOUTS_INTERVAL);
+        cliprdr_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        cliprdr_interval.tick().await;
+        // Start after one period and skip missed ticks rather than burst after a stalled write.
+        let mut heartbeat_timer = heartbeat.zip(message_channel_id).map(|(config, channel_id)| {
+            let period = Duration::from_secs(u64::from(config.period_secs.max(1)));
+            let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            (interval, config, channel_id)
+        });
+        let mut heartbeat_gate = HeartbeatGate::new(queue.writes.get());
+        let mut heartbeat_tick_stalled = false;
+
+        // The pending accept task is only borrowed while waiting.
+        // It belongs to the connection, not to this loop: A Deactivation-Reactivation ends the loop without repeating
+        // the multitransport bootstrap, so an unfinished accept outlives it and the next loop takes it over.
+        // A disconnect drops an unfinished task's handle without aborting it, and its socket can remain bound until
+        // UDP_ACCEPT_TIMEOUT.
+        let outcome = loop {
+            let current_udp_transport = udp_transport.as_ref();
+            let queued_bytes = queue.queued_bytes.get();
+            // Back-pressure: a client that sends requests and does not read
+            // its replies is read no further until they drain. PDUs with no
+            // reply (input, frame acks) are still read while a large frame is
+            // written.
+            let reads_paused = MAX_QUEUED_REPLY_BYTES < queue.queued_reply_bytes.get();
+            // Back-pressure: display updates and server events are taken only
+            // when what was queued before is on the wire.
+            let queue_idle = queued_bytes == 0;
+            if heartbeat_tick_stalled && queue_idle {
+                heartbeat_tick_stalled = false;
+                heartbeat_gate = HeartbeatGate::new(queue.writes.get());
+                if let Some((interval, _, _)) = heartbeat_timer.as_mut() {
+                    interval.reset();
+                }
+            }
+            let mut replies = false;
+            let result = tokio::select! {
+                // Wakes the loop when the queue drains or the replies fall to
+                // the bound, so that the branches turned off below run again.
+                // A stopped writer (`closed`) ends `client_loop` instead.
+                () = queue.wait_until(|queue| {
+                    queue.queued_bytes.get() == 0
+                        || (reads_paused && queue.queued_reply_bytes.get() <= MAX_QUEUED_REPLY_BYTES)
+                }), if !queue_idle && !queue.closed.get() => ConnectionIteration::state(RunState::Continue),
+                frame = reader.read_pdu(), if !reads_paused => {
+                    let (action, bytes) = frame.map_err(|e| ServerError::io("read pdu", e))?;
+                    let pdu_len = bytes.len();
+                    let dispatch_start = Instant::now();
+                    let context = PduContext { io_channel_id, user_channel_id, message_channel_id, udp_available: current_udp_transport.is_some(), now_ms: monotonic_now_ms() };
+                    let outputs = conn.dispatch_pdu(&context, action, &bytes)?;
+                    replies = true;
+                    let dispatch_ms = u64::try_from(dispatch_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+                    if 50 <= dispatch_ms {
+                        tracing::warn!(pdu_len, dispatch_ms, "PDU dispatch stalled");
+                    } else {
+                        tracing::trace!(pdu_len, dispatch_ms, "Dispatched PDU");
+                    }
+                    ConnectionIteration::outputs(outputs)
+                }
+                update = display_updates.next_update(), if queue_idle => {
+                    ConnectionIteration::state(match update {
+                        Ok(Some(update)) => {
+                            let (state, enc) = Self::dispatch_display_update(
+                                update,
+                                &mut writer,
+                                user_channel_id,
+                                io_channel_id,
+                                &mut buffer,
+                                encoder,
+                            )
+                            .await?;
+                            encoder = enc;
+                            state
+                        }
+                        Ok(None) => {
+                            // An intentional capture stop should not trigger automatic reconnect.
+                            send_reason_and_ultimatum(
+                                conn, &mut writer, io_channel_id, user_channel_id,
+                                ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::RpcInitiatedDisconnect),
+                                "capture stopped",
+                            ).await;
+                            RunState::Disconnect
+                        }
+                        Err(error) => {
+                            warn!(error = format!("{error:#}"), "Next display update failed");
+                            RunState::Continue
+                        }
+                    })
+                }
+                has_events = async {
+                    if !self.staged_events.is_empty() {
+                        return true;
+                    }
+                    0 < receive_event_batch(&mut ev_receiver, &mut events).await
+                }, if queue_idle => {
+                    if !has_events {
+                        debug!("Server event channel closed, stopping");
+                        break Ok(RunState::Disconnect);
+                    }
+                    self.staged_events.append(&mut events);
+
+                    let batch_size = self.staged_events.len();
+                    let dispatch_start = Instant::now();
+                    let mut staged = core::mem::take(&mut self.staged_events);
+                    let result = self
+                        .dispatch_server_events(
+                            conn,
+                            &mut staged,
+                            &mut writer,
+                            io_channel_id,
+                            user_channel_id,
+                            message_channel_id,
+                            current_udp_transport,
+                        )
+                        .await;
+                    self.staged_events = staged;
+                    let result = result?;
+                    let dispatch_ms = u64::try_from(dispatch_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+                    if 100 <= dispatch_ms {
+                        tracing::warn!(batch_size, dispatch_ms, "Server event batch stalled");
+                    } else if 1 < batch_size {
+                        tracing::trace!(batch_size, dispatch_ms, "Dispatched server event batch");
+                    }
+                    ConnectionIteration::state(result)
+                }
+                // (macrdp 2/3/8) One wave at a time, not gated on `queue_idle`:
+                // see `macrdp::AudioDispatch`.
+                wave = macrdp_audio.next_wave(), if macrdp_audio.is_open() => {
+                    macrdp_audio.dispatch(conn, &mut writer, user_channel_id, wave)?;
+                    ConnectionIteration::state(RunState::Continue)
+                }
+                // (macrdp 12) Replies go back over the tunnel, not the queue.
+                pdu = macrdp_tunnel.recv(), if macrdp_tunnel.is_open() => {
+                    ConnectionIteration::outputs(macrdp_tunnel.process(conn, pdu))
+                }
+                _ = cookie_interval.tick() => {
+                    self.rotate_auto_reconnect_cookie(conn, &mut writer, io_channel_id, user_channel_id)
+                        .await?;
+                    ConnectionIteration::state(RunState::Continue)
+                }
+                (config, channel_id) = async {
+                    match heartbeat_timer.as_mut() {
+                        Some((interval, config, channel_id)) => {
+                            interval.tick().await;
+                            (*config, *channel_id)
+                        }
+                        None => core::future::pending().await,
+                    }
+                } => {
+                    // Keep polling the interval while a write is queued so `MissedTickBehavior::Skip` drops overdue
+                    // ticks; once a tick-spanning write drains, start a full idle period from completion.
+                    let outputs = if !queue_idle {
+                        heartbeat_tick_stalled = true;
+                        Vec::new()
+                    } else if heartbeat_gate.tick(queue.writes.get()) {
+                        vec![ConnectionOutput::ResponseFrame(encode_heartbeat(&config, channel_id, user_channel_id)?)]
+                    } else {
+                        Vec::new()
+                    };
+                    ConnectionIteration::outputs(outputs)
+                }
+                accepted = async {
+                    match pending_udp_accept.as_mut() {
+                        Some(handle) => handle.await,
+                        None => core::future::pending().await,
+                    }
+                } => {
+                    *pending_udp_accept = None;
+                    match accepted {
+                        Ok(Some(transport)) => {
+                            *udp_transport = Some(transport);
+                        }
+                        Ok(None) => {
+                            debug!("UDP transport did not come up, continuing TCP-only for the rest of the session");
+                        }
+                        Err(error) if error.is_cancelled() => {
+                            debug!(
+                                "UDP transport accept stopped after the client declined, continuing TCP-only for the rest of the session"
+                            );
+                        }
+                        Err(error) => {
+                            warn!(%error, "UDP transport accept task panicked, continuing TCP-only for the rest of the session");
+                        }
+                    }
+                    ConnectionIteration::state(RunState::Continue)
+                }
+                message = async {
+                    match current_udp_transport {
+                        Some(transport) => transport.recv().await,
+                        None => core::future::pending().await,
+                    }
+                }, if pending_udp_accept.is_none() && !reads_paused => {
+                    let Some(message) = message else {
+                        conn.udp_transport_closed()?;
+                        debug!("UDP transport closed, continuing TCP-only for the rest of the session");
+                        // Without this, the EGFX path would keep seeing
+                        // `Some(dead_handle)` here and stay on the UDP branch,
+                        // silently dropping every future EGFX batch instead of
+                        // actually falling back to TCP as this log claims.
+                        *udp_transport = None;
+                        continue;
+                    };
+                    conn.record_tunnel_sub_headers(monotonic_now_ms(), &message.sub_headers);
+                    if message.data.is_empty() {
+                        continue;
+                    }
+                    replies = true;
+                    ConnectionIteration::outputs(conn.process_udp_payload(user_channel_id, current_udp_transport.is_some(), &message.data)?)
+                }
+                _ = cliprdr_interval.tick() => {
+                    ConnectionIteration::outputs(conn.drive_cliprdr_timeouts(user_channel_id)?)
+                }
+            };
+            let output_writer = if replies { &mut reply_writer } else { &mut writer };
+            if self
+                .execute_connection_outputs(conn, output_writer, udp_transport.as_ref(), result.outputs)
+                .await?
+            {
+                break Ok(RunState::Disconnect);
+            }
+            match result.state {
+                RunState::Continue => {}
+                state => break Ok(state),
+            }
+        };
+        // (macrdp 12) Hand the tunnel's receiver back, so the next pass of a
+        // reactivation keeps reading what the client sends over the tunnel (data
+        // sent meanwhile waits in the channel).
+        macrdp_tunnel.restore(conn);
+        outcome
+    }
+
+    async fn prepare_authenticated_connection(
+        &mut self,
+        received_credentials: Option<ReceivedCredentials>,
+    ) -> Result<(), ConnectorError> {
+        let mut handler = ServerCredentialsHandler {
+            validator: self.credential_validator.clone(),
+            require_authenticated: self.connection_binder.is_some(),
+            ..ServerCredentialsHandler::default()
+        };
+        handler.handle_credentials(received_credentials).await?;
+        *self
+            .pending_authenticated_credentials
+            .lock()
+            .expect("authenticated credentials lock poisoned") = handler.authenticated_credentials;
+        Ok(())
+    }
+
     async fn client_accepted<R, W>(
         &mut self,
+        conn: &mut ConnectionState,
         reader: &mut Framed<R>,
         writer: &mut Framed<W>,
-        result: AcceptorResult,
-        surface_flags: CmdFlags,
-        udp_transport: Rc<RefCell<Option<multitransport::UdpTransportHandle>>>,
-        pending_udp_accept: Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
+        (result, acceptor): (AcceptorResult, &mut Acceptor),
+        udp_transport: &mut Option<multitransport::UdpTransportHandle>,
+        pending_udp_accept: &mut Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
     ) -> ServerResult<RunState>
     where
         R: FramedRead,
@@ -4816,128 +6993,239 @@ impl RdpServer {
     {
         debug!("Client accepted");
 
-        // (macrdp divergence 20) Client-fingerprint log: the identity the acceptor
-        // captured from the GCC Client Core Data (acceptor divergence 4) plus the
-        // General-capset platform. mstsc sends the real Windows build + WINDOWS;
-        // FreeRDP hardcodes build 2600; the Windows Apps announce their host platform.
-        // Informational only: a client can claim anything. Before the auto-reconnect
-        // and credential checks, so a denied attempt is still fingerprinted; skipped
-        // on reactivation (same connection, already logged).
-        if !result.reactivation {
-            let platform = result
-                .capabilities
-                .iter()
-                .find_map(|c| match c {
-                    CapabilitySet::General(g) => {
-                        Some(format!("{:?}/{:?}", g.major_platform_type, g.minor_platform_type))
+        let is_auto_reconnect = {
+            // For a client that presented an auto-reconnect cookie, the acceptor keeps its credentials past the
+            // result in case the cookie fails.
+            // They're taken here whatever the cookie's outcome, and dropped at the end of this block, so the acceptor
+            // ends up holding none, as for a connection without a cookie, and neither does this function, which runs
+            // the whole session.
+            // The result's own copy of the Client Info credentials, which the server doesn't read, stays with it as it
+            // does for every connection.
+            // UNTESTED: A verified cookie leaves no credentials in the acceptor only because they're taken here, ahead
+            // of the match. The fallback tests fail if they aren't taken at all, but no test can see the server's
+            // acceptor, so moving the take into the fallback arm would pass them. When changing this, keep the take
+            // ahead of the match.
+            let received = acceptor.take_received_credentials();
+            match result.auto_reconnect.as_ref() {
+                None => false,
+                Some(_) if self.connection_binder.is_some() => {
+                    // The acceptor skips capability-exchange binding for every auto-reconnect attempt, so neither a
+                    // verified cookie nor a fallback logon can be bound.
+                    warn!("Auto-reconnect cannot restore a credential-bound connection safely");
+                    send_access_denied(acceptor, writer).await?;
+                    return Err(ServerError::reason(
+                        "auto-reconnect validation",
+                        "unsupported with a connection binder",
+                    ));
+                }
+                Some(reconnect) if self.verify_auto_reconnect_cookie(reconnect) => {
+                    debug!("Auto-reconnect cookie validation accepted");
+                    true
+                }
+                Some(_) => {
+                    // MS-RDPBCGR 3.3.5.3.11: "If logon with the cookie fails, the credentials supplied in the Client
+                    // Info PDU SHOULD be used".
+                    // A cookie issued before the server restarted never verifies, so refusing here locks out every
+                    // client that auto-reconnects across a restart.
+                    // The connection continues exactly like one that sent no cookie, so the credential validator
+                    // decides.
+                    // After CredSSP with HYBRID_EX it has already run on the delegated credentials.
+                    // Otherwise the acceptor deferred it to the cookie, and it runs now on the credentials it would
+                    // have checked without one, the delegated ones under plain HYBRID and the Client Info ones
+                    // otherwise.
+                    debug!("Auto-reconnect cookie not recognized; continuing with a normal logon");
+                    if self
+                        .pending_authenticated_credentials
+                        .lock()
+                        .expect("authenticated credentials lock poisoned")
+                        .is_none()
+                    {
+                        if let Err(error) = self.prepare_authenticated_connection(received).await {
+                            warn!(%error, "Normal logon after an unrecognized auto-reconnect cookie failed");
+                            send_access_denied(acceptor, writer).await?;
+                            return Err(ServerError::reason(
+                                "auto-reconnect validation",
+                                "cookie rejected and the credentials did not validate",
+                            ));
+                        }
                     }
-                    _ => None,
-                })
-                .unwrap_or_else(|| "unknown".to_owned());
-            info!(
-                client_name = %result.client_name,
-                rdp_version = format_args!("{:#x}", result.client_version),
-                client_build = result.client_build,
-                platform = %platform,
-                "client fingerprint"
-            );
-            with_connection_handler(self.connection_handler.as_ref(), |h| {
-                h.on_client_fingerprint(
-                    &result.client_name,
-                    result.client_version,
-                    result.client_build,
-                    &platform,
-                );
-            });
-        }
-
-        // (macrdp divergence 30) A cookie that fails verification falls back to a normal logon instead
-        // of denying the connection, as MS-RDPBCGR 3.3.5.3.11 asks: "If logon with the cookie fails, the
-        // credentials supplied in the Client Info PDU SHOULD be used". A cookie issued before a server
-        // restart never verifies, and FreeRDP keeps presenting it on every retry, so denying it looped
-        // the client and, in macrdp, tripped the auth lockout for its address. The fallback grants
-        // nothing extra: CredSSP or the acceptor's credential check has already authenticated the
-        // client, and with `is_auto_reconnect` false the credential validator below still runs.
-        let is_auto_reconnect = if let Some(reconnect) = result.auto_reconnect.as_ref() {
-            if self.verify_auto_reconnect_cookie(reconnect) {
-                debug!("Auto-reconnect cookie validation accepted");
-                true
-            } else {
-                info!(
-                    "Auto-reconnect cookie not recognized (issued before a restart, or rotated out); continuing with a normal logon"
-                );
-                false
+                    false
+                }
             }
-        } else {
-            false
         };
 
-        // Validate credentials if a validator is configured. The validator runs here, in the
-        // async server layer, rather than in the sans-I/O acceptor, because real validators
-        // (PAM/LDAP/DB) are I/O-bound. On rejection, deny with a ServerSetErrorInfoPdu before
-        // closing, matching the acceptor's exact-match denial path.
-        if !is_auto_reconnect && let Some(validator) = self.credential_validator.clone() {
-            if let Some(creds) = &result.credentials {
-                match validator.validate(creds).await {
-                    Ok(CredentialDecision::Accept) => {
-                        debug!("Credential validation accepted");
-                    }
-                    Ok(CredentialDecision::Reject) => {
-                        warn!("Credential validation rejected");
-                        send_access_denied(result.io_channel_id, result.user_channel_id, writer).await?;
-                        return Err(ServerError::reason("credential validation", "rejected by validator"));
-                    }
-                    Err(e) => {
-                        error!(error = %e, "Credential validator backend error");
-                        send_access_denied(result.io_channel_id, result.user_channel_id, writer).await?;
-                        return Err(ServerError::custom("credential validation", e));
-                    }
-                }
-            } else {
-                debug!("Skipping credential validation (no credentials in AcceptorResult)");
-            }
+        if result.reactivation {
+            debug!("Reactivation reuses the authenticated connection binding");
+        } else if !is_auto_reconnect
+            && (self.credential_validator.is_some() || self.connection_binder.is_some())
+            && self
+                .pending_authenticated_credentials
+                .lock()
+                .expect("authenticated credentials lock poisoned")
+                .is_none()
+        {
+            warn!("Initial acceptance reached activation without prepared credentials");
+            send_access_denied(acceptor, writer).await?;
+            return Err(ServerError::reason(
+                "credential validation",
+                "credentials were not prepared before activation",
+            ));
         }
 
         if !result.reactivation {
+            let client_general_capabilities = result.capabilities.iter().find_map(|cap| match cap {
+                CapabilitySet::General(general) => Some(general.clone()),
+                _ => None,
+            });
             with_connection_handler(self.connection_handler.as_ref(), |h| {
                 h.on_connection_info(&ConnectionInfo {
+                    client_name: result.client_name.clone(),
+                    client_version: result.client_version,
+                    client_build: result.client_build,
+                    client_general_capabilities,
                     keyboard_layout: result.keyboard_layout,
                     keyboard_type: result.keyboard_type,
+                    keyboard_subtype: result.keyboard_subtype,
+                    keyboard_functional_keys_count: result.keyboard_functional_keys_count,
                     ime_file_name: result.ime_file_name.clone(),
                     desktop_scale_factor: result.desktop_scale_factor,
                     device_scale_factor: result.device_scale_factor,
+                    performance_flags: result.performance_flags,
+                    timezone_info: result.timezone_info.clone(),
+                    auto_reconnect: is_auto_reconnect,
+                    client_monitors: result.client_monitors,
+                    monitor_layout: result.monitor_layout,
+                    routing_token: result.routing_token.clone(),
+                    redirected_session_id: result
+                        .client_cluster_data
+                        .as_ref()
+                        .filter(|cluster| {
+                            cluster
+                                .flags
+                                .contains(ironrdp_pdu::gcc::RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID)
+                        })
+                        .map(|cluster| cluster.redirected_session_id),
+                    password_cookie: result.password_cookie.clone(),
+                    client_info_flags: result.client_info_flags,
+                    alternate_shell: result.alternate_shell.clone(),
+                    work_dir: result.work_dir.clone(),
+                    peer_addr: self.connection_peer_addr,
                 });
             });
         }
 
-        // (macrdp divergence 26) Replay what `client_loop` read ahead, but only into the same connection.
-        let mut backlog = core::mem::take(&mut self.macrdp.read_ahead);
-        if !result.reactivation {
-            backlog.clear();
+        #[cfg(feature = "egfx")]
+        if let Some(gfx_handle) = conn.gfx_handle.as_ref() {
+            let mut server = gfx_handle
+                .lock()
+                .map_err(|_| ServerError::reason("graphics server", "GfxServerHandle mutex poisoned"))?;
+            let core_limit = if self.egfx_core_frame_ack_limit {
+                client_core_frame_ack_limit(&result.capabilities)
+            } else {
+                None
+            };
+            server.set_client_frame_ack_limit(core_limit);
         }
-        backlog.extend(result.input_events);
-        if !backlog.is_empty() {
-            debug!("Handling input event backlog from acceptor sequence");
-            // Set on a reactivation pass, where EGFX may already be on the tunnel.
-            let current_udp_transport = udp_transport.borrow().clone();
-            self.handle_input_backlog(
-                writer,
-                result.io_channel_id,
-                result.user_channel_id,
-                result.message_channel_id,
-                backlog,
-                current_udp_transport.as_ref(),
-            )
-            .await?;
+        conn.remote_app = acceptor.remote_app_capabilities().cloned();
+        conn.max_graphics_size = result
+            .capabilities
+            .iter()
+            .find_map(|capability| match capability {
+                CapabilitySet::MultiFragmentUpdate(capability) => Some(usize::try_from(capability.max_request_size)),
+                _ => None,
+            })
+            .transpose()
+            .map_err(|error| ServerError::custom("client graphics limit", error))?;
+        if let Some(result) = with_connection_handler(self.connection_handler.as_ref(), |handler| {
+            handler.on_remote_app_capabilities(conn.remote_app.as_ref())
+        }) {
+            result?;
+        }
+        conn.static_channels = result.static_channels;
+        conn.client_supports_heartbeat = result
+            .client_early_capability_flags
+            .contains(ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU);
+        conn.client_supports_errinfo = result
+            .client_early_capability_flags
+            .contains(ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU);
+        // The user logs on once per connection, so a reactivation does not notify the client again.
+        // UNTESTED: on request, a reactivation leaves `pending_logon_notification` as it was, so a notification the
+        // embedder has not signalled yet is still sent on its later signal. When changing the reactivation path,
+        // check that it neither clears nor refills that state.
+        if !result.reactivation {
+            let long_credentials = result.capabilities.iter().any(|capability| {
+                matches!(
+                    capability,
+                    CapabilitySet::General(general)
+                        if general.extra_flags.contains(GeneralExtraFlags::LONG_CREDENTIALS_SUPPORTED)
+                )
+            });
+            let request = LogonNotificationRequest {
+                client_info_flags: result.client_info_flags,
+                long_credentials,
+            };
+            if self.logon_notification_on_request {
+                conn.pending_logon_notification = Some(request);
+            } else {
+                self.send_logon_notification(writer, request, result.io_channel_id, result.user_channel_id)
+                    .await?;
+            }
         }
 
-        self.static_channels = result.static_channels;
+        // A client implementing the graphics pipeline sets RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL in its Client Core Data
+        // (MS-RDPEGFX 1.5.1), so a client that didn't set it isn't offered the channel, and the display gets no EGFX
+        // server to wait on.
+        // The channel is found by the types this crate registers it under, so a GraphicsPipelineServer an embedder
+        // wraps in its own dynamic channel processor is still offered.
+        // INVARIANT: DRDYNVC hasn't started yet, so the channel is still pending, and closing it only unregisters it
+        // without putting anything on the wire.
+        // The flags come from the Basic Settings Exchange, which a reactivation doesn't repeat (MS-RDPBCGR 1.3.1.3), so
+        // this happens once per connection.
+        #[cfg(feature = "egfx")]
+        if !result.reactivation
+            && !result
+                .client_early_capability_flags
+                .contains(ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL)
+        {
+            conn.gfx_handle = None;
+            if let Some(drdynvc) = conn.get_svc_processor::<dvc::DrdynvcServer>()
+                && let Some(channel_id) = crate::gfx::egfx_channel_id(drdynvc)
+            {
+                let _ = drdynvc.close_channel(channel_id);
+                debug!("Not offering the graphics pipeline to a client that didn't advertise it");
+            }
+        }
+
+        // A client can join the rdpsnd channel although it asked for no audio redirection, as some do for device
+        // redirection, so the channel is left joined but never started: no Server Audio Formats PDU goes out, and the
+        // sound handler is never asked to start.
+        let audio_redirection = audio_redirection_wanted(result.client_info_flags);
         if !result.reactivation {
-            for (_channel_key, channel, channel_id) in self.static_channels.iter_by_key_mut() {
+            // The dynamic audio channel is withdrawn before it is offered, for the same reason.
+            if !audio_redirection {
+                if let Some(drdynvc) = conn.get_svc_processor::<dvc::DrdynvcServer>()
+                    && let Some(channel_id) = drdynvc.get_channel_id_by_type::<RdpsndDvcServer>()
+                {
+                    let _ = drdynvc.close_channel(channel_id);
+                    debug!("Not offering AUDIO_PLAYBACK_DVC: the client asked for no audio redirection");
+                }
+            } else if conn.get_channel_id_by_type::<dvc::DrdynvcServer>().is_none()
+                && let Some(rdpsnd) = conn.get_svc_processor::<RdpsndServer>()
+            {
+                rdpsnd.decline_dynamic_channel();
+            }
+            for (_channel_key, channel, channel_id) in conn.static_channels.iter_by_key_mut() {
                 debug!(?channel, ?channel_id, "Start");
                 let Some(channel_id) = channel_id else {
                     continue;
                 };
+                if !audio_redirection && channel.channel_name() == RdpsndServer::NAME {
+                    debug!(
+                        flags = ?result.client_info_flags,
+                        "Not starting rdpsnd: the client asked for no audio redirection"
+                    );
+                    continue;
+                }
                 let svc_responses = channel.start().map_err_kind("svc start", ServerErrorKind::Pdu)?;
                 let response = server_encode_svc_messages(svc_responses, channel_id, result.user_channel_id)
                     .map_err(ServerError::encode)?;
@@ -4949,11 +7237,14 @@ impl RdpServer {
         }
 
         let mut update_codecs = UpdateEncoderCodecs::new();
+        let mut surface_flags = CmdFlags::empty();
         let mut pointer_cache_size: u16 = 0;
+        let mut color_pointer_cache_size: u16 = 0;
         // Absence means the client did not send a Large Pointer Capability Set at all,
         // which per MS-RDPBCGR 2.2.7.2.7 leaves the pointer size ceiling at 32x32 (the
         // base Color/New Pointer Update limit with no large-pointer flags set).
         let mut large_pointer_flags = LargePointerSupportFlags::empty();
+        let max_request_size = client_max_request_size(self.opts.max_request_size, &result.capabilities);
         for c in result.capabilities {
             match c {
                 CapabilitySet::General(c) => {
@@ -4965,7 +7256,6 @@ impl RdpServer {
                 CapabilitySet::Bitmap(b) => {
                     if !b.desktop_resize_flag {
                         debug!("Desktop resize is not supported by the client");
-                        continue;
                     }
 
                     let client_size = DesktopSize {
@@ -4976,12 +7266,18 @@ impl RdpServer {
 
                     // It's problematic when the client didn't resize, as we send bitmap updates that don't fit.
                     // The client will likely drop the connection.
-                    if client_size.width < display_size.width || client_size.height < display_size.height {
+                    if (!b.desktop_resize_flag && client_size != display_size)
+                        || client_size.width < display_size.width
+                        || client_size.height < display_size.height
+                    {
                         // TODO: we may have different behaviour instead, such as clipping or scaling?
-                        warn!(
-                            "Client size doesn't fit the server size: {:?} < {:?}",
-                            client_size, display_size
-                        );
+                        warn!(?client_size, ?display_size, "Client size differs from the server size");
+                    }
+                }
+                CapabilitySet::SurfaceCommands(c) => {
+                    surface_flags = c.flags;
+                    if !self.autodetect_enabled {
+                        surface_flags.remove(CmdFlags::FRAME_MARKER);
                     }
                 }
                 CapabilitySet::BitmapCodecs(BitmapCodecs(codecs)) => {
@@ -4992,9 +7288,6 @@ impl RdpServer {
                     // skipping the header for each image.
                     //
                     // We should distinguish parameters for both modes.
-                    //
-                    // (vendored, divergence (34)) RemoteFX wins over
-                    // ImageRemoteFX whatever the client's list order.
                     if let Some(remotefx) = pick_remotefx_codec(
                         self.opts.remotefx_entropy_coder,
                         &codecs,
@@ -5036,6 +7329,7 @@ impl RdpServer {
                     // must not reference a cache slot via CachedPointer either, since nothing
                     // else in this crate populates that cache via the Color Pointer Update.
                     pointer_cache_size = p.pointer_cache_size;
+                    color_pointer_cache_size = p.color_pointer_cache_size;
                 }
                 CapabilitySet::LargePointer(lp) => {
                     // MS-RDPBCGR 2.2.7.2.7: LARGE_POINTER_FLAG_96x96 raises the Color/New
@@ -5049,49 +7343,68 @@ impl RdpServer {
             }
         }
 
+        if !result.input_events.is_empty() {
+            debug!("Handling input event backlog from acceptor sequence");
+            // Set on a reactivation pass, where EGFX may already be on the tunnel.
+            let current_udp_transport = udp_transport.as_ref();
+            self.handle_input_backlog(
+                conn,
+                writer,
+                result.io_channel_id,
+                result.user_channel_id,
+                result.message_channel_id,
+                result.input_events,
+                current_udp_transport,
+            )
+            .await?;
+        }
+
         let desktop_size = self.display.lock().await.size().await;
         let encoder = UpdateEncoder::new(
             desktop_size,
             surface_flags,
             update_codecs,
-            self.opts.max_request_size,
+            max_request_size,
             pointer_cache_size,
+            color_pointer_cache_size,
             large_pointer_flags,
         )?;
+        conn.pointer_cache_size = pointer_cache_size;
+        conn.color_pointer_cache_size = color_pointer_cache_size;
 
-        self.send_next_auto_reconnect_cookie(writer, result.io_channel_id, result.user_channel_id)
-            .await?;
+        // By default every connection gets a cookie at activation. On request, only one that came
+        // back with a verified cookie does.
+        if !self.auto_reconnect_on_request || is_auto_reconnect {
+            self.send_next_auto_reconnect_cookie(conn, writer, result.io_channel_id, result.user_channel_id)
+                .await?;
+        }
 
-        let pending_udp_accept =
-            Self::drop_declined_udp_accept(pending_udp_accept, result.multitransport_response_success);
-        self.pending_udp_accept_abort = pending_udp_accept.as_ref().map(task::JoinHandle::abort_handle);
+        *pending_udp_accept =
+            Self::drop_declined_udp_accept(pending_udp_accept.take(), result.multitransport_response_success);
+        // On a reactivation pass this is set again from the kept accept, so a failure response that arrives after the
+        // reactivation still stops the accept instead of leaving it to hold its socket until
+        // `multitransport::UDP_ACCEPT_TIMEOUT` (`a_failure_after_a_reactivation_stops_the_udp_accept` in
+        // ironrdp-testsuite-extra).
+        conn.pending_udp_accept_abort = pending_udp_accept.as_ref().map(task::JoinHandle::abort_handle);
 
         // See `udp_migration_allowed`: a successful response that arrives
         // after this point enables migration from the message-channel handler.
         // Only ever raised here, never lowered: a deactivation-reactivation
         // pass lands here again without repeating the multitransport exchange,
         // and must not take back a migration the session may already be using.
-        self.soft_sync_negotiated |= result
+        conn.soft_sync_negotiated |= result
             .multitransport_flags
             .contains(ironrdp_pdu::gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP);
-        self.udp_migration_allowed |= self.soft_sync_negotiated && result.multitransport_response_success == Some(true);
+        conn.udp_migration_allowed |= conn.soft_sync_negotiated && result.multitransport_response_success == Some(true);
 
         let state = self
             .client_loop(
+                conn,
                 reader,
                 writer,
                 result.io_channel_id,
                 result.user_channel_id,
                 result.message_channel_id,
-                result
-                    .client_early_capability_flags
-                    .contains(ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU),
-                result
-                    .client_early_capability_flags
-                    .contains(ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT),
-                result
-                    .client_early_capability_flags
-                    .contains(ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU),
                 encoder,
                 udp_transport,
                 pending_udp_accept,
@@ -5121,8 +7434,13 @@ impl RdpServer {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "private per-connection dispatch; the parameters are the connection's negotiated identifiers and transports"
+    )]
     async fn handle_input_backlog(
         &mut self,
+        conn: &mut ConnectionState,
         writer: &mut impl FramedWrite,
         io_channel_id: u16,
         user_channel_id: u16,
@@ -5133,13 +7451,15 @@ impl RdpServer {
         for frame in frames {
             match Action::from_fp_output_header(frame[0]) {
                 Ok(Action::FastPath) => {
-                    let input = decode(&frame).map_err(ServerError::decode)?;
-                    Self::handle_fastpath(&self.handler, input).await;
+                    let outputs = conn.handle_fastpath(decode(&frame).map_err(ServerError::decode)?);
+                    self.execute_connection_outputs(conn, writer, udp_transport, outputs)
+                        .await?;
                 }
 
                 Ok(Action::X224) => {
                     let _ = self
                         .handle_x224(
+                            conn,
                             writer,
                             io_channel_id,
                             user_channel_id,
@@ -5159,188 +7479,10 @@ impl RdpServer {
         Ok(())
     }
 
-    async fn handle_fastpath(handler: &Mutex<Box<dyn RdpServerInputHandler>>, input: FastPathInput) {
-        for event in input.input_events().iter().copied() {
-            let mut handler = handler.lock().await;
-            match event {
-                FastPathInputEvent::KeyboardEvent(flags, key) => {
-                    handler.keyboard((key, flags).into());
-                }
-
-                FastPathInputEvent::UnicodeKeyboardEvent(flags, key) => {
-                    handler.keyboard((key, flags).into());
-                }
-
-                FastPathInputEvent::SyncEvent(flags) => {
-                    handler.keyboard(flags.into());
-                }
-
-                FastPathInputEvent::MouseEvent(mouse) => {
-                    handler.mouse(mouse.into());
-                }
-
-                FastPathInputEvent::MouseEventEx(mouse) => {
-                    handler.mouse(mouse.into());
-                }
-
-                FastPathInputEvent::MouseEventRel(mouse) => {
-                    handler.mouse(mouse.into());
-                }
-
-                FastPathInputEvent::QoeEvent(quality) => {
-                    warn!("Received QoE: {}", quality);
-                }
-            }
-        }
-    }
-
-    async fn handle_io_channel_data(&mut self, data: SendDataRequest<'_>) -> ServerResult<bool> {
-        let control: rdp::headers::ShareControlHeader = decode(data.user_data.as_ref()).map_err(ServerError::decode)?;
-
-        match control.share_control_pdu {
-            ShareControlPdu::Data(header) => match header.share_data_pdu {
-                rdp::headers::ShareDataPdu::Input(pdu) => {
-                    self.handle_input_event(pdu).await;
-                }
-
-                rdp::headers::ShareDataPdu::ShutdownRequest => {
-                    return Ok(true);
-                }
-
-                // Client requests the server stop or resume sending display
-                // updates. mstsc sends `desktop_rect: None` on minimize and
-                // `desktop_rect: Some(rect)` on refocus. Without honoring
-                // this, the server keeps streaming high-bitrate EGFX/H.264
-                // frames into a minimized client; on refocus the client
-                // must chew through the accumulated backlog before it can
-                // present the current frame, locking up its input dispatch
-                // for seconds. Flagging the shared `display_suppressed`
-                // lets the display backend skip frame emission while it's
-                // set.
-                rdp::headers::ShareDataPdu::SuppressOutput(pdu) => {
-                    let suppress = pdu.desktop_rect.is_none();
-                    self.display_suppressed.store(suppress, Ordering::Relaxed);
-                    debug!(suppress, "client suppress-output state changed");
-                }
-
-                // Client asks the server to redraw a rectangle — typical on
-                // refocus after a minimize. Clear the suppress flag so the
-                // backend resumes emission and treat this as "client wants
-                // updates again." (The flag would also be cleared by the
-                // `SuppressOutput { Some(rect) }` that usually accompanies
-                // this; clearing here is belt-and-braces against clients
-                // that send only one of the two.)
-                rdp::headers::ShareDataPdu::RefreshRectangle(_) => {
-                    if self.display_suppressed.swap(false, Ordering::Relaxed) {
-                        debug!("client RefreshRectangle cleared suppress-output state");
-                    }
-                }
-
-                rdp::headers::ShareDataPdu::FrameAcknowledge(_) if self.network_autodetect => {}
-
-                unexpected => {
-                    warn!(?unexpected, "Unexpected share data pdu");
-                }
-            },
-
-            unexpected => {
-                warn!(?unexpected, "Unexpected share control");
-            }
-        }
-
-        Ok(false)
-    }
-
-    fn handle_message_channel_data(&mut self, data: SendDataRequest<'_>) -> Option<rdp::autodetect::AutoDetectRequest> {
-        match decode::<rdp::message_channel::ClientMessageChannelPdu>(data.user_data.as_ref()) {
-            Ok(rdp::message_channel::ClientMessageChannelPdu::AutoDetectResponse(pdu)) => {
-                if let Some(ref mut ad) = self.autodetect {
-                    match ad.handle_response(&pdu.response, monotonic_now_ms()) {
-                        AutoDetectOutcome::Rtt(rtt_ms) => {
-                            self.autodetect_rtt.store(rtt_ms, Ordering::Relaxed);
-                            // A matched RTT sample always updates the session-lifetime low in the
-                            // same call (see `handle_response`'s RttResponse arm), so it is available
-                            // unconditionally here, not just on a new low.
-                            let baseline_rtt_ms = ad
-                                .baseline_rtt_ms()
-                                .expect("handle_response just recorded a sample above");
-                            self.autodetect_baseline_rtt.store(baseline_rtt_ms, Ordering::Relaxed);
-                            debug!(
-                                rtt_ms,
-                                baseline_rtt_ms,
-                                seq = pdu.response.sequence_number(),
-                                "RTT measured"
-                            );
-
-                            if self.network_autodetect {
-                                return ad.continuous_network_result();
-                            }
-                        }
-                        AutoDetectOutcome::Bandwidth(Some(bandwidth_kbps)) => {
-                            self.autodetect_bandwidth.store(bandwidth_kbps, Ordering::Relaxed);
-                            self.autodetect_bandwidth_generation.fetch_add(1, Ordering::Release);
-                            // Logging the whole response, not just the computed figure: a
-                            // damage-driven video source makes any single measurement
-                            // window's byte count wildly bimodal (near-idle vs. a real
-                            // frame landing in it), so bandwidth_kbps alone reads as
-                            // noise without the response's time_delta_ms/byte_count
-                            // alongside it to show why.
-                            debug!(bandwidth_kbps, response = ?pdu.response, "Bandwidth measured");
-                        }
-                        AutoDetectOutcome::Bandwidth(None) => {
-                            // The manager just cleared its own figure rather than keep
-                            // reporting a stale one (see `handle_response`'s doc comment);
-                            // mirror that here so the exposed handle does not disagree.
-                            self.autodetect_bandwidth.store(u32::MAX, Ordering::Relaxed);
-                            self.autodetect_bandwidth_generation.fetch_add(1, Ordering::Release);
-                            trace!(
-                                seq = pdu.response.sequence_number(),
-                                "Bandwidth measurement completed without a usable figure"
-                            );
-                        }
-                        AutoDetectOutcome::Unmatched => {
-                            trace!(seq = pdu.response.sequence_number(), "Unmatched auto-detect response");
-                        }
-                    }
-                }
-            }
-            Ok(rdp::message_channel::ClientMessageChannelPdu::MultitransportResponse(pdu)) => {
-                // A failure code is not a decode error: the client is correctly reporting
-                // that the sideband UDP attempt failed, and the session continues on the
-                // main transport either way.
-                debug!(
-                    request_id = pdu.request_id,
-                    success = pdu.is_success(),
-                    hr_response = format!("{:#x}", pdu.hr_response),
-                    "Received Initiate Multitransport Response"
-                );
-                // E_ABORT: the client could not establish the multitransport
-                // connection (MS-RDPBCGR 2.2.15.2), so no UDP handshake is coming.
-                if !pdu.is_success()
-                    && let Some(abort) = self.pending_udp_accept_abort.take()
-                {
-                    abort.abort();
-                    debug!("Client could not establish the UDP multitransport connection, continuing TCP-only");
-                }
-                // A success after finalization, the usual order with mstsc,
-                // completes the condition finalization could not see (see
-                // `udp_migration_allowed`), so EGFX can migrate from here on.
-                if pdu.is_success() && self.soft_sync_negotiated && !self.udp_migration_allowed {
-                    self.udp_migration_allowed = true;
-                    debug!("Multitransport confirmed after finalization, EGFX may migrate to UDP");
-                }
-                #[cfg(feature = "multitransport")]
-                self.mt_on_response(&pdu);
-            }
-            Err(error) => {
-                warn!(error = format!("{error:#}"), "Unhandled MCS message channel PDU");
-            }
-        }
-        None
-    }
-
+    #[expect(clippy::too_many_arguments, reason = "adapter for activation backlog processing")]
     async fn handle_x224(
         &mut self,
+        conn: &mut ConnectionState,
         writer: &mut impl FramedWrite,
         io_channel_id: u16,
         user_channel_id: u16,
@@ -5348,127 +7490,75 @@ impl RdpServer {
         frame: &[u8],
         udp_transport: Option<&multitransport::UdpTransportHandle>,
     ) -> ServerResult<bool> {
-        let message = decode::<X224<mcs::McsMessage<'_>>>(frame).map_err(ServerError::decode)?;
-        match message.0 {
-            mcs::McsMessage::SendDataRequest(data) => {
-                debug!(
-                    initiator_id = data.initiator_id,
-                    channel_id = data.channel_id,
-                    user_data_len = data.user_data.len(),
-                    "McsMessage::SendDataRequest"
-                );
-                if data.channel_id == io_channel_id {
-                    return self.handle_io_channel_data(data).await;
-                }
-
-                if message_channel_id == Some(data.channel_id) {
-                    let channel = data.channel_id;
-                    if let Some(result) = self.handle_message_channel_data(data) {
-                        let bytes = encode_autodetect_request(result, channel, user_channel_id)?;
-                        writer
-                            .write_all(&bytes)
-                            .await
-                            .map_err(|e| ServerError::io("write network characteristics", e))?;
-                    }
-                    #[cfg(feature = "multitransport")]
-                    self.mt_send_owed_soft_sync(writer, user_channel_id).await?;
-                    return Ok(false);
-                }
-
-                if let Some(svc) = self.static_channels.get_by_channel_id_mut(data.channel_id) {
-                    let response_pdus = svc
-                        .process(&data.user_data)
-                        .map_err_kind("svc process", ServerErrorKind::Pdu)?;
-                    if self.get_channel_id_by_type::<dvc::DrdynvcServer>() == Some(data.channel_id) {
-                        self.write_drdynvc_output(
-                            response_pdus,
-                            writer,
-                            data.channel_id,
-                            user_channel_id,
-                            udp_transport,
-                        )
-                        .await?;
-                        self.replay_early_tunnel_payloads(writer, user_channel_id, udp_transport)
-                            .await?;
-                    } else {
-                        let response = server_encode_svc_messages(response_pdus, data.channel_id, user_channel_id)
-                            .map_err(ServerError::encode)?;
-                        writer
-                            .write_all(&response)
-                            .await
-                            .map_err(|e| ServerError::io("write svc response", e))?;
-                    }
-                } else {
-                    warn!(channel_id = data.channel_id, "Unexpected channel received: ID",);
-                }
-            }
-
-            mcs::McsMessage::DisconnectProviderUltimatum(disconnect) => {
-                if disconnect.reason == mcs::DisconnectReason::UserRequested {
-                    return Ok(true);
-                }
-            }
-
-            _ => {
-                warn!(name = ironrdp_core::name(&message), "Unexpected mcs message");
-            }
-        }
-
-        Ok(false)
+        let context = PduContext {
+            io_channel_id,
+            user_channel_id,
+            message_channel_id,
+            udp_available: udp_transport.is_some(),
+            now_ms: monotonic_now_ms(),
+        };
+        let outputs = conn.dispatch_pdu(&context, Action::X224, frame)?;
+        self.execute_connection_outputs(conn, writer, udp_transport, outputs)
+            .await
     }
 
-    async fn handle_input_event(&mut self, input: InputEventPdu) {
-        for event in input.0 {
-            let mut handler = self.handler.lock().await;
-            match event {
-                ironrdp_pdu::input::InputEvent::ScanCode(key) => {
-                    handler.keyboard((key.key_code, key.flags).into());
+    async fn execute_connection_outputs(
+        &mut self,
+        conn: &mut ConnectionState,
+        writer: &mut impl FramedWrite,
+        udp_transport: Option<&multitransport::UdpTransportHandle>,
+        outputs: Vec<ConnectionOutput>,
+    ) -> ServerResult<bool> {
+        for output in outputs {
+            match output {
+                ConnectionOutput::ResponseFrame(frame) => writer
+                    .write_all(&frame)
+                    .await
+                    .map_err(|e| ServerError::io("write protocol response", e))?,
+                ConnectionOutput::TunnelData { sub_headers, data } => {
+                    let transport =
+                        udp_transport.ok_or_else(|| ServerError::reason("UDP output", "transport unavailable"))?;
+                    transport
+                        .send_message(ironrdp_rdpeudp_tokio::TunnelMessage { sub_headers, data })
+                        .await;
                 }
-
-                ironrdp_pdu::input::InputEvent::Unicode(key) => {
-                    handler.keyboard((key.unicode_code, key.flags).into());
+                ConnectionOutput::MultitransportFailed => {
+                    if let Some(abort) = conn.pending_udp_accept_abort.take() {
+                        abort.abort();
+                    }
                 }
-
-                ironrdp_pdu::input::InputEvent::Sync(sync) => {
-                    handler.keyboard(sync.flags.into());
+                ConnectionOutput::Keyboard(event) => {
+                    self.handler.lock().await.keyboard(event);
                 }
-
-                ironrdp_pdu::input::InputEvent::Mouse(mouse) => {
-                    handler.mouse(mouse.into());
-                }
-
-                ironrdp_pdu::input::InputEvent::MouseX(mouse) => {
-                    handler.mouse(mouse.into());
-                }
-
-                ironrdp_pdu::input::InputEvent::MouseRel(mouse) => {
-                    handler.mouse(mouse.into());
-                }
-
-                ironrdp_pdu::input::InputEvent::Unused(_) => {}
+                ConnectionOutput::Mouse(event) => self.handler.lock().await.mouse(event),
+                ConnectionOutput::AdvancedInputOpened => self.handler.lock().await.advanced_input_opened(),
+                ConnectionOutput::DisplayLayout(layout) => self.display.lock().await.request_layout(layout),
+                ConnectionOutput::Disconnect => return Ok(true),
             }
         }
+        Ok(false)
     }
 
     async fn accept_finalize<S>(
         &mut self,
+        local_addr: Option<SocketAddr>,
         mut framed: TokioFramed<S>,
         mut acceptor: Acceptor,
     ) -> ServerResult<TokioFramed<S>>
     where
         S: AsyncRead + AsyncWrite + Sync + Send + Unpin,
     {
-        // Per-connection: set again once this connection's finalization knows
-        // its own negotiated flags and response.
-        self.soft_sync_negotiated = false;
-        self.udp_migration_allowed = false;
-        self.egfx_on_udp = false;
-        self.early_tunnel_payloads.clear();
-
+        let mut conn = self.attach_channels(&mut acceptor).await;
+        if conn.autodetect.is_some() {
+            acceptor.enable_network_detection_replies();
+        }
+        // (macrdp 12)
+        #[cfg(feature = "multitransport")]
+        self.mt_begin_connection(&mut conn);
         let udp_bind_addr = self
             .opts
             .udp_bind_addr
-            .map(|bind| multitransport::sideband_bind_addr(bind, self.connection_local_addr));
+            .map(|bind| multitransport::sideband_bind_addr(bind, local_addr));
         let tls_config = self
             .opts
             .security
@@ -5477,26 +7567,17 @@ impl RdpServer {
         // Persists across a Deactivation-Reactivation pass of this loop: The
         // sideband transport, once established, is not torn down or
         // re-bootstrapped for a resize (see the acceptor's own doc comment
-        // on `MultitransportBootstrapping` regarding reactivation). Shared
-        // with `client_loop`, which populates it once `pending_udp_accept`
+        // on `MultitransportBootstrapping` regarding reactivation).
+        // Borrowed by `client_loop`, which populates it once `pending_udp_accept`
         // (below) resolves.
-        let udp_transport: Rc<RefCell<Option<multitransport::UdpTransportHandle>>> = Rc::new(RefCell::new(None));
-        // Set once, by the handler below, the first time the acceptor
-        // actually sends a request. Taken (not cloned) when handed to
-        // `client_loop`, which awaits it in its own select loop: The full
-        // RDPEUDP2 + TLS + RDPEMT handshake this drives can take up to
-        // `multitransport::UDP_ACCEPT_TIMEOUT`, and the handler below runs
-        // synchronously as part of finalize, so establishing it must never
-        // block the RDP handshake finalize itself is driving.
+        let mut udp_transport = None;
+        // Set once, by the handler below, the first time the acceptor actually sends a request.
+        // Lent to `client_loop`, which awaits it in its own select loop and clears it once it resolves.
+        // An unfinished one stays here across a Deactivation-Reactivation pass, which does not send the request again.
+        // The full RDPEUDP2 + TLS + RDPEMT handshake this drives can take up to `multitransport::UDP_ACCEPT_TIMEOUT`,
+        // and the handler below runs synchronously as part of finalize, so establishing it must never block the RDP
+        // handshake finalize itself is driving.
         let mut pending_udp_accept: Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>> = None;
-
-        let mut measure_login = self.network_autodetect;
-        if measure_login {
-            self.autodetect = Some(AutoDetectManager::new());
-            self.autodetect_rtt.store(u32::MAX, Ordering::Relaxed);
-            self.autodetect_baseline_rtt.store(u32::MAX, Ordering::Relaxed);
-            self.autodetect_bandwidth.store(u32::MAX, Ordering::Relaxed);
-        }
         loop {
             // Bounded: see `FINALIZE_TIMEOUT`. The bound belongs on THIS call
             // and not on `accept_finalize` itself or its callers — the loop
@@ -5512,45 +7593,30 @@ impl RdpServer {
             // called, see `PendingConnection::new`), so the handler below
             // simply never runs and this is exactly `accept_finalize`'s own
             // behavior.
-            let finalize = async {
-                if core::mem::take(&mut measure_login)
-                    && let Some((user, channel)) =
-                        ironrdp_acceptor::accept_begin_network_detection(&mut framed, &mut acceptor).await?
-                {
-                    let ad = self.autodetect.as_mut().expect("enabled during setup");
-                    let received_bandwidth = ad
-                        .measure_connect_time(&mut framed, user, channel)
-                        .await
-                        .map_err(|e| ironrdp_connector::custom_err!("connect-time network detection", e))?;
-                    if let Some(rtt) = ad.snapshot() {
-                        self.autodetect_rtt.store(rtt.avg_ms, Ordering::Relaxed);
-                        self.autodetect_baseline_rtt.store(rtt.min_ms, Ordering::Relaxed);
-                    }
-                    if received_bandwidth {
-                        self.autodetect_bandwidth
-                            .store(ad.bandwidth_kbps().unwrap_or(u32::MAX), Ordering::Relaxed);
-                        self.autodetect_bandwidth_generation.fetch_add(1, Ordering::Release);
-                    }
-                }
-                ironrdp_acceptor::accept_finalize_with_multitransport(
-                    framed,
-                    &mut acceptor,
-                    async |request, _soft_sync| {
-                        // Defensive only: reached only if the acceptor sent a
-                        // request despite one of these being unset, which
-                        // `PendingConnection::new`'s gate should prevent.
-                        let (Some(udp_bind_addr), Some(tls_config)) = (udp_bind_addr, tls_config.clone()) else {
-                            return;
-                        };
-                        // Spawned rather than awaited inline: See the comment on
-                        // `pending_udp_accept`'s declaration above.
-                        pending_udp_accept = Some(task::spawn(async move {
-                            multitransport::accept(udp_bind_addr, tls_config, &request).await
-                        }));
-                    },
-                )
-                .await
-            };
+            // (macrdp 35) `_with_hooks`: the connect-time auto-detect runs
+            // inside this future, so FINALIZE_TIMEOUT bounds it too. It only
+            // runs when auto-detect is enabled and the client opened the window.
+            let autodetect = &mut conn.autodetect;
+            let finalize = ironrdp_acceptor::accept_finalize_with_hooks(
+                framed,
+                &mut acceptor,
+                self,
+                async |request, _soft_sync| {
+                    // Defensive only: reached only if the acceptor sent a
+                    // request despite one of these being unset, which
+                    // `PendingConnection::new`'s gate should prevent.
+                    let (Some(udp_bind_addr), Some(tls_config)) = (udp_bind_addr, tls_config.clone()) else {
+                        return;
+                    };
+                    // Spawned rather than awaited inline: See the comment on
+                    // `pending_udp_accept`'s declaration above.
+                    pending_udp_accept = Some(task::spawn(async move {
+                        multitransport::accept(udp_bind_addr, tls_config, &request).await
+                    }));
+                },
+                // (macrdp 35)
+                async |framed, window| macrdp::connect_time_autodetect_hook(framed, window, autodetect.as_mut()).await,
+            );
             let (new_framed, result) = match tokio::time::timeout(FINALIZE_TIMEOUT, finalize).await {
                 Ok(res) => res.map_err_kind("failed to accept client during finalize", ServerErrorKind::Connector)?,
                 Err(_) => {
@@ -5565,34 +7631,45 @@ impl RdpServer {
                 }
             };
 
+            // (macrdp 12)
             #[cfg(feature = "multitransport")]
-            self.mt_on_finalized(&acceptor, result.reactivation);
+            conn.mt_on_finalized(&acceptor, result.reactivation);
 
-            let mut surface_flags = result
-                .capabilities
-                .iter()
-                .rev()
-                .find_map(|cap| match cap {
-                    CapabilitySet::SurfaceCommands(surface) => Some(surface.flags),
-                    _ => None,
-                })
-                .unwrap_or_else(CmdFlags::empty);
-            if !self.network_autodetect {
-                surface_flags.remove(CmdFlags::FRAME_MARKER);
-            }
+            let previous_markers = self.autodetect_enabled
+                && result
+                    .capabilities
+                    .iter()
+                    .rev()
+                    .find_map(|cap| match cap {
+                        CapabilitySet::SurfaceCommands(surface) => Some(surface.flags),
+                        _ => None,
+                    })
+                    .is_some_and(|flags| flags.contains(CmdFlags::SET_SURFACE_BITS | CmdFlags::FRAME_MARKER));
             let (mut reader, mut writer) = split_tokio_framed(new_framed);
 
-            match self
+            let state = self
                 .client_accepted(
+                    &mut conn,
                     &mut reader,
                     &mut writer,
-                    result,
-                    surface_flags,
-                    Rc::clone(&udp_transport),
-                    pending_udp_accept.take(),
+                    (result, &mut acceptor),
+                    &mut udp_transport,
+                    &mut pending_udp_accept,
                 )
-                .await?
-            {
+                .await;
+            let state = match state {
+                Ok(state) => state,
+                Err(error) => {
+                    // The server may have sent a last PDU before the error, such as the Set Error Info PDU of a
+                    // refusal or of a display error.
+                    // Close as on a normal disconnect, and wait for the client to close its side.
+                    // A client that has already gone ends the wait at once.
+                    let (inner, _) = unsplit_tokio_framed(reader, writer).into_inner();
+                    close_after_last_pdu(inner, self.error_close_timeout).await;
+                    return Err(error);
+                }
+            };
+            match state {
                 RunState::Continue => {
                     unreachable!();
                 }
@@ -5603,17 +7680,34 @@ impl RdpServer {
                     // various state issues during client resize.
                     acceptor = Acceptor::new_deactivation_reactivation(
                         acceptor,
-                        core::mem::take(&mut self.static_channels),
+                        core::mem::take(&mut conn.static_channels),
                         desktop_size,
                     )
                     .map_err_kind("deactivation-reactivation acceptor", ServerErrorKind::Connector)?;
-                    if surface_flags.contains(CmdFlags::SET_SURFACE_BITS | CmdFlags::FRAME_MARKER) {
+                    if previous_markers {
                         acceptor.allow_previous_frame_acks();
+                    }
+                    // (macrdp 36) The layout the display now serves, which the
+                    // client may have changed mid-session.
+                    if self.opts.honor_client_monitor_layout {
+                        let layout = self.display.lock().await.monitor_layout().await;
+                        acceptor.set_monitor_layout(layout);
                     }
                     framed = unsplit_tokio_framed(reader, writer);
                     continue;
                 }
                 RunState::Disconnect => {
+                    let final_framed = unsplit_tokio_framed(reader, writer);
+                    return Ok(final_framed);
+                }
+                RunState::Redirected => {
+                    // The client terminates the connection once it has processed the Server Redirection PDU
+                    // (MS-RDPBCGR 3.2.5.13.1). Closing it first can fail a write the client has in flight before it
+                    // reads the PDU, so whatever it still sends is discarded until it disconnects.
+                    let _ = Box::pin(tokio::time::timeout(REDIRECTION_CLOSE_TIMEOUT, async {
+                        while reader.read_pdu().await.is_ok() {}
+                    }))
+                    .await;
                     let final_framed = unsplit_tokio_framed(reader, writer);
                     return Ok(final_framed);
                 }
@@ -5623,7 +7717,32 @@ impl RdpServer {
 
     pub fn set_credentials(&mut self, creds: Option<Credentials>) {
         debug!(?creds, "Changing credentials");
-        self.creds = creds
+        self.creds = creds.map(|creds| vec![creds]);
+    }
+
+    /// Accept any of `creds` from the next connection on; a running session is not affected.
+    ///
+    /// CredSSP checks the client's password against the entry with its user name.
+    /// ClientInfo credentials must match one of the entries.
+    /// Give each user name one entry: with several, CredSSP checks only the first, while a ClientInfo logon matches
+    /// any of them.
+    /// An empty list accepts no one.
+    ///
+    /// A [`CredentialValidator`] runs after this check, not instead of it.
+    /// To leave ClientInfo logons to the validator alone, use [`Self::set_credentials`] with `None`.
+    /// With `CredsspBackend::Windows`, the operating system checks CredSSP logons and the list applies to
+    /// ClientInfo logons only.
+    pub fn set_credential_list(&mut self, creds: Vec<Credentials>) {
+        debug!(count = creds.len(), "Changing credentials");
+        self.creds = Some(creds);
+    }
+
+    /// Selects the CredSSP authentication provider for subsequent connections.
+    ///
+    /// Defaults to [`CredsspBackend::Rust`].
+    /// This does not change transport security or replace the credential validator.
+    pub fn set_credssp_backend(&mut self, backend: CredsspBackend) {
+        self.credssp_backend = backend;
     }
 
     /// Tell the server which local address the next client reached, for
@@ -5643,6 +7762,62 @@ impl RdpServer {
     pub fn set_connection_local_addr(&mut self, addr: Option<SocketAddr>) {
         self.connection_local_addr = addr;
     }
+
+    #[cfg(feature = "__test")]
+    #[doc(hidden)]
+    pub fn connection_local_addr_for_test(&self) -> Option<SocketAddr> {
+        self.connection_local_addr
+    }
+
+    /// Sets how long the server waits for the client to close a connection, after an error and at the end of a session
+    /// alike.
+    #[cfg(feature = "__test")]
+    #[doc(hidden)]
+    pub fn set_close_timeout_for_test(&mut self, timeout: Duration) {
+        self.error_close_timeout = timeout;
+        self.close_timeout = timeout;
+    }
+}
+
+fn validate_bound_display_size(negotiated_size: DesktopSize, bound_size: DesktopSize) -> Result<(), ConnectorError> {
+    if bound_size == negotiated_size {
+        Ok(())
+    } else {
+        Err(ConnectorError::reason(
+            "bound display dimensions differ from negotiated dimensions",
+            format!("negotiated {negotiated_size:?}, bound {bound_size:?}"),
+        ))
+    }
+}
+
+async fn resolve_authenticated_credentials(
+    credential_validator: Option<Arc<dyn CredentialValidator>>,
+    received_credentials: Option<&ReceivedCredentials>,
+) -> ServerResult<Option<&Credentials>> {
+    if let Some(received) = received_credentials {
+        let creds = &received.credentials;
+        if let Some(validator) = credential_validator {
+            match validator.validate_received(creds, received.origin).await {
+                Ok(CredentialDecision::Accept) => {
+                    debug!("Credential validation accepted");
+                    Ok(Some(creds))
+                }
+                Ok(CredentialDecision::Reject) => {
+                    warn!("Credential validation rejected");
+                    Err(ServerError::reason("credential validation", "rejected by validator"))
+                }
+                Err(e) => {
+                    error!(error = %e, "Credential validator backend error");
+                    Err(ServerError::custom("credential validation", e))
+                }
+            }
+        } else {
+            Ok(Some(creds))
+        }
+    } else {
+        debug!("Skipping credential validation (no credentials in AcceptorResult)");
+        Ok(None)
+    }
 }
 
 /// Encode a server-initiated Auto-Detect Request PDU for the MCS message channel.
@@ -5650,7 +7825,7 @@ impl RdpServer {
 /// The request is framed by a Basic Security Header (SEC_AUTODETECT_REQ) per
 /// [MS-RDPBCGR] 2.2.14.3 and carried in an MCS Send Data Indication on the
 /// negotiated message channel, not as a Share Data PDU on the I/O channel.
-pub(crate) fn encode_autodetect_request(
+fn encode_autodetect_request(
     request: rdp::autodetect::AutoDetectRequest,
     message_channel_id: u16,
     user_channel_id: u16,
@@ -5665,6 +7840,78 @@ pub(crate) fn encode_autodetect_request(
         user_data,
     };
     encode_vec(&X224(mcs_pdu)).map_err(ServerError::encode)
+}
+
+/// headerLength and headerTypeId, common to every auto-detect structure
+/// ([MS-RDPBCGR] 2.2.14.1).
+#[cfg(feature = "egfx")]
+const AUTODETECT_HEADER_SIZE: usize = 1 /* headerLength */ + 1 /* headerTypeId */;
+
+/// Whether a client's Info Packet flags let its audio be redirected to it, per MS-RDPBCGR [2.2.1.11.1.1] Info Packet
+/// (TS_INFO_PACKET): not under INFO_NOAUDIOPLAYBACK, where audio redirection MUST NOT take place, and not under
+/// INFO_REMOTECONSOLEAUDIO, which asks for the audio to be played on the server.
+///
+/// [2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+fn audio_redirection_wanted(flags: rdp::client_info::ClientInfoFlags) -> bool {
+    !flags.intersects(
+        rdp::client_info::ClientInfoFlags::NO_AUDIO_PLAYBACK | rdp::client_info::ClientInfoFlags::REMOTE_CONSOLE_AUDIO,
+    )
+}
+
+/// Carries an auto-detect request as an RDP_TUNNEL_SUBHEADER ([MS-RDPBCGR] 1.3.9, [MS-RDPEMT] 2.2.1.1.1).
+///
+/// The sub-header is the request itself, with none of the security header
+/// [`encode_autodetect_request`] frames it with on the message channel: Its
+/// SubHeaderLength and SubHeaderType are the request's headerLength and
+/// headerTypeId, so SubHeaderData starts at the sequence number.
+#[cfg(feature = "egfx")]
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+fn autodetect_sub_header(
+    request: &rdp::autodetect::AutoDetectRequest,
+) -> ServerResult<ironrdp_rdpemt::TunnelSubHeader> {
+    let mut data = encode_vec(request).map_err(ServerError::encode)?;
+    // Every auto-detect request starts with the two header bytes the
+    // sub-header supplies itself.
+    data.drain(..AUTODETECT_HEADER_SIZE);
+    Ok(ironrdp_rdpemt::TunnelSubHeader {
+        sub_header_type: ironrdp_rdpemt::SubHeaderType::AutoDetectRequest,
+        data,
+    })
+}
+
+/// Reads the client's auto-detect response out of a tunnel sub-header
+/// ([MS-RDPBCGR] 1.3.9), or `None` when the sub-header is not one or does not
+/// decode.
+///
+/// A sub-header the client should not send, or a malformed one, is logged and
+/// dropped rather than treated as an error: nothing about the primary TCP
+/// session depends on the sideband transport's correctness.
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+fn autodetect_response_from_sub_header(
+    sub_header: &ironrdp_rdpemt::TunnelSubHeader,
+) -> Option<rdp::autodetect::AutoDetectResponse> {
+    if sub_header.sub_header_type != ironrdp_rdpemt::SubHeaderType::AutoDetectResponse {
+        trace!(sub_header_type = ?sub_header.sub_header_type, "Ignoring a UDP tunnel sub-header the client does not send");
+        return None;
+    }
+    // The sub-header's own two bytes are the response's headerLength and
+    // headerTypeId ([MS-RDPEMT] 2.2.1.1.1), so the response is decoded from
+    // the whole sub-header, not from its data alone.
+    let bytes = match encode_vec(sub_header) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            warn!(%error, "Failed to re-encode a UDP tunnel sub-header, dropping it");
+            return None;
+        }
+    };
+    match decode::<rdp::autodetect::AutoDetectResponse>(&bytes) {
+        Ok(response) => Some(response),
+        Err(error) => {
+            warn!(%error, "Failed to decode an auto-detect response from the UDP tunnel, dropping it");
+            None
+        }
+    }
 }
 
 /// Encode a server-initiated Heartbeat PDU for the MCS message channel.
@@ -5731,6 +7978,109 @@ fn encode_share_data_pdu(
     encode_vec(&X224(mcs_pdu)).map_err(ServerError::encode)
 }
 
+/// Tells the client why the session ends: sends `error_info` in a Set Error Info PDU ([MS-RDPBCGR 2.2.5.1.1]),
+/// best-effort. A client that did not set RNS_UD_CS_SUPPORT_ERRINFO_PDU is not sent the PDU ([MS-RDPBCGR 3.3.5.7.1]).
+/// `reason` names the reason in the logs.
+///
+/// [MS-RDPBCGR 2.2.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a21a1bd9-2303-49c1-90ec-3932435c248c
+/// [MS-RDPBCGR 3.3.5.7.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/e895ef8f-829a-4166-ad29-7d64d200c136
+async fn send_error_info(
+    conn: &ConnectionState,
+    writer: &mut impl FramedWrite,
+    io_channel_id: u16,
+    user_channel_id: u16,
+    error_info: ErrorInfo,
+    reason: &str,
+) {
+    match conn.encode_error_info(io_channel_id, user_channel_id, error_info) {
+        Ok(None) => {
+            debug!(
+                reason,
+                "Client did not opt into Set Error Info PDUs; disconnecting without the reason"
+            );
+        }
+        Ok(Some(bytes)) => {
+            if let Err(error) = writer.write_all(&bytes).await {
+                debug!(%error, reason, "Could not send the reason; disconnecting anyway");
+            }
+        }
+        Err(error) => {
+            warn!(%error, reason, "Could not encode the reason; disconnecting anyway");
+        }
+    }
+}
+
+/// Ends a server-initiated disconnection as [MS-RDPBCGR 1.3.1.4.3] describes, best-effort: `error_info` in a Set Error
+/// Info PDU for a client that opted into it (see [`send_error_info`]), then the MCS Disconnect Provider Ultimatum.
+/// `reason` names the reason in the logs.
+///
+/// [MS-RDPBCGR 1.3.1.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/43ad66ef-67ac-4034-ad70-8fda54eb5115
+async fn send_reason_and_ultimatum(
+    conn: &ConnectionState,
+    writer: &mut impl FramedWrite,
+    io_channel_id: u16,
+    user_channel_id: u16,
+    error_info: ErrorInfo,
+    reason: &str,
+) {
+    send_error_info(conn, writer, io_channel_id, user_channel_id, error_info, reason).await;
+    send_disconnect_ultimatum(writer).await;
+}
+
+/// Sends an MCS Disconnect Provider Ultimatum with reason rn-provider-initiated, as [MS-RDPBCGR 3.1.5.1.1] Sending of
+/// MCS Disconnect Provider Ultimatum PDU requires for an administrator-initiated disconnection, best-effort.
+///
+/// It tells a client that gets no Set Error Info PDU that the server ended the session on purpose.
+/// FreeRDP takes a connection that closes without it for a network failure and reconnects.
+///
+/// [MS-RDPBCGR 3.1.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/3efcb3f7-8fa5-488b-8388-bf4d32004b8c
+async fn send_disconnect_ultimatum(writer: &mut impl FramedWrite) {
+    let ultimatum = mcs::DisconnectProviderUltimatum::from_reason(mcs::DisconnectReason::ProviderInitiated);
+    match encode_vec(&X224(mcs::McsMessage::DisconnectProviderUltimatum(ultimatum))) {
+        Ok(bytes) => {
+            if let Err(error) = writer.write_all(&bytes).await {
+                debug!(%error, "Could not send the Disconnect Provider Ultimatum; disconnecting anyway");
+            }
+        }
+        Err(error) => {
+            warn!(%error, "Could not encode the Disconnect Provider Ultimatum; disconnecting anyway");
+        }
+    }
+}
+
+/// Closes a connection that the server ends, so that the client can still read the last PDUs sent on it.
+///
+/// It shuts the stream down, then reads and discards what the client still sends until the client closes its side or
+/// `timeout` passes.
+/// A socket closed while the client is still sending answers that data with a reset, and the client's next write
+/// fails.
+/// FreeRDP takes the failed write for a lost connection, so it never processes the PDUs already waiting to be read, and
+/// it reconnects.
+async fn close_after_last_pdu<S>(mut stream: S, timeout: Duration)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncReadExt as _;
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    match tokio::time::timeout_at(deadline, stream.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            debug!(%error, "Shutdown before closing the connection failed");
+            return;
+        }
+        Err(_) => {
+            debug!("Shutdown before closing the connection timed out");
+            return;
+        }
+    }
+    let mut discarded = [0u8; 1024];
+    let drain = async { while matches!(stream.read(&mut discarded).await, Ok(1..)) {} };
+    if tokio::time::timeout_at(deadline, drain).await.is_err() {
+        debug!("The client did not close the connection in time");
+    }
+}
+
 async fn deactivate_all(io_channel_id: u16, user_channel_id: u16, writer: &mut impl FramedWrite) -> ServerResult<()> {
     let pdu = ShareControlPdu::ServerDeactivateAll(ServerDeactivateAll);
     let pdu = rdp::headers::ShareControlHeader {
@@ -5752,93 +8102,6 @@ async fn deactivate_all(io_channel_id: u16, user_channel_id: u16, writer: &mut i
     Ok(())
 }
 
-/// (macrdp divergence 4) Reorder one drained event batch into three tiers, CLIPRDR,
-/// then EGFX video and everything else, then RDPDR, since all of them share the one
-/// socket writer.
-///
-/// - CLIPRDR first: with H.264 on, a small FileContentsResponse otherwise queues
-///   behind dozens of large video frames every batch, throttling a Mac-to-Windows
-///   file copy to a crawl and freezing Explorer's synchronous paste read.
-/// - RDPDR last: a large drive write (copying TO the redirected drive) otherwise
-///   holds the writer ahead of the video frames in the same batch and stutters video.
-///
-/// Stable within each tier, so H.264 frames keep their order for the inter-frame
-/// chain. CLIPRDR and RDPDR ride their own channels, so reordering them against EGFX
-/// breaks no on-wire ordering. Audio isn't affected: it ships per wave from its own
-/// task (`dispatch_audio`), keeping its natural cadence.
-#[cfg(feature = "egfx")]
-fn prioritize_batch(events: &mut [ServerEvent]) {
-    fn tier(event: &ServerEvent) -> u8 {
-        match event {
-            ServerEvent::Clipboard(_) | ServerEvent::SessionClipboard { .. } => 0,
-            ServerEvent::Rdpdr(_) | ServerEvent::RdpdrDrive(_) => 2,
-            _ => 1,
-        }
-    }
-    let has_egfx = events.iter().any(|e| matches!(e, ServerEvent::Egfx(_)));
-    if has_egfx && events.iter().any(|e| tier(e) != 1) {
-        // `sort_by_key` is stable.
-        events.sort_by_key(tier);
-    }
-}
-
-/// (macrdp divergences 2/3/8) The audio-lag model of `client_loop`'s `dispatch_audio`.
-///
-/// Tracks the client's projected playback buffer as audio shipped minus wall time
-/// elapsed since the first wave. A wave that would push it past [`Self::MAX_LAG_MS`]
-/// is dropped (the oldest go first, since waves arrive in order), so slow drift from
-/// many small client pauses is caught, not just one big stall. When the writer stalls
-/// (mstsc freezing the socket during a window resize blocks the shared writer), wall
-/// time outruns shipped audio; past [`Self::RESYNC_DEFICIT_MS`] the model resyncs to
-/// live instead of reading the gap as a starving client and shipping the whole stale
-/// backlog late.
-#[derive(Default)]
-struct AudioLagModel {
-    shipped_ms: f64,
-    clock_start: Option<Instant>,
-}
-
-impl AudioLagModel {
-    const MAX_LAG_MS: f64 = 200.0;
-    const RESYNC_DEFICIT_MS: f64 = 300.0;
-    /// 16-bit stereo PCM at 44.1 kHz: 4 bytes/frame × 44 100 = 176.4 bytes per ms.
-    const PCM_BYTES_PER_MS: f64 = 176.4;
-
-    /// A wave's playback time. A compressed codec (AAC) passes its own duration: its
-    /// byte length bears no fixed relation to playback time (a ~120-byte AU is ~23 ms).
-    #[expect(clippy::cast_precision_loss, reason = "a wave is far below 2^52 bytes")]
-    fn wave_ms(len: usize, duration_ms: Option<f64>) -> f64 {
-        duration_ms.unwrap_or_else(|| len as f64 / Self::PCM_BYTES_PER_MS)
-    }
-
-    /// Whether to ship a wave of `wave_ms` at `now`.
-    fn admit(&mut self, now: Instant, wave_ms: f64) -> bool {
-        let start = *self.clock_start.get_or_insert(now);
-        let elapsed_ms = (now - start).as_secs_f64() * 1000.0;
-        let deficit_ms = elapsed_ms - self.shipped_ms;
-        if deficit_ms > Self::RESYNC_DEFICIT_MS {
-            debug!(target: "audio_backlog", deficit_ms, "writer stalled; resyncing audio clock to live");
-            self.shipped_ms = elapsed_ms;
-        }
-        let projected_buffer_ms = self.shipped_ms + wave_ms - elapsed_ms;
-        if projected_buffer_ms > Self::MAX_LAG_MS {
-            debug!(
-                target: "audio_backlog",
-                projected_buffer_ms,
-                wave_ms,
-                "dropping wave (projected buffer over MAX_LAG_MS)"
-            );
-            return false;
-        }
-        true
-    }
-
-    /// Record that an admitted wave was shipped.
-    fn shipped(&mut self, wave_ms: f64) {
-        self.shipped_ms += wave_ms;
-    }
-}
-
 /// The [`ConnectionHandler`] shared between `run`'s live connection and a
 /// [`ConnectionPolicy::Preempt`] candidate.
 type SharedConnectionHandler = Rc<RefCell<Box<dyn ConnectionHandler>>>;
@@ -5857,110 +8120,473 @@ fn with_connection_handler<R>(
     handler.map(|h| f(h.borrow_mut().as_mut()))
 }
 
-/// Send a `ServerSetErrorInfoPdu(ServerDeniedConnection)` to the client, then return.
+/// Refuses the client: The access-denied Set Error Info PDU for a client that opted into it ([MS-RDPBCGR 3.3.5.7.1.1]
+/// User Authorization Failures), then the MCS Disconnect Provider Ultimatum, as for a server-side disconnection
+/// ([MS-RDPBCGR 1.3.1.4.3] Administrator-Initiated on Server).
 ///
-/// Used to deny a connection after credential validation rejects it, mirroring the
-/// acceptor's exact-match denial so both paths refuse the same spec-defined way.
-async fn send_access_denied(
-    io_channel_id: u16,
-    user_channel_id: u16,
-    writer: &mut impl FramedWrite,
-) -> ServerResult<()> {
-    let info = ServerSetErrorInfoPdu(ErrorInfo::ProtocolIndependentCode(
-        ProtocolIndependentCode::ServerDeniedConnection,
-    ));
-    let user_data = encode_vec(&info).map_err(ServerError::encode)?.into();
-    let pdu = SendDataIndication {
-        initiator_id: user_channel_id,
-        channel_id: io_channel_id,
-        user_data,
-    };
-    let msg = encode_vec(&X224(pdu)).map_err(ServerError::encode)?;
-    writer
-        .write_all(&msg)
-        .await
-        .map_err(|e| ServerError::io("write access_denied", e))?;
+/// A client without error-info support gets only the ultimatum, which tells it that the server ended the connection on
+/// purpose.
+/// FreeRDP takes a connection that closes without it for a network failure and reconnects into the same refusal.
+///
+/// [MS-RDPBCGR 3.3.5.7.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/26043070-85f8-4ee8-8721-d7f013c755ca
+/// [MS-RDPBCGR 1.3.1.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/43ad66ef-67ac-4034-ad70-8fda54eb5115
+async fn send_access_denied(acceptor: &Acceptor, writer: &mut impl FramedWrite) -> ServerResult<()> {
+    let mut buf = WriteBuf::new();
+    let written = acceptor
+        .encode_access_denied(&mut buf)
+        .map_err_kind("encode access denied", ServerErrorKind::Connector)?;
+    if written != 0 {
+        writer
+            .write_all(&buf[..written])
+            .await
+            .map_err(|e| ServerError::io("write access denied", e))?;
+    }
+    send_disconnect_ultimatum(writer).await;
     Ok(())
 }
 
-struct SharedWriter<'w, W: FramedWrite> {
-    writer: Rc<Mutex<&'w mut W>>,
-    /// Count of successful `write_all` calls across all clones. The heartbeat
-    /// loop compares it across ticks to honor 2.2.16.1's idle-only SHOULD: a
-    /// changed count means ordinary traffic already served as the liveness
-    /// signal for that interval.
-    writes: Arc<AtomicU64>,
+/// Bytes of replies to client PDUs that may wait in the [`OutboundQueue`].
+/// Above it the client loop reads no more client PDUs until the queue drains
+/// below it, so a client that sends requests and does not read cannot grow
+/// the queue without limit.
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+const MAX_QUEUED_REPLY_BYTES: usize = 1024 * 1024;
+
+/// Outbound PDUs of one client loop, in the order they were queued.
+#[derive(Default)]
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+struct OutboundQueue {
+    pending: RefCell<VecDeque<QueuedPdu>>,
+    /// Bytes queued and not yet fully written.
+    ///
+    /// INVARIANT: Equals the sum of the lengths of the PDUs in `pending` and of the PDU being written, so
+    /// `write_queued` can subtract a PDU's length once it is done with it.
+    queued_bytes: core::cell::Cell<usize>,
+    /// The part of `queued_bytes` that replies to client PDUs.
+    ///
+    /// INVARIANT: As for `queued_bytes`, counting only the PDUs whose `reply` is set.
+    queued_reply_bytes: core::cell::Cell<usize>,
+    /// Write what is queued, then stop.
+    finishing: core::cell::Cell<bool>,
+    /// The writer stopped (write error, or finished).
+    closed: core::cell::Cell<bool>,
+    pushed: tokio::sync::Notify,
+    /// A PDU was written.
+    written: tokio::sync::Notify,
+    /// Count of PDUs written to the transport.
+    /// The heartbeat loop compares it across ticks to honor the idle-only SHOULD of MS-RDPBCGR 2.2.16.1,
+    /// ["Server Heartbeat PDU"]: a changed count means ordinary traffic already served as the liveness signal.
+    ///
+    /// ["Server Heartbeat PDU"]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/86db1222-6b5c-4001-9923-6b292e1ccb47
+    writes: core::cell::Cell<u64>,
 }
 
-impl<W: FramedWrite> Clone for SharedWriter<'_, W> {
-    fn clone(&self) -> Self {
-        Self {
-            writer: Rc::clone(&self.writer),
-            writes: Arc::clone(&self.writes),
+struct QueuedPdu {
+    bytes: Vec<u8>,
+    /// A reply to a client PDU.
+    reply: bool,
+    completion: Option<WriteCompletion>,
+}
+
+/// The producer side of a queued write that completes after the transport write.
+enum WriteCompletion {
+    /// A [`ServerEvent::StaticChannelWithCompletion`] write.
+    StaticChannel {
+        channel_id: u16,
+        completion: oneshot::Sender<()>,
+        /// INVARIANT: Retained until the transport write completes or the PDU is discarded.
+        _permit: tokio::sync::OwnedSemaphorePermit,
+        is_current: Box<dyn Fn() -> bool + Send>,
+    },
+    /// A [`ServerEvent::DynamicChannelWithCompletion`] write.
+    DynamicChannel {
+        channel_id: u32,
+        completion: oneshot::Sender<()>,
+        /// INVARIANT: Retained until the transport write completes or the PDU is discarded.
+        _permit: tokio::sync::OwnedSemaphorePermit,
+        is_current: Box<dyn Fn() -> bool + Send>,
+    },
+    /// A [`ServerEvent::ClipboardWithCompletion`] or [`ServerEvent::ClipboardWithValidity`] write.
+    /// Dropping the receiver does not cancel it once queued.
+    Clipboard(oneshot::Sender<()>),
+    /// Keep the producer's byte budget until the queued PDU has been written or dropped.
+    ClipboardPermit(tokio::sync::OwnedSemaphorePermit),
+    /// A [`ServerEvent::RdpsndWithValidity`] write; retains its permit until written or dropped.
+    Rdpsnd(tokio::sync::OwnedSemaphorePermit),
+    /// A [`ServerEvent::WindowingOrders`] batch. Dropping it reports
+    /// [`WindowingOrdersStatus::NotStarted`] before the write starts, and an
+    /// error after.
+    WindowingOrders(WindowingOrders),
+}
+
+impl WriteCompletion {
+    /// The producer no longer wants the PDU.
+    fn is_canceled(&self) -> bool {
+        match self {
+            Self::StaticChannel {
+                completion, is_current, ..
+            }
+            | Self::DynamicChannel {
+                completion, is_current, ..
+            } => completion.is_closed() || !is_current(),
+            Self::Clipboard(_) | Self::ClipboardPermit(_) | Self::Rdpsnd(_) => false,
+            Self::WindowingOrders(request) => request.completion.as_ref().is_none_or(oneshot::Sender::is_closed),
+        }
+    }
+
+    fn start(&mut self) {
+        if let Self::WindowingOrders(request) = self {
+            request.started = true;
+        }
+    }
+
+    fn written(self) {
+        match self {
+            Self::StaticChannel {
+                channel_id, completion, ..
+            } => {
+                if completion.send(()).is_err() {
+                    trace!(channel_id, "Static channel producer stopped waiting for dispatch");
+                }
+            }
+            Self::DynamicChannel {
+                channel_id, completion, ..
+            } => {
+                if completion.send(()).is_err() {
+                    trace!(channel_id, "Dynamic channel producer stopped waiting for dispatch");
+                }
+            }
+            Self::Clipboard(completion) => {
+                if completion.send(()).is_err() {
+                    trace!("Clipboard producer stopped waiting for dispatch");
+                }
+            }
+            Self::ClipboardPermit(_permit) | Self::Rdpsnd(_permit) => {}
+            Self::WindowingOrders(mut request) => request.complete(Ok(WindowingOrdersStatus::Written)),
         }
     }
 }
 
-impl<W> FramedWrite for SharedWriter<'_, W>
-where
-    W: FramedWrite,
-{
+impl OutboundQueue {
+    fn push(&self, bytes: Vec<u8>, reply: bool, completion: Option<WriteCompletion>) -> std::io::Result<()> {
+        if self.closed.get() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the connection writer stopped",
+            ));
+        }
+        self.queued_bytes.set(self.queued_bytes.get() + bytes.len());
+        if reply {
+            self.queued_reply_bytes.set(self.queued_reply_bytes.get() + bytes.len());
+        }
+        self.pending.borrow_mut().push_back(QueuedPdu {
+            bytes,
+            reply,
+            completion,
+        });
+        self.pushed.notify_one();
+        Ok(())
+    }
+
+    /// Waits until `done` holds, re-checked after each written PDU, or the
+    /// writer stopped.
+    async fn wait_until(&self, done: impl Fn(&Self) -> bool) {
+        loop {
+            let written = self.written.notified();
+            if done(self) || self.closed.get() {
+                return;
+            }
+            written.await;
+        }
+    }
+
+    /// The bytes queued and not yet fully written, and the part of them that replies to client PDUs.
+    #[cfg(feature = "__test")]
+    pub fn queued_bytes(&self) -> (usize, usize) {
+        (self.queued_bytes.get(), self.queued_reply_bytes.get())
+    }
+
+    /// Completed transport writes recorded on this queue.
+    #[cfg(feature = "__test")]
+    pub fn writes(&self) -> u64 {
+        self.writes.get()
+    }
+
+    /// Lets [`Self::write_queued`] return once the queue is empty.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
+    fn finish(&self) {
+        self.finishing.set(true);
+        self.pushed.notify_one();
+    }
+
+    /// Writes queued PDUs in order. Runs until a write fails or, after
+    /// [`Self::finish`], the queue is empty. PDUs still queued when it stops
+    /// are dropped, which closes their completions and releases their permits.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
+    async fn write_queued<W: FramedWrite>(&self, writer: &mut W) -> ServerResult<()> {
+        // Stalled writes so far: the first is a warning, the rest go to debug
+        // (a slow link stalls on every large frame).
+        let mut stalls: u32 = 0;
+        let result = loop {
+            let pushed = self.pushed.notified();
+            let next = self.pending.borrow_mut().pop_front();
+            let Some(QueuedPdu {
+                bytes,
+                reply,
+                mut completion,
+            }) = next
+            else {
+                if self.finishing.get() {
+                    break Ok(());
+                }
+                pushed.await;
+                continue;
+            };
+            let len = bytes.len();
+            // A write with a completion is checked when its turn to be
+            // written comes, after the PDUs queued before it.
+            let res = if completion.as_ref().is_some_and(WriteCompletion::is_canceled) {
+                trace!(bytes = len, "Discarding canceled write after waiting for the writer");
+                Ok(())
+            } else {
+                if let Some(c) = &mut completion {
+                    c.start();
+                }
+                // INVARIANT: Producer cancellation does not interrupt a partially written RDP frame.
+                let write_start = Instant::now();
+                let res = writer.write_all(&bytes).await;
+                let write_ms = u64::try_from(write_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                // A write that takes this long on a healthy LAN is TCP
+                // back-pressure (slow client or link); only the writer waits.
+                if 50 <= write_ms {
+                    stalls += 1;
+                    if stalls == 1 {
+                        warn!(
+                            bytes = len,
+                            write_ms,
+                            "Client write stalled, possible TCP back-pressure (more stalls of this connection at debug level)"
+                        );
+                    } else {
+                        debug!(bytes = len, write_ms, stalls, "Client write stalled");
+                    }
+                } else {
+                    trace!(bytes = len, write_ms, "Client write");
+                }
+                if res.is_ok() {
+                    self.writes.set(self.writes.get().wrapping_add(1));
+                    if let Some(c) = completion {
+                        c.written();
+                    }
+                }
+                res
+            };
+            self.queued_bytes.set(self.queued_bytes.get() - len);
+            if reply {
+                self.queued_reply_bytes.set(self.queued_reply_bytes.get() - len);
+            }
+            self.written.notify_waiters();
+            if let Err(e) = res {
+                break Err(ServerError::io("write_all", e));
+            }
+        };
+        self.closed.set(true);
+        self.pending.borrow_mut().clear();
+        self.queued_bytes.set(0);
+        self.queued_reply_bytes.set(0);
+        self.written.notify_waiters();
+        result
+    }
+}
+
+/// [`FramedWrite`] that queues PDUs on the client loop's [`OutboundQueue`]:
+/// `write_all` returns as soon as the bytes are queued.
+#[derive(Clone)]
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+struct QueuedWriter<'a> {
+    queue: &'a OutboundQueue,
+    /// What this writer queues are replies to client PDUs.
+    replies: bool,
+}
+
+impl FramedWrite for QueuedWriter<'_> {
     type WriteAllFut<'write>
-        = core::pin::Pin<Box<dyn Future<Output = std::io::Result<()>> + 'write>>
+        = core::future::Ready<std::io::Result<()>>
     where
         Self: 'write;
 
     fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> Self::WriteAllFut<'a> {
-        Box::pin(async move {
-            // D1: time both the lock acquisition and the actual write.
-            // Three concurrent tasks (dispatch_pdu, dispatch_display,
-            // dispatch_events) share this Rc<Mutex<W>>. When the kernel TCP
-            // send buffer fills (slow client), write_all blocks while still
-            // holding the mutex — starving the other two tasks. Logging
-            // both phases tells us whether a stall is "waiting in line for
-            // the writer" (lock-wait) or "TLS write held up by TCP back-
-            // pressure" (write-time).
-            let len = buf.len();
-            let wait_start = Instant::now();
-            let mut writer = self.writer.lock().await;
-            let wait_ms = u64::try_from(wait_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-            let write_start = Instant::now();
-            let res = writer.write_all(buf).await;
-            let write_ms = u64::try_from(write_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-            // Threshold: 50ms total budget for one write_all. Anything above
-            // is operationally interesting on a healthy LAN. Logged at WARN
-            // when stalled, DEBUG when fast (so wire-time samples are still
-            // visible during routine debugging).
-            if wait_ms + write_ms >= 50 {
-                tracing::warn!(
-                    bytes = len,
-                    lock_wait_ms = wait_ms,
-                    write_ms,
-                    "SharedWriter.write_all stalled, possible TCP back-pressure or writer-mutex contention"
-                );
-            } else {
-                tracing::debug!(bytes = len, lock_wait_ms = wait_ms, write_ms, "SharedWriter.write_all");
-            }
-            if res.is_ok() {
-                self.writes.fetch_add(1, Ordering::Relaxed);
-            }
-            res
-        })
+        core::future::ready(self.queue_pdu(buf.to_vec(), None))
     }
 }
 
-impl<'a, W: FramedWrite> SharedWriter<'a, W> {
-    fn new(writer: &'a mut W) -> Self {
-        Self {
-            writer: Rc::new(Mutex::new(writer)),
-            writes: Arc::new(AtomicU64::new(0)),
-        }
+impl<'a> QueuedWriter<'a> {
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
+    fn new(queue: &'a OutboundQueue) -> Self {
+        Self { queue, replies: false }
     }
 
-    fn write_counter(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.writes)
+    fn queued_bytes(&self) -> usize {
+        self.queue.queued_bytes.get()
+    }
+
+    fn queue_pdu(&mut self, bytes: Vec<u8>, completion: Option<WriteCompletion>) -> std::io::Result<()> {
+        self.queue.push(bytes, self.replies, completion)
+    }
+
+    /// Queues a PDU that [`OutboundQueue::write_queued`] writes only if its
+    /// producer still wants it, and completes after the write. On error the
+    /// completion is dropped.
+    fn queue_with_completion(&mut self, bytes: Vec<u8>, completion: WriteCompletion) -> std::io::Result<()> {
+        self.queue_pdu(bytes, Some(completion))
+    }
+
+    /// A clone whose PDUs count as replies to client PDUs.
+    #[must_use]
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
+    fn for_replies(&self) -> Self {
+        Self {
+            replies: true,
+            ..self.clone()
+        }
+    }
+}
+
+/// Queues `events` as the client loop does; [`OutboundQueue::write_queued`] writes them.
+#[cfg(feature = "__test")]
+pub async fn dispatch_static_channel_events(
+    server: &mut RdpServer,
+    channels: StaticChannelSet,
+    events: &mut Vec<ServerEvent>,
+    writer: &mut QueuedWriter<'_>,
+) -> ServerResult<StaticChannelSet> {
+    let mut conn = ConnectionState {
+        static_channels: channels,
+        ..ConnectionState::default()
+    };
+    server
+        .dispatch_server_events(&mut conn, events, writer, 1003, 1002, None, None)
+        .await?;
+    Ok(conn.static_channels)
+}
+
+/// Dispatches `events` and writes queued PDUs to `transport`, waiting for the queue to drain whenever dispatch defers a
+/// validity-guarded event behind an earlier write.
+#[cfg(feature = "__test")]
+pub async fn drive_static_channel_events(
+    server: &mut RdpServer,
+    channels: StaticChannelSet,
+    events: &mut Vec<ServerEvent>,
+    transport: &mut impl FramedWrite,
+) -> ServerResult<StaticChannelSet> {
+    let mut conn = ConnectionState {
+        static_channels: channels,
+        ..ConnectionState::default()
+    };
+    let queue = OutboundQueue::default();
+    let mut writer = QueuedWriter::new(&queue);
+    let write_queued = queue.write_queued(transport);
+    tokio::pin!(write_queued);
+    {
+        let queue_events = async {
+            while !events.is_empty() {
+                queue.wait_until(|q| q.queued_bytes.get() == 0).await;
+                server
+                    .dispatch_server_events(&mut conn, events, &mut writer, 1003, 1002, None, None)
+                    .await?;
+            }
+            Ok::<(), ServerError>(())
+        };
+        tokio::pin!(queue_events);
+        tokio::select! {
+            res = &mut queue_events => res?,
+            Err(error) = &mut write_queued => return Err(error),
+        }
+    }
+    queue.finish();
+    write_queued.await?;
+    Ok(conn.static_channels)
+}
+
+#[async_trait::async_trait(?Send)]
+impl ConnectionSetupHandler for RdpServer {
+    async fn handle_client_info(&mut self, flags: rdp::client_info::ClientInfoFlags) -> Result<(), ConnectorError> {
+        if let Some(result) = with_connection_handler(self.connection_handler.as_ref(), |handler| {
+            handler.on_client_info(flags)
+        }) {
+            result.map_err(|error| ConnectorError::custom("client info handler failed", error))?;
+        }
+        Ok(())
+    }
+
+    async fn handle_client_session_config(
+        &mut self,
+        flags: rdp::client_info::ClientInfoFlags,
+        performance_flags: rdp::client_info::PerformanceFlags,
+        keyboard_layout: u32,
+        keyboard_type: ironrdp_pdu::gcc::KeyboardType,
+        keyboard_subtype: u32,
+        keyboard_functional_keys_count: u32,
+        ime_file_name: &str,
+        desktop_size: DesktopSize,
+    ) -> Result<(), ConnectorError> {
+        if let Some(result) = with_connection_handler(self.connection_handler.as_ref(), |handler| {
+            handler.on_client_session_config(
+                flags,
+                performance_flags,
+                keyboard_layout,
+                keyboard_type,
+                keyboard_subtype,
+                keyboard_functional_keys_count,
+                ime_file_name,
+                desktop_size,
+            )
+        }) {
+            result.map_err(|error| ConnectorError::custom("client session config handler failed", error))?;
+        }
+        Ok(())
+    }
+
+    async fn handle_credentials(&mut self, credentials: Option<ReceivedCredentials>) -> Result<(), ConnectorError> {
+        self.prepare_authenticated_connection(credentials).await
+    }
+
+    async fn prepare_capability_exchange(&mut self, desktop_size: DesktopSize) -> Result<(), ConnectorError> {
+        if (self.credential_validator.is_some() || self.connection_binder.is_some())
+            && self
+                .pending_authenticated_credentials
+                .lock()
+                .expect("authenticated credentials lock poisoned")
+                .is_none()
+        {
+            return Err(ConnectorError::general(
+                "credentials were not prepared before capability exchange",
+            ));
+        }
+
+        let Some(binder) = self.connection_binder.clone() else {
+            return Ok(());
+        };
+        let credentials = self
+            .pending_authenticated_credentials
+            .lock()
+            .expect("authenticated credentials lock poisoned")
+            .clone()
+            .ok_or_else(|| ConnectorError::general("no authenticated credentials for connection binding"))?;
+        let bound = binder
+            .bind_connection(&credentials, desktop_size)
+            .await
+            .map_err(|error| ConnectorError::custom("connection binder failed", error))?;
+
+        let mut bound_display = bound.display;
+        let bound_size = bound_display.size().await;
+        validate_bound_display_size(desktop_size, bound_size)?;
+
+        self.install_bound_connection(BoundConnection {
+            display: bound_display,
+            input: bound.input,
+        });
+        debug!(?bound_size, "Connection binder installed display/input handlers");
+        Ok(())
     }
 }
 
@@ -5983,26 +8609,35 @@ mod preempt_tests {
                     height: 768,
                 }
             }
-            async fn updates(&mut self) -> ServerResult<Box<dyn crate::RdpServerDisplayUpdates>> {
+            async fn updates(&mut self, _: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
                 unreachable!("negotiation never asks for updates")
             }
         }
 
         NegotiationContext {
             opts: RdpServerOptions {
+                remote_app: None,
                 addr: (Ipv4Addr::LOCALHOST, 0).into(),
                 security: RdpServerSecurity::None,
                 codecs: BitmapCodecs(Vec::new()),
                 max_request_size: 8 * 1024 * 1024,
                 honor_client_desktop_size: None,
+                honor_client_monitor_layout: false,
                 connection_policy: ConnectionPolicy::Preempt,
                 remotefx_quant: Quant::default(),
                 remotefx_entropy_coder: None,
                 udp_bind_addr: None,
+                max_static_channel_message_size: None,
+                max_dynamic_channel_message_size: None,
             },
             creds: None,
+            credssp_backend: CredsspBackend::default(),
             display: Arc::new(Mutex::new(Box::new(NoDisplay))),
+            credential_validator: None,
+            requires_authenticated_credentials: false,
             connection_handler: None,
+            #[cfg(feature = "egfx")]
+            offers_graphics_pipeline: false,
         }
     }
 
@@ -6027,7 +8662,9 @@ mod preempt_tests {
         let (stream, peer) = listener.accept().await.unwrap();
         let ctx = ctx_with_no_security();
         assert!(
-            negotiate_candidate(&ctx, stream, peer).await.is_none(),
+            negotiate_candidate(&ctx, IncomingConnection::new(stream, TransportTls::Managed, Some(peer)))
+                .await
+                .is_none(),
             "traffic that only looks like RDP must not become an eligible candidate"
         );
 
@@ -6049,7 +8686,9 @@ mod preempt_tests {
         let (stream, peer) = listener.accept().await.unwrap();
         let ctx = ctx_with_no_security();
         assert!(
-            negotiate_candidate(&ctx, stream, peer).await.is_none(),
+            negotiate_candidate(&ctx, IncomingConnection::new(stream, TransportTls::Managed, Some(peer)))
+                .await
+                .is_none(),
             "a connect-and-close must not become an eligible candidate"
         );
 
@@ -6229,12 +8868,7 @@ mod preempt_tests {
     fn a_late_multitransport_success_enables_migration_only_with_soft_sync() {
         use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
 
-        let mut server = RdpServer::builder()
-            .with_addr((Ipv4Addr::LOCALHOST, 0))
-            .with_no_security()
-            .with_no_input()
-            .with_no_display()
-            .build();
+        let mut conn = ConnectionState::default();
         let response = |pdu: &MultitransportResponsePdu| SendDataRequest {
             initiator_id: 1007,
             channel_id: 1008,
@@ -6242,19 +8876,20 @@ mod preempt_tests {
         };
 
         // Soft-Sync not negotiated: MS-RDPEDYC forbids migration whatever the response.
-        server.handle_message_channel_data(response(&MultitransportResponsePdu::success(1)));
-        assert!(!server.udp_migration_allowed);
+        conn.handle_message_channel_data(0, response(&MultitransportResponsePdu::success(1)));
+        assert!(!conn.udp_migration_allowed);
 
         // Negotiated, but the client could not bring UDP up.
-        server.soft_sync_negotiated = true;
-        server.handle_message_channel_data(response(&MultitransportResponsePdu::abort(1)));
-        assert!(!server.udp_migration_allowed);
+        conn.soft_sync_negotiated = true;
+        conn.handle_message_channel_data(0, response(&MultitransportResponsePdu::abort(1)));
+        assert!(!conn.udp_migration_allowed);
 
         // Negotiated, and the success arrives after finalization.
-        server.handle_message_channel_data(response(&MultitransportResponsePdu::success(1)));
-        assert!(server.udp_migration_allowed);
+        conn.handle_message_channel_data(0, response(&MultitransportResponsePdu::success(1)));
+        assert!(conn.udp_migration_allowed);
     }
 
+    // oracle: mutant aborting the UDP accept while processing the response, or not when the driver handles the failure.
     #[tokio::test]
     async fn a_late_multitransport_failure_stops_the_pending_udp_accept() {
         use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
@@ -6262,34 +8897,43 @@ mod preempt_tests {
         let local = task::LocalSet::new();
         local
             .run_until(async {
-                let mut server = RdpServer::builder()
-                    .with_addr((Ipv4Addr::LOCALHOST, 0))
-                    .with_no_security()
-                    .with_no_input()
-                    .with_no_display()
-                    .build();
+                let mut conn = ConnectionState::default();
                 let response = |pdu: &MultitransportResponsePdu| SendDataRequest {
                     initiator_id: 1007,
                     channel_id: 1008,
                     user_data: encode_vec(pdu).expect("encode response").into(),
                 };
 
-                // No accept pending: a failure response is only logged.
-                server.handle_message_channel_data(response(&MultitransportResponsePdu::abort(1)));
+                // The failure is reported whether or not an accept is pending.
+                let outputs = conn.handle_message_channel_data(0, response(&MultitransportResponsePdu::abort(1)));
+                assert!(matches!(outputs.as_slice(), [ConnectionOutput::MultitransportFailed]));
 
                 let accept = task::spawn_local(core::future::pending::<()>());
-                server.pending_udp_accept_abort = Some(accept.abort_handle());
+                conn.pending_udp_accept_abort = Some(accept.abort_handle());
 
                 // Success leaves the accept running.
-                server.handle_message_channel_data(response(&MultitransportResponsePdu::success(1)));
+                conn.handle_message_channel_data(0, response(&MultitransportResponsePdu::success(1)));
                 task::yield_now().await;
                 assert!(!accept.is_finished());
 
-                server.handle_message_channel_data(response(&MultitransportResponsePdu::abort(1)));
+                let outputs = conn.handle_message_channel_data(0, response(&MultitransportResponsePdu::abort(1)));
+                assert!(matches!(outputs.as_slice(), [ConnectionOutput::MultitransportFailed]));
+                assert!(!accept.is_finished(), "protocol processing must not abort a task");
+                let mut server = RdpServer::builder()
+                    .with_addr(([127, 0, 0, 1], 0))
+                    .with_no_security()
+                    .with_no_input()
+                    .with_no_display()
+                    .build();
+                let mut writer = cliprdr_error_tests::CapturingWriter::default();
+                server
+                    .execute_connection_outputs(&mut conn, &mut writer, None, outputs)
+                    .await
+                    .unwrap();
                 task::yield_now().await;
                 assert!(accept.is_finished());
                 assert!(accept.await.expect_err("accept was aborted").is_cancelled());
-                assert!(server.pending_udp_accept_abort.is_none());
+                assert!(conn.pending_udp_accept_abort.is_none());
             })
             .await;
     }
@@ -6299,27 +8943,7 @@ mod preempt_tests {
         let local = task::LocalSet::new();
         local
             .run_until(async move {
-                let mut server = RdpServer::builder()
-                    .with_addr((Ipv4Addr::LOCALHOST, 0))
-                    .with_no_security()
-                    .with_no_input()
-                    .with_no_display()
-                    .with_connection_policy(ConnectionPolicy::Preempt)
-                    .build();
-
-                let event_sender = server.event_sender().clone();
-                let run_task = task::spawn_local(async move {
-                    let _ = Box::pin(server.run()).await;
-                });
-
-                let addr = loop {
-                    let (tx, rx) = oneshot::channel();
-                    let _ = event_sender.send(ServerEvent::GetLocalAddr(tx));
-                    if let Ok(Some(addr)) = rx.await {
-                        break addr;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                };
+                let (addr, event_sender, run_task) = spawn_preempt_server().await;
 
                 // Client A: the live session (connect, stay silent).
                 let client_a = TcpStream::connect(addr).await.unwrap();
@@ -6334,6 +8958,8 @@ mod preempt_tests {
                 // bare `probe.await` and never come back.
                 drop(client_a);
 
+                // oracle: mutant an unbounded await on a candidate when the
+                // session ends wedges the accept loop: neither check passes.
                 // The server must still be answering its event channel. With
                 // the unbounded await this never resolves.
                 let responsive = tokio::time::timeout(Duration::from_secs(3), async {
@@ -6360,6 +8986,208 @@ mod preempt_tests {
                 assert!(
                     stopped.is_ok(),
                     "the server ignored Quit -- the accept loop was wedged by an unauthenticated silent peer"
+                );
+            })
+            .await;
+    }
+
+    /// A `Preempt` server with no security, running on a local task (call
+    /// inside a `LocalSet`): its address, its event sender and the task.
+    async fn spawn_preempt_server() -> (SocketAddr, mpsc::UnboundedSender<ServerEvent>, task::JoinHandle<()>) {
+        let mut server = RdpServer::builder()
+            .with_addr((Ipv4Addr::LOCALHOST, 0))
+            .with_no_security()
+            .with_no_input()
+            .with_no_display()
+            .with_connection_policy(ConnectionPolicy::Preempt)
+            .build();
+        let event_sender = server.event_sender().clone();
+        let run_task = task::spawn_local(async move {
+            let _ = Box::pin(server.run()).await;
+        });
+        let addr = loop {
+            let (tx, rx) = oneshot::channel();
+            let _ = event_sender.send(ServerEvent::GetLocalAddr(tx));
+            if let Ok(Some(addr)) = rx.await {
+                break addr;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        (addr, event_sender, run_task)
+    }
+
+    /// Sends an X.224 Connection Request for standard RDP security, the
+    /// protocol `RdpServerSecurity::None` accepts.
+    async fn send_connection_request(stream: &mut TcpStream) {
+        let cr = nego::ConnectionRequest {
+            nego_data: None,
+            flags: nego::RequestFlags::empty(),
+            protocol: nego::SecurityProtocol::empty(),
+            correlation_info: None,
+        };
+        stream.write_all(&encode_vec(&X224(cr)).unwrap()).await.unwrap();
+    }
+
+    /// Whether `stream` gets an X.224 Connection Confirm carrying an RDP
+    /// Negotiation Response within `wait`.
+    async fn negotiated(stream: &mut TcpStream, wait: Duration) -> bool {
+        // oracle: spec MS-RDPBCGR §2.2.1.2 and §2.2.1.2.1: a Connection Confirm
+        // with a negotiation response is a TPKT header, an X.224 Connection
+        // Confirm and an RDP_NEG_RSP, whose type byte is 0x02 (an
+        // RDP_NEG_FAILURE is 0x03).
+        const TPKT_HEADER: usize = 4;
+        const X224_CONNECTION_CONFIRM: usize = 7;
+        const RDP_NEG_RSP: usize = 8;
+        const CONFIRM: usize = TPKT_HEADER + X224_CONNECTION_CONFIRM + RDP_NEG_RSP;
+        const TYPE_RDP_NEG_RSP: u8 = 0x02;
+        let mut confirm = [0u8; CONFIRM];
+        match tokio::time::timeout(wait, stream.read_exact(&mut confirm)).await {
+            Ok(Ok(_)) => {}
+            _ => return false,
+        }
+        // TPKT: version 3, reserved, then the frame's big-endian length.
+        let tpkt_length = u8::try_from(CONFIRM).unwrap();
+        assert_eq!(
+            confirm[..TPKT_HEADER],
+            [0x03, 0x00, 0x00, tpkt_length],
+            "not a {CONFIRM}-byte TPKT frame: {confirm:02x?}"
+        );
+        assert_eq!(
+            confirm[TPKT_HEADER + X224_CONNECTION_CONFIRM],
+            TYPE_RDP_NEG_RSP,
+            "not an RDP_NEG_RSP: {confirm:02x?}"
+        );
+        true
+    }
+
+    /// Under `Preempt`, a candidate that stalls its handshake must not stop
+    /// another newcomer from being negotiated (see `MAX_CONCURRENT_CANDIDATES`).
+    #[tokio::test]
+    async fn a_stalled_candidate_does_not_block_other_candidates() {
+        let local = task::LocalSet::new();
+        local
+            .run_until(async move {
+                let (addr, event_sender, run_task) = spawn_preempt_server().await;
+
+                // A holds the connection being served, B a candidate slot;
+                // both connect and then say nothing.
+                let client_a = TcpStream::connect(addr).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let client_b = TcpStream::connect(addr).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                // C negotiates while B is still stalled.
+                // oracle: mutant a pool of one (`MAX_CONCURRENT_CANDIDATES = 1`)
+                // leaves C in the backlog behind B.
+                let mut client_c = TcpStream::connect(addr).await.unwrap();
+                send_connection_request(&mut client_c).await;
+                assert!(
+                    negotiated(&mut client_c, Duration::from_secs(3)).await,
+                    "a newcomer was not negotiated while another candidate was stalled"
+                );
+
+                // A connection mid-handshake isn't interrupted by Quit, so end
+                // the clients' connections first.
+                drop((client_a, client_b, client_c));
+                let _ = event_sender.send(ServerEvent::Quit("test over".to_owned()));
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(3), run_task).await.is_ok(),
+                    "the server ignored Quit"
+                );
+            })
+            .await;
+    }
+
+    /// The pool is bounded: while `MAX_CONCURRENT_CANDIDATES` candidates are
+    /// negotiating, a newcomer waits in the listen backlog, and is negotiated
+    /// as soon as one of them ends.
+    #[tokio::test]
+    async fn a_full_pool_holds_newcomers_until_a_slot_frees() {
+        let local = task::LocalSet::new();
+        local
+            .run_until(async move {
+                let (addr, event_sender, run_task) = spawn_preempt_server().await;
+
+                let client_a = TcpStream::connect(addr).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let mut stalled = Vec::new();
+                for _ in 0..MAX_CONCURRENT_CANDIDATES {
+                    stalled.push(TcpStream::connect(addr).await.unwrap());
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+
+                let mut newcomer = TcpStream::connect(addr).await.unwrap();
+                send_connection_request(&mut newcomer).await;
+                // oracle: mutant an unbounded pool (no `room` gate on accept)
+                // negotiates the newcomer at once.
+                assert!(
+                    !negotiated(&mut newcomer, Duration::from_millis(500)).await,
+                    "a newcomer was negotiated with the pool full"
+                );
+
+                // One stalled candidate gives up; its slot takes the newcomer.
+                drop(stalled.pop());
+                assert!(
+                    negotiated(&mut newcomer, Duration::from_secs(3)).await,
+                    "the newcomer was not negotiated once a slot freed"
+                );
+
+                // A connection mid-handshake isn't interrupted by Quit, so end
+                // the clients' connections first.
+                drop((client_a, stalled, newcomer));
+                let _ = event_sender.send(ServerEvent::Quit("test over".to_owned()));
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(3), run_task).await.is_ok(),
+                    "the server ignored Quit"
+                );
+            })
+            .await;
+    }
+
+    /// When the session ends while candidates are negotiating, the first one
+    /// to *authenticate* within `CANDIDATE_HANDOFF_GRACE` is served next. One
+    /// that fails first (here: disconnects) must not end the wait and take
+    /// the others down with it.
+    #[tokio::test]
+    async fn a_failed_candidate_does_not_cost_another_the_handoff() {
+        let local = task::LocalSet::new();
+        local
+            .run_until(async move {
+                let (addr, event_sender, run_task) = spawn_preempt_server().await;
+
+                // A is served; B and C are candidates, all silent so far.
+                let client_a = TcpStream::connect(addr).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let client_b = TcpStream::connect(addr).await.unwrap();
+                let mut client_c = TcpStream::connect(addr).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                // The session ends, then B gives up, then C negotiates, all
+                // well within the 750 ms handoff grace (the short sleeps only
+                // order the three events).
+                drop(client_a);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                drop(client_b);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                send_connection_request(&mut client_c).await;
+
+                // C gets its Connection Confirm and stays connected; had its
+                // probe been dropped, the read would end at EOF instead.
+                // oracle: mutants dropping the candidates when the session ends,
+                // or ending the wait on the first candidate to finish (B), fail
+                // here.
+                assert!(
+                    negotiated(&mut client_c, Duration::from_secs(3)).await,
+                    "the candidate that authenticated was dropped at the handoff"
+                );
+
+                // A connection mid-handshake isn't interrupted by Quit, so end
+                // the clients' connections first.
+                drop(client_c);
+                let _ = event_sender.send(ServerEvent::Quit("test over".to_owned()));
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(3), run_task).await.is_ok(),
+                    "the server ignored Quit"
                 );
             })
             .await;
@@ -6547,12 +9375,13 @@ mod preempt_tests {
 
     /// Regression guard for the "no happy-path test" review finding, and the
     /// load-bearing claim it's actually worried about: that deferring
-    /// `attach_channels` to `serve_negotiated` does NOT silently drop a
+    /// `attach_channels` past negotiation (it runs in `accept_finalize`,
+    /// which both connection entry paths reach) does NOT silently drop a
     /// preemption winner's channels. That claim rests entirely on
     /// `accept_begin` stopping at `AcceptorState::SecurityUpgrade` -- before
     /// `BasicSettingsWaitInitial` consumes `static_channels` -- for
     /// [`RdpServerSecurity::None`]. If a future `ironrdp-acceptor` change
-    /// moved that stop point, a preemption winner would negotiate ZERO static
+    /// moved that stop point, a connection would negotiate ZERO static
     /// channels (no clipboard, no sound, no DVC) and every OTHER test in this
     /// module would still pass, since none of them drive a candidate all the
     /// way to `serve_negotiated`.
@@ -6636,16 +9465,23 @@ mod preempt_tests {
                 });
 
                 let (stream, peer) = listener.accept().await.unwrap();
-                let (candidate, _peer) = negotiate_candidate(&server.negotiation_context(), stream, peer)
-                    .await
-                    .expect("a well-formed X.224 Connection Request under RdpServerSecurity::None must authenticate");
+                let candidate = negotiate_candidate(
+                    &server.negotiation_context(),
+                    IncomingConnection::new(stream, TransportTls::Managed, Some(peer)),
+                )
+                .await
+                .expect("a well-formed X.224 Connection Request under RdpServerSecurity::None must authenticate");
 
                 // Bounded: `serve_negotiated` cannot finish without a full
                 // MCS/GCC handshake this test doesn't drive, so timing out is
                 // the EXPECTED outcome here -- `attach_channels`'s
                 // synchronous side effect (below) already happened before
                 // `serve_negotiated` reached its first blocking read.
-                let _ = tokio::time::timeout(Duration::from_millis(300), server.serve_negotiated(candidate)).await;
+                let _ = Box::pin(tokio::time::timeout(
+                    Duration::from_millis(300),
+                    server.serve_negotiated(candidate.connection),
+                ))
+                .await;
 
                 assert!(
                     backend_built.load(Ordering::SeqCst),
@@ -6656,174 +9492,6 @@ mod preempt_tests {
                 client.abort();
             }))
             .await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::RdpServerDisplayUpdates;
-
-    use ironrdp_core::impl_as_any;
-    use ironrdp_pdu::gcc::ChannelName;
-    use ironrdp_svc::{SvcMessage, SvcServerProcessor};
-
-    use super::*;
-
-    struct LayoutRecorder(tokio::sync::mpsc::UnboundedSender<(u32, u32)>);
-    #[async_trait::async_trait]
-    impl RdpServerDisplay for LayoutRecorder {
-        async fn size(&mut self) -> DesktopSize {
-            DesktopSize {
-                width: 1920,
-                height: 1080,
-            }
-        }
-        async fn updates(&mut self) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-            unreachable!()
-        }
-        fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
-            self.0.send(layout.monitors()[0].dimensions()).unwrap();
-        }
-    }
-    fn layout(width: u32) -> DisplayControlMonitorLayout {
-        DisplayControlMonitorLayout::new_single_primary_monitor(width, 1080, Some(100), None).unwrap()
-    }
-
-    #[tokio::test]
-    async fn display_layout_mailbox_keeps_latest_after_waiting_for_display() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let display: Arc<Mutex<Box<dyn RdpServerDisplay>>> = Arc::new(Mutex::new(Box::new(LayoutRecorder(tx))));
-        let guard = display.lock().await;
-        let backend = DisplayControlBackend::new(display.clone(), 1);
-        backend.monitor_layout(layout(1920));
-        tokio::task::yield_now().await; // Worker is waiting for `display`.
-        for width in (2000..4000).step_by(2) {
-            backend.monitor_layout(layout(width));
-        }
-        backend.monitor_layout(layout(3840));
-        drop(guard);
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap(),
-            Some((3840, 1080))
-        );
-        tokio::task::yield_now().await;
-        assert!(rx.try_recv().is_err(), "old intermediate layouts must not replay");
-    }
-
-    #[tokio::test]
-    async fn dropping_display_channel_cancels_its_queued_layout() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let display: Arc<Mutex<Box<dyn RdpServerDisplay>>> = Arc::new(Mutex::new(Box::new(LayoutRecorder(tx))));
-        let guard = display.lock().await;
-        let backend = DisplayControlBackend::new(display.clone(), 1);
-        backend.monitor_layout(layout(3840));
-        tokio::task::yield_now().await;
-        drop(backend);
-        drop(guard);
-        // Releasing the display owner closes the recorder channel once the
-        // cancelled worker has dropped its final Arc. No timeout is success.
-        drop(display);
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap(),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn channel_teardown_drains_an_inflight_layout_before_next_session() {
-        struct SlowLayout {
-            entered: Option<tokio::sync::oneshot::Sender<()>>,
-            release: std::sync::mpsc::Receiver<()>,
-        }
-        #[async_trait::async_trait]
-        impl RdpServerDisplay for SlowLayout {
-            async fn size(&mut self) -> DesktopSize {
-                DesktopSize {
-                    width: 1920,
-                    height: 1080,
-                }
-            }
-            async fn updates(&mut self) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-                unreachable!()
-            }
-            fn request_layout(&mut self, _: DisplayControlMonitorLayout) {
-                self.entered.take().unwrap().send(()).unwrap();
-                self.release.recv().unwrap();
-            }
-        }
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let mut server = RdpServer::builder()
-            .with_addr(([127, 0, 0, 1], 0))
-            .with_no_security()
-            .with_no_input()
-            .with_no_display()
-            .build();
-        server.display = Arc::new(Mutex::new(Box::new(SlowLayout {
-            entered: Some(entered_tx),
-            release: release_rx,
-        })));
-        let display = server.display.clone();
-        let worker = std::thread::spawn(move || display.blocking_lock().request_layout(layout(3840)));
-        entered_rx.await.unwrap();
-        let cleanup = server.release_connection_channels();
-        tokio::pin!(cleanup);
-        tokio::select! {
-            _ = &mut cleanup => panic!("cleanup must wait for the in-flight old layout"),
-            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-        }
-        release_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), cleanup).await.unwrap();
-        worker.join().unwrap();
-    }
-
-    /// A channel backend that owns a resource, released on drop the way
-    /// `RdpsndServer` stops its handler.
-    #[derive(Debug)]
-    struct ResourceChannel(Arc<AtomicBool>);
-
-    impl Drop for ResourceChannel {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-
-    impl_as_any!(ResourceChannel);
-
-    impl SvcProcessor for ResourceChannel {
-        fn channel_name(&self) -> ChannelName {
-            ChannelName::from_static(b"testchan")
-        }
-
-        fn process(&mut self, _payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
-            Ok(Vec::new())
-        }
-    }
-
-    impl SvcServerProcessor for ResourceChannel {}
-
-    #[tokio::test]
-    async fn run_connection_releases_the_static_channels() {
-        let mut server = RdpServer::builder()
-            .with_addr(([127, 0, 0, 1], 0))
-            .with_no_security()
-            .with_no_input()
-            .with_no_display()
-            .build();
-
-        let released = Arc::new(AtomicBool::new(false));
-        server.static_channels.insert(ResourceChannel(Arc::clone(&released)));
-
-        // A stream that is already at EOF: the connection ends early, which
-        // is the path an embedder's accept loop sees when a client vanishes.
-        let (client, server_side) = tokio::io::duplex(64);
-        drop(client);
-        let _ = server.run_connection(server_side).await;
-
-        assert!(
-            released.load(Ordering::Relaxed),
-            "the channel backends of a finished connection must be released, not held until the next client"
-        );
     }
 }
 
@@ -6876,7 +9544,7 @@ mod cliprdr_error_tests {
     }
 
     #[derive(Default)]
-    struct CapturingWriter(Vec<u8>);
+    pub(super) struct CapturingWriter(pub(super) Vec<u8>);
 
     impl FramedWrite for CapturingWriter {
         type WriteAllFut<'write>
@@ -6891,6 +9559,7 @@ mod cliprdr_error_tests {
     }
 
     /// A clipboard message the channel refuses keeps the session alive.
+    // oracle: mutant a refused clipboard message ending the client loop or writing to the transport
     #[tokio::test]
     async fn a_refused_clipboard_message_does_not_end_the_client_loop() {
         let mut server = RdpServer::builder()
@@ -6903,9 +9572,12 @@ mod cliprdr_error_tests {
         // Left in its initial state, so `require_ready` refuses the request
         // below -- the cheapest reproduction of "the channel said no".
         let cliprdr: CliprdrServer = Cliprdr::new(Box::new(SilentBackend));
-        server.static_channels.insert(cliprdr);
-        server
-            .static_channels
+        let mut conn = ConnectionState {
+            client_supports_errinfo: true,
+            ..ConnectionState::default()
+        };
+        conn.static_channels.insert(cliprdr);
+        conn.static_channels
             .attach_channel_id(TypeId::of::<CliprdrServer>(), 1004);
 
         let mut events = vec![ServerEvent::Clipboard(ClipboardMessage::SendFileContentsRequest(
@@ -6919,11 +9591,22 @@ mod cliprdr_error_tests {
             },
         ))];
 
-        let mut writer = CapturingWriter::default();
+        let queue = OutboundQueue::default();
         let state = server
-            .dispatch_server_events(&mut events, &mut writer, 1003, 1002, None, None)
+            .dispatch_server_events(
+                &mut conn,
+                &mut events,
+                &mut QueuedWriter::new(&queue),
+                1003,
+                1002,
+                None,
+                None,
+            )
             .await
             .expect("a refused clipboard message must not surface as a session error");
+        let mut writer = CapturingWriter::default();
+        queue.finish();
+        queue.write_queued(&mut writer).await.expect("write queued");
 
         assert!(
             matches!(state, RunState::Continue),
@@ -6933,78 +9616,975 @@ mod cliprdr_error_tests {
     }
 }
 
-/// (vendored, divergence (34)) The codec choice of upstream #2229, with fixed
-/// codec lists in place of upstream's proptest.
+#[cfg(all(test, feature = "egfx"))]
+mod frame_ack_limit_tests {
+    use super::*;
+    use ironrdp_pdu::rdp::capability_sets::FrameAcknowledge;
+    #[test]
+    fn absent_and_zero_core_limit_are_unconstrained() {
+        assert_eq!(client_core_frame_ack_limit(&[]), None);
+        assert_eq!(
+            client_core_frame_ack_limit(&[CapabilitySet::FrameAcknowledge(FrameAcknowledge {
+                max_unacknowledged_frame_count: 0
+            })]),
+            None
+        );
+    }
+    #[test]
+    fn nonzero_core_limit_is_preserved() {
+        assert_eq!(
+            client_core_frame_ack_limit(&[CapabilitySet::FrameAcknowledge(FrameAcknowledge {
+                max_unacknowledged_frame_count: 1
+            })])
+            .map(NonZeroU32::get),
+            Some(1)
+        );
+    }
+}
+
 #[cfg(test)]
-mod remotefx_codec_choice_tests {
-    use ironrdp_pdu::rdp::capability_sets::{
-        CaptureFlags, Codec, CodecProperty, EntropyBits, RemoteFxContainer, RfxCaps, RfxCapset, RfxClientCapsContainer,
-        RfxICap, RfxICapFlags,
-    };
+mod credential_binding_tests {
+    use super::*;
 
-    use super::pick_remotefx_codec;
-    use crate::encoder::RemoteFxCodec;
+    struct FailingValidator;
 
-    /// A codec of the client's list: a RemoteFX codec, or `None` for a codec of another kind.
-    fn listed_codec(id: u8, codec: Option<RemoteFxCodec>) -> Codec {
-        let caps = RfxClientCapsContainer {
-            capture_flags: CaptureFlags::empty(),
-            caps_data: RfxCaps(RfxCapset(vec![RfxICap {
-                flags: RfxICapFlags::empty(),
-                entropy_bits: EntropyBits::Rlgr3,
-            }])),
+    #[async_trait::async_trait]
+    impl CredentialValidator for FailingValidator {
+        async fn validate(&self, _credentials: &Credentials) -> Result<CredentialDecision, CredentialValidationError> {
+            Err(CredentialValidationError::new(std::io::Error::other(
+                "backend unavailable",
+            )))
+        }
+    }
+
+    fn creds(username: &str) -> Credentials {
+        Credentials {
+            username: username.to_owned(),
+            password: "secret".to_owned(),
+            domain: None,
+        }
+    }
+
+    #[test]
+    fn bound_display_size_must_match_negotiated_size() {
+        let negotiated = DesktopSize {
+            width: 1280,
+            height: 720,
         };
-        let property = match codec {
-            Some(RemoteFxCodec::RemoteFx) => CodecProperty::RemoteFx(RemoteFxContainer::ClientContainer(caps)),
-            Some(RemoteFxCodec::ImageRemoteFx) => {
-                CodecProperty::ImageRemoteFx(RemoteFxContainer::ClientContainer(caps))
+        assert!(validate_bound_display_size(negotiated, negotiated).is_ok());
+
+        let incompatible = DesktopSize {
+            width: 1920,
+            height: 1080,
+        };
+        assert!(validate_bound_display_size(negotiated, incompatible).is_err());
+    }
+
+    #[tokio::test]
+    async fn credential_validator_backend_error_is_preserved() {
+        let validator: Arc<dyn CredentialValidator> = Arc::new(FailingValidator);
+        let received_credentials = ReceivedCredentials {
+            credentials: creds("alice"),
+            origin: CredentialOrigin::ClientInfo,
+        };
+
+        let error = resolve_authenticated_credentials(Some(validator), Some(&received_credentials))
+            .await
+            .expect_err("backend failure should be returned");
+        let validation_error = core::error::Error::source(&error)
+            .expect("validator source should be preserved")
+            .downcast_ref::<CredentialValidationError>()
+            .expect("credential validation error should remain downcastable");
+        let source = core::error::Error::source(validation_error).expect("backend source should be preserved");
+        assert_eq!(source.to_string(), "backend unavailable");
+    }
+
+    #[tokio::test]
+    async fn candidate_credential_validation_does_not_change_the_active_identity() {
+        let mut server = RdpServer::builder()
+            .with_addr(([127, 0, 0, 1], 0))
+            .with_no_security()
+            .with_no_input()
+            .with_no_display()
+            .build();
+        server.set_credential_validator(Some(Arc::new(ExactMatchCredentialValidator::new(creds("alice")))));
+        *server.pending_authenticated_credentials.lock().unwrap() = Some(creds("bob"));
+        let context = server.negotiation_context();
+        let mut accepted = ServerCredentialsHandler {
+            validator: context.credential_validator.clone(),
+            ..ServerCredentialsHandler::default()
+        };
+        accepted
+            .handle_credentials(Some(ReceivedCredentials {
+                credentials: creds("alice"),
+                origin: CredentialOrigin::CredSspDelegated,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(accepted.authenticated_credentials, Some(creds("alice")));
+
+        let mut rejected = ServerCredentialsHandler {
+            validator: context.credential_validator,
+            ..ServerCredentialsHandler::default()
+        };
+        assert!(
+            rejected
+                .handle_credentials(Some(ReceivedCredentials {
+                    credentials: creds("mallory"),
+                    origin: CredentialOrigin::CredSspDelegated,
+                }))
+                .await
+                .is_err()
+        );
+        assert!(rejected.authenticated_credentials.is_none());
+        assert_eq!(
+            *server.pending_authenticated_credentials.lock().unwrap(),
+            Some(creds("bob"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::future::pending;
+
+    use ironrdp_core::impl_as_any;
+    use ironrdp_svc::{SvcMessage, SvcServerProcessor};
+
+    use super::*;
+
+    struct AdvancedInputRecorder(Arc<AtomicBool>);
+
+    impl RdpServerInputHandler for AdvancedInputRecorder {
+        fn keyboard(&mut self, _event: KeyboardEvent) {}
+        fn mouse(&mut self, _event: MouseEvent) {}
+        fn advanced_input_opened(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    type BoundInput = Arc<StdMutex<Option<Box<dyn RdpServerInputHandler>>>>;
+
+    /// A `BoundInputSlot` whose default handler records `advanced_input_opened`, with its bound slot and the flag.
+    fn recording_input_slot() -> (BoundInputSlot, BoundInput, Arc<AtomicBool>) {
+        let default_opened = Arc::new(AtomicBool::new(false));
+        let bound = Arc::new(StdMutex::new(None));
+        let slot = BoundInputSlot::new(
+            Box::new(AdvancedInputRecorder(Arc::clone(&default_opened))),
+            Arc::clone(&bound),
+        );
+        (slot, bound, default_opened)
+    }
+
+    // oracle: mutant BoundInputSlot not forwarding advanced_input_opened to its default handler
+    #[test]
+    fn an_unbound_input_slot_forwards_advanced_input_opened_to_the_default_handler() {
+        let (mut slot, _, default_opened) = recording_input_slot();
+
+        slot.advanced_input_opened();
+
+        assert!(default_opened.load(Ordering::Acquire));
+    }
+
+    // oracle: mutant BoundInputSlot forwarding advanced_input_opened to the default handler while one is bound
+    #[test]
+    fn a_bound_input_slot_forwards_advanced_input_opened_to_the_bound_handler() {
+        let (mut slot, bound, default_opened) = recording_input_slot();
+        let bound_opened = Arc::new(AtomicBool::new(false));
+        *bound.lock().expect("bound input lock") = Some(Box::new(AdvancedInputRecorder(Arc::clone(&bound_opened))));
+
+        slot.advanced_input_opened();
+
+        assert!(bound_opened.load(Ordering::Acquire));
+        assert!(!default_opened.load(Ordering::Acquire));
+    }
+
+    /// A client that did not set RNS_UD_CS_SUPPORT_ERRINFO_PDU is not sent a
+    /// Set Error Info PDU; a client that set it is.
+    // oracle: spec MS-RDPBCGR §3.3.5.7.1
+    #[tokio::test]
+    async fn the_error_reason_goes_only_to_a_client_that_supports_it() {
+        let error_info = ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::ServerInsufficientPrivileges);
+        let mut conn = ConnectionState::default();
+
+        let mut writer = cliprdr_error_tests::CapturingWriter::default();
+        send_error_info(&conn, &mut writer, 1003, 1007, error_info, "test").await;
+        assert!(writer.0.is_empty(), "sent to a client that does not support it");
+
+        conn.client_supports_errinfo = true;
+        send_error_info(&conn, &mut writer, 1003, 1007, error_info, "test").await;
+        let expected = encode_share_data_pdu(
+            rdp::headers::ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(error_info)),
+            0,
+            1003,
+            1007,
+        )
+        .expect("encode");
+        assert_eq!(writer.0, expected);
+    }
+
+    /// A channel backend that owns a resource, released on drop the way
+    /// `RdpsndServer` stops its handler.
+    #[derive(Debug)]
+    struct ResourceChannel(Arc<AtomicBool>);
+
+    impl Drop for ResourceChannel {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    impl_as_any!(ResourceChannel);
+
+    impl SvcProcessor for ResourceChannel {
+        fn channel_name(&self) -> ChannelName {
+            ChannelName::from_static(b"testchn\0")
+        }
+
+        fn process(&mut self, _payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl SvcServerProcessor for ResourceChannel {}
+
+    struct NoopInput;
+
+    impl RdpServerInputHandler for NoopInput {
+        fn keyboard(&mut self, _event: KeyboardEvent) {}
+        fn mouse(&mut self, _event: MouseEvent) {}
+    }
+
+    // oracle: mutant RdpServer dropping ConnectionOutput::AdvancedInputOpened instead of telling the input handler
+    #[tokio::test]
+    async fn opening_ainput_reaches_the_input_handler() {
+        use ironrdp_dvc::pdu::{
+            CapabilitiesResponsePdu, CapsVersion, CreateResponsePdu, CreationStatus, DrdynvcClientPdu,
+        };
+
+        let opened = Arc::new(AtomicBool::new(false));
+        let mut server = RdpServer::builder()
+            .with_addr(([127, 0, 0, 1], 0))
+            .with_no_security()
+            .with_input_handler(AdvancedInputRecorder(Arc::clone(&opened)))
+            .with_display_handler(PendingDisplay)
+            .build();
+        let mut conn =
+            connection_with_started_drdynvc(dvc::DrdynvcServer::new().with_dynamic_channel(AInputHandler::new()));
+
+        server_send_drdynvc(
+            &mut server,
+            &mut conn,
+            DrdynvcClientPdu::Capabilities(CapabilitiesResponsePdu::new(CapsVersion::V3)),
+        )
+        .await;
+        let channel_id = conn
+            .get_svc_processor::<dvc::DrdynvcServer>()
+            .unwrap()
+            .get_channel_id_by_type::<AInputHandler>()
+            .unwrap();
+        assert!(!opened.load(Ordering::Acquire));
+        server_send_drdynvc(
+            &mut server,
+            &mut conn,
+            DrdynvcClientPdu::Create(CreateResponsePdu::new(channel_id, CreationStatus::OK)),
+        )
+        .await;
+
+        assert!(opened.load(Ordering::Acquire));
+    }
+
+    // oracle: spec MS-RDPEDISP §3.1.5.2 has the server apply each layout; take_monitor_layouts() keeps arrival order.
+    #[tokio::test]
+    async fn display_control_layouts_reach_the_display_in_order() {
+        use ironrdp_displaycontrol::pdu::{DisplayControlPdu, MonitorLayoutEntry};
+        use ironrdp_dvc::pdu::{
+            CapabilitiesResponsePdu, CapsVersion, CreateResponsePdu, CreationStatus, DataPdu, DrdynvcClientPdu,
+            DrdynvcDataPdu,
+        };
+
+        struct RecordingDisplay(Arc<StdMutex<Vec<DisplayControlMonitorLayout>>>);
+
+        #[async_trait::async_trait]
+        impl RdpServerDisplay for RecordingDisplay {
+            async fn size(&mut self) -> DesktopSize {
+                DesktopSize {
+                    width: 800,
+                    height: 600,
+                }
             }
-            None => CodecProperty::Ignore,
+
+            async fn updates(&mut self, _: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+                pending().await
+            }
+
+            fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
+                self.0.lock().unwrap().push(layout);
+            }
+        }
+
+        let requested = Arc::new(StdMutex::new(Vec::new()));
+        let mut server = RdpServer::builder()
+            .with_addr(([127, 0, 0, 1], 0))
+            .with_no_security()
+            .with_no_input()
+            .with_display_handler(RecordingDisplay(Arc::clone(&requested)))
+            .build();
+        let mut conn = connection_with_started_drdynvc(
+            dvc::DrdynvcServer::new()
+                .with_dynamic_channel(DisplayControlServer::new(DisplayControlCapabilities::single_monitor())),
+        );
+
+        server_send_drdynvc(
+            &mut server,
+            &mut conn,
+            DrdynvcClientPdu::Capabilities(CapabilitiesResponsePdu::new(CapsVersion::V3)),
+        )
+        .await;
+        let channel_id = conn
+            .get_svc_processor::<dvc::DrdynvcServer>()
+            .unwrap()
+            .get_channel_id_by_type::<DisplayControlServer>()
+            .unwrap();
+        server_send_drdynvc(
+            &mut server,
+            &mut conn,
+            DrdynvcClientPdu::Create(CreateResponsePdu::new(channel_id, CreationStatus::OK)),
+        )
+        .await;
+
+        let layout =
+            |width| DisplayControlMonitorLayout::new(&[MonitorLayoutEntry::new_primary(width, 768).unwrap()]).unwrap();
+        let (first, second) = (layout(1024), layout(1280));
+        for layout in [&first, &second] {
+            let data = encode_vec(&DisplayControlPdu::MonitorLayout(layout.clone())).unwrap();
+            server_send_drdynvc(
+                &mut server,
+                &mut conn,
+                DrdynvcClientPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(channel_id, data))),
+            )
+            .await;
+        }
+
+        assert_eq!(*requested.lock().unwrap(), [first, second]);
+    }
+
+    // oracle: spec MS-RDPEDISP §2.2.2.1, MaxNumMonitors is the number of monitors the server supports.
+    #[test]
+    fn display_control_advertises_the_display_monitor_count() {
+        for monitor_count in [1, 1024] {
+            assert_eq!(
+                display_control_capabilities(monitor_count).max_num_monitors(),
+                monitor_count
+            );
+        }
+    }
+
+    // oracle: mutant advertising no monitors, or a count DisplayControlCapabilities::new rejects.
+    #[test]
+    fn display_control_falls_back_to_a_single_monitor() {
+        for monitor_count in [0, 1025] {
+            assert_eq!(
+                display_control_capabilities(monitor_count),
+                DisplayControlCapabilities::single_monitor()
+            );
+        }
+    }
+
+    const DRDYNVC_CHANNEL_ID: u16 = 1004;
+
+    /// A connection on which `drdynvc` has started, as it does once the client joins the DRDYNVC channel.
+    fn connection_with_started_drdynvc(drdynvc: dvc::DrdynvcServer) -> ConnectionState {
+        let mut conn = ConnectionState::default();
+        conn.static_channels.insert(drdynvc);
+        conn.static_channels
+            .attach_channel_id(core::any::TypeId::of::<dvc::DrdynvcServer>(), DRDYNVC_CHANNEL_ID);
+        conn.get_svc_processor::<dvc::DrdynvcServer>().unwrap().start().unwrap();
+        conn
+    }
+
+    /// Hands one client DRDYNVC PDU to `server` the way its connection loop does, and returns whether it disconnects.
+    async fn server_send_drdynvc(
+        server: &mut RdpServer,
+        conn: &mut ConnectionState,
+        pdu: ironrdp_dvc::pdu::DrdynvcClientPdu,
+    ) -> bool {
+        let context = tcp_pdu_context();
+        let frame = ironrdp_svc::client_encode_svc_messages(
+            vec![SvcMessage::from(pdu)],
+            DRDYNVC_CHANNEL_ID,
+            context.user_channel_id,
+        )
+        .unwrap();
+        let mut writer = cliprdr_error_tests::CapturingWriter::default();
+        server
+            .handle_x224(
+                conn,
+                &mut writer,
+                context.io_channel_id,
+                context.user_channel_id,
+                None,
+                &frame,
+                None,
+            )
+            .await
+            .unwrap()
+    }
+
+    fn send_drdynvc(conn: &mut ConnectionState, pdu: ironrdp_dvc::pdu::DrdynvcClientPdu) -> Vec<ConnectionOutput> {
+        let frame = ironrdp_svc::client_encode_svc_messages(
+            vec![SvcMessage::from(pdu)],
+            DRDYNVC_CHANNEL_ID,
+            tcp_pdu_context().user_channel_id,
+        )
+        .unwrap();
+        conn.dispatch_pdu(&tcp_pdu_context(), Action::X224, &frame).unwrap()
+    }
+
+    /// A connection whose client opened the AInput and Display Control channels, with their IDs.
+    fn connection_with_builtin_dvcs() -> (ConnectionState, u32, u32) {
+        use ironrdp_dvc::pdu::{CreateResponsePdu, CreationStatus, DrdynvcClientPdu};
+
+        let (mut conn, ainput_id, display_control_id) = connection_offering_builtin_dvcs();
+        for id in [ainput_id, display_control_id] {
+            send_drdynvc(
+                &mut conn,
+                DrdynvcClientPdu::Create(CreateResponsePdu::new(id, CreationStatus::OK)),
+            );
+        }
+        (conn, ainput_id, display_control_id)
+    }
+
+    /// A connection that has offered the AInput and Display Control channels, which the client has not opened yet,
+    /// with their IDs.
+    fn connection_offering_builtin_dvcs() -> (ConnectionState, u32, u32) {
+        use ironrdp_dvc::pdu::{CapabilitiesResponsePdu, CapsVersion, DrdynvcClientPdu};
+
+        let mut conn = connection_with_started_drdynvc(
+            dvc::DrdynvcServer::new()
+                .with_dynamic_channel(AInputHandler::new())
+                .with_dynamic_channel(DisplayControlServer::new(DisplayControlCapabilities::single_monitor())),
+        );
+        send_drdynvc(
+            &mut conn,
+            DrdynvcClientPdu::Capabilities(CapabilitiesResponsePdu::new(CapsVersion::V3)),
+        );
+        let drdynvc = conn.get_svc_processor::<dvc::DrdynvcServer>().unwrap();
+        let ainput_id = drdynvc.get_channel_id_by_type::<AInputHandler>().unwrap();
+        let display_control_id = drdynvc.get_channel_id_by_type::<DisplayControlServer>().unwrap();
+        (conn, ainput_id, display_control_id)
+    }
+
+    fn ainput_mouse_move(ainput_id: u32, x: i32, y: i32) -> ironrdp_dvc::pdu::DrdynvcClientPdu {
+        use ironrdp_ainput::{ClientPdu, MouseEventFlags, MousePdu};
+        use ironrdp_dvc::pdu::{DataPdu, DrdynvcClientPdu, DrdynvcDataPdu};
+
+        let mouse = ClientPdu::Mouse(MousePdu {
+            time: 0,
+            flags: MouseEventFlags::MOVE,
+            x,
+            y,
+        });
+        DrdynvcClientPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
+            ainput_id,
+            encode_vec(&mouse).unwrap(),
+        )))
+    }
+
+    // oracle: mutant take_dvc_events handing over mouse events before the opened notice, or AInputHandler::start
+    // not reporting the opened channel
+    #[test]
+    fn opening_ainput_comes_before_its_mouse_events() {
+        use ironrdp_dvc::pdu::{CreateResponsePdu, CreationStatus, DrdynvcClientPdu};
+
+        let (mut conn, ainput_id, _) = connection_offering_builtin_dvcs();
+
+        // The channel opens and a mouse event arrives before anything takes what the channels received.
+        let drdynvc = conn.get_svc_processor::<dvc::DrdynvcServer>().unwrap();
+        for pdu in [
+            DrdynvcClientPdu::Create(CreateResponsePdu::new(ainput_id, CreationStatus::OK)),
+            ainput_mouse_move(ainput_id, 1, 2),
+        ] {
+            drdynvc.process(&encode_vec(&pdu).unwrap()).unwrap();
+        }
+        let outputs = conn.take_dvc_events();
+        assert!(
+            matches!(
+                outputs.as_slice(),
+                [
+                    ConnectionOutput::AdvancedInputOpened,
+                    ConnectionOutput::Mouse(MouseEvent::Move { x: 1, y: 2 })
+                ]
+            ),
+            "{outputs:?}"
+        );
+
+        let outputs = send_drdynvc(&mut conn, ainput_mouse_move(ainput_id, 3, 4));
+        assert!(
+            matches!(
+                outputs.as_slice(),
+                [ConnectionOutput::Mouse(MouseEvent::Move { x: 3, y: 4 })]
+            ),
+            "{outputs:?}"
+        );
+    }
+
+    // oracle: mutant that does not take what the built-in dynamic channels received after DRDYNVC processing.
+    #[test]
+    fn dynamic_channel_input_reaches_the_connection_outputs() {
+        use ironrdp_displaycontrol::pdu::{DisplayControlPdu, MonitorLayoutEntry};
+        use ironrdp_dvc::pdu::{DataPdu, DrdynvcClientPdu, DrdynvcDataPdu};
+
+        let (mut conn, ainput_id, display_control_id) = connection_with_builtin_dvcs();
+
+        let outputs = send_drdynvc(&mut conn, ainput_mouse_move(ainput_id, 1, 2));
+        assert!(matches!(
+            outputs.as_slice(),
+            [ConnectionOutput::Mouse(MouseEvent::Move { x: 1, y: 2 })]
+        ));
+
+        let layout = DisplayControlMonitorLayout::new(&[MonitorLayoutEntry::new_primary(800, 600).unwrap()]).unwrap();
+        let outputs = send_drdynvc(
+            &mut conn,
+            DrdynvcClientPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
+                display_control_id,
+                encode_vec(&DisplayControlPdu::MonitorLayout(layout.clone())).unwrap(),
+            ))),
+        );
+        let [ConnectionOutput::DisplayLayout(received)] = outputs.as_slice() else {
+            panic!("expected the received layout, got {outputs:?}");
         };
-        Codec { id, property }
+        assert_eq!(*received, layout);
     }
 
-    fn picked(codecs: &[Codec], remote_fx: bool, image_remote_fx: bool) -> Option<(u8, RemoteFxCodec)> {
-        pick_remotefx_codec(None, codecs, remote_fx, image_remote_fx).map(|(_, id, codec)| (id, codec))
+    /// Sends a key press and a mouse move over the core input path.
+    fn send_core_input(conn: &mut ConnectionState) -> Vec<ConnectionOutput> {
+        use ironrdp_pdu::input::fast_path::KeyboardFlags;
+        use ironrdp_pdu::input::mouse::PointerFlags;
+
+        let input = FastPathInput::new(vec![
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 30),
+            FastPathInputEvent::MouseEvent(ironrdp_pdu::input::MousePdu {
+                flags: PointerFlags::MOVE,
+                number_of_wheel_rotation_units: 0,
+                x_position: 12,
+                y_position: 34,
+            }),
+        ])
+        .unwrap();
+        conn.dispatch_pdu(&tcp_pdu_context(), Action::FastPath, &encode_vec(&input).unwrap())
+            .unwrap()
+    }
+
+    // oracle: mutant dropping core mouse input as soon as the Advanced Input channel opens.
+    #[test]
+    fn an_unused_advanced_input_channel_leaves_the_mouse_to_core_input() {
+        let (mut conn, _, _) = connection_with_builtin_dvcs();
+
+        assert!(matches!(
+            send_core_input(&mut conn).as_slice(),
+            [
+                ConnectionOutput::Keyboard(KeyboardEvent::Pressed { code: 30, .. }),
+                ConnectionOutput::Mouse(MouseEvent::Move { x: 12, y: 34 })
+            ]
+        ));
+    }
+
+    // oracle: mutant delivering core mouse input while Advanced Input owns the mouse.
+    #[test]
+    fn core_mouse_input_is_dropped_while_advanced_input_owns_the_mouse() {
+        let (mut conn, ainput_id, _) = connection_with_builtin_dvcs();
+        send_drdynvc(&mut conn, ainput_mouse_move(ainput_id, 1, 2));
+
+        assert!(matches!(
+            send_core_input(&mut conn).as_slice(),
+            [ConnectionOutput::Keyboard(KeyboardEvent::Pressed { code: 30, .. })]
+        ));
+    }
+
+    // oracle: mutant keeping Advanced Input mouse ownership after the client closes the channel.
+    #[test]
+    fn closing_advanced_input_returns_the_mouse_to_core_input() {
+        use ironrdp_dvc::pdu::{ClosePdu, DrdynvcClientPdu};
+
+        let (mut conn, ainput_id, _) = connection_with_builtin_dvcs();
+        send_drdynvc(&mut conn, ainput_mouse_move(ainput_id, 1, 2));
+        send_drdynvc(&mut conn, DrdynvcClientPdu::Close(ClosePdu::new(ainput_id)));
+
+        assert!(matches!(
+            send_core_input(&mut conn).as_slice(),
+            [
+                ConnectionOutput::Keyboard(KeyboardEvent::Pressed { code: 30, .. }),
+                ConnectionOutput::Mouse(MouseEvent::Move { x: 12, y: 34 })
+            ]
+        ));
+    }
+
+    fn tcp_pdu_context() -> PduContext {
+        PduContext {
+            io_channel_id: 1003,
+            user_channel_id: 1007,
+            message_channel_id: None,
+            udp_available: false,
+            now_ms: 0,
+        }
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 and §2.2.8.1.1.3.1.1.3 decide the press, release and move.
+    #[test]
+    fn fast_path_input_becomes_input_outputs_in_wire_order() {
+        use ironrdp_pdu::input::fast_path::KeyboardFlags;
+        use ironrdp_pdu::input::mouse::PointerFlags;
+
+        let context = tcp_pdu_context();
+        let mut conn = ConnectionState::default();
+        let input = FastPathInput::new(vec![
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 30),
+            FastPathInputEvent::MouseEvent(ironrdp_pdu::input::MousePdu {
+                flags: PointerFlags::MOVE,
+                number_of_wheel_rotation_units: 0,
+                x_position: 12,
+                y_position: 34,
+            }),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 30),
+        ])
+        .unwrap();
+        let outputs = conn
+            .dispatch_pdu(&context, Action::FastPath, &encode_vec(&input).unwrap())
+            .unwrap();
+        assert!(matches!(
+            outputs.as_slice(),
+            [
+                ConnectionOutput::Keyboard(KeyboardEvent::Pressed {
+                    code: 30,
+                    extended: false
+                }),
+                ConnectionOutput::Mouse(MouseEvent::Move { x: 12, y: 34 }),
+                ConnectionOutput::Keyboard(KeyboardEvent::Released {
+                    code: 30,
+                    extended: false
+                }),
+            ]
+        ));
+    }
+
+    // oracle: mutant ignoring a client Shutdown Request PDU.
+    #[test]
+    fn shutdown_request_becomes_a_disconnect_output() {
+        let context = tcp_pdu_context();
+        let mut conn = ConnectionState::default();
+        let encoded = encode_share_data_pdu(rdp::headers::ShareDataPdu::ShutdownRequest, 0, 1003, 1007).unwrap();
+        let payload = mcs::decode_send_data_indication(&encoded).unwrap();
+        let frame = encode_vec(&X224(SendDataRequest {
+            initiator_id: 1007,
+            channel_id: 1003,
+            user_data: payload.user_data.into(),
+        }))
+        .unwrap();
+        assert!(matches!(
+            conn.dispatch_pdu(&context, Action::X224, &frame).unwrap().as_slice(),
+            [ConnectionOutput::Disconnect]
+        ));
+    }
+
+    struct PendingDisplay;
+
+    #[async_trait::async_trait]
+    impl RdpServerDisplay for PendingDisplay {
+        async fn size(&mut self) -> DesktopSize {
+            pending().await
+        }
+
+        async fn updates(&mut self, _: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+            pending().await
+        }
+    }
+
+    struct FixedDisplay(DesktopSize);
+
+    #[async_trait::async_trait]
+    impl RdpServerDisplay for FixedDisplay {
+        async fn size(&mut self) -> DesktopSize {
+            self.0
+        }
+
+        async fn updates(&mut self, _: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+            pending().await
+        }
+
+        async fn monitor_count(&mut self) -> u32 {
+            2
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_bound_display_call_restores_authenticated_display() {
+        let expected = DesktopSize {
+            width: 1280,
+            height: 720,
+        };
+        let bound = Arc::new(StdMutex::new(BoundDisplayState {
+            display: Some(Box::new(PendingDisplay)),
+            ..BoundDisplayState::default()
+        }));
+        let mut slot = BoundDisplaySlot::new(Box::new(FixedDisplay(expected)), Arc::clone(&bound));
+
+        assert!(tokio::time::timeout(Duration::ZERO, slot.size()).await.is_err());
+        assert!(bound.lock().expect("bound display lock poisoned").display.is_some());
+    }
+
+    #[tokio::test]
+    async fn bound_display_forwards_monitor_count() {
+        let bound = Arc::new(StdMutex::new(BoundDisplayState {
+            display: Some(Box::new(FixedDisplay(DesktopSize {
+                width: 1280,
+                height: 720,
+            }))),
+            ..BoundDisplayState::default()
+        }));
+        let mut slot = BoundDisplaySlot::new(Box::new(PendingDisplay), Arc::clone(&bound));
+        assert_eq!(slot.monitor_count().await, 2);
+        bound.lock().unwrap().clear();
+        assert_eq!(slot.monitor_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_connection_drops_bound_resources_and_credentials() {
+        let display = Arc::new(StdMutex::new(BoundDisplayState {
+            display: Some(Box::new(PendingDisplay)),
+            ..BoundDisplayState::default()
+        }));
+        let input: Arc<StdMutex<Option<Box<dyn RdpServerInputHandler>>>> =
+            Arc::new(StdMutex::new(Some(Box::new(NoopInput))));
+        let credentials = Arc::new(StdMutex::new(Some(Credentials {
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+            domain: None,
+        })));
+        let connection = async {
+            let _binding = BoundConnectionGuard {
+                display: Arc::clone(&display),
+                input: Arc::clone(&input),
+                credentials: Arc::clone(&credentials),
+            };
+            pending::<()>().await;
+        };
+        assert!(tokio::time::timeout(Duration::ZERO, connection).await.is_err());
+        assert!(display.lock().unwrap().display.is_none());
+        assert!(input.lock().unwrap().is_none());
+        assert!(credentials.lock().unwrap().is_none());
     }
 
     #[test]
-    fn remotefx_wins_over_image_remotefx_in_either_order() {
-        // mstsc lists ImageRemoteFX (5) first and RemoteFX (3) last.
-        let mstsc = [
-            listed_codec(5, Some(RemoteFxCodec::ImageRemoteFx)),
-            listed_codec(1, None),
-            listed_codec(3, Some(RemoteFxCodec::RemoteFx)),
-        ];
-        assert_eq!(picked(&mstsc, true, true), Some((3, RemoteFxCodec::RemoteFx)));
-        let reversed = [
-            listed_codec(3, Some(RemoteFxCodec::RemoteFx)),
-            listed_codec(1, None),
-            listed_codec(5, Some(RemoteFxCodec::ImageRemoteFx)),
-        ];
-        assert_eq!(picked(&reversed, true, true), Some((3, RemoteFxCodec::RemoteFx)));
+    fn a_cleared_connection_cannot_restore_an_old_display_lease() {
+        let display = Arc::new(StdMutex::new(BoundDisplayState {
+            display: Some(Box::new(PendingDisplay)),
+            ..BoundDisplayState::default()
+        }));
+        let lease = BoundDisplayLease::take(&display).unwrap();
+        display.lock().unwrap().clear();
+        drop(lease);
+        assert!(display.lock().unwrap().display.is_none());
     }
 
-    #[test]
-    fn only_a_codec_the_server_enables_is_picked() {
-        let both = [
-            listed_codec(5, Some(RemoteFxCodec::ImageRemoteFx)),
-            listed_codec(3, Some(RemoteFxCodec::RemoteFx)),
-        ];
-        assert_eq!(picked(&both, false, true), Some((5, RemoteFxCodec::ImageRemoteFx)));
-        assert_eq!(picked(&both, true, false), Some((3, RemoteFxCodec::RemoteFx)));
-        assert_eq!(picked(&both, false, false), None);
+    #[tokio::test]
+    async fn run_connection_releases_the_static_channels() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        struct ResourceFactory(Arc<AtomicBool>);
+        impl StaticChannelFactory for ResourceFactory {
+            fn attach(&self, acceptor: &mut Acceptor) {
+                acceptor.attach_static_channel(ResourceChannel(Arc::clone(&self.0)));
+            }
+        }
+
+        let released = Arc::new(AtomicBool::new(false));
+        let mut server = RdpServer::builder()
+            .with_addr(([127, 0, 0, 1], 0))
+            .with_no_security()
+            .with_no_input()
+            .with_no_display()
+            .with_static_channel_factory(Box::new(ResourceFactory(Arc::clone(&released))))
+            .build();
+
+        // The client negotiates and then vanishes, so the connection ends in
+        // finalization, after its channel backends were built: the path an
+        // embedder's accept loop sees when a client drops mid-handshake.
+        let (mut client, server_side) = tokio::io::duplex(4096);
+        let client = async move {
+            let request = nego::ConnectionRequest {
+                nego_data: None,
+                flags: nego::RequestFlags::empty(),
+                protocol: nego::SecurityProtocol::empty(),
+                correlation_info: None,
+            };
+            let request = encode_vec(&X224(request)).expect("encode connection request");
+            client.write_all(&request).await.expect("send connection request");
+            let mut confirm = [0u8; 128];
+            let read = client.read(&mut confirm).await.expect("read connection confirm");
+            let _ = decode::<X224<nego::ConnectionConfirm>>(&confirm[..read]).expect("server answered the negotiation");
+        };
+        let _ = tokio::join!(server.run_connection(server_side), client);
+
+        assert!(
+            released.load(Ordering::Relaxed),
+            "the channel backends of a finished connection must be released, not held until the next client"
+        );
+    }
+}
+
+/// The server role must drive [`CliprdrServer::drive_timeouts`] on a timer; see
+/// [`CLIPRDR_DRIVE_TIMEOUTS_INTERVAL`].
+#[cfg(test)]
+mod cliprdr_timeout_tests {
+    use core::any::TypeId;
+    use core::sync::atomic::AtomicU64;
+
+    use ironrdp_cliprdr::Cliprdr;
+    use ironrdp_cliprdr::backend::CliprdrBackend;
+    use ironrdp_cliprdr::pdu::{
+        Capabilities, ClipboardFormat, ClipboardFormatId, ClipboardFormatName, ClipboardGeneralCapabilityFlags,
+        ClipboardPdu, ClipboardProtocolVersion, FileContentsRequest, FileContentsResponse, FormatDataRequest,
+        FormatDataResponse, FormatList, LockDataId,
+    };
+    use ironrdp_core::{Encode as _, WriteCursor, impl_as_any};
+
+    use super::*;
+
+    /// The clipboard channel dates locks from [`CliprdrBackend::now_ms`], so the
+    /// test owns the clock rather than sleeping.
+    #[derive(Debug)]
+    struct ClockBackend(Arc<AtomicU64>);
+
+    impl_as_any!(ClockBackend);
+
+    impl CliprdrBackend for ClockBackend {
+        fn temporary_directory(&self) -> &str {
+            "."
+        }
+
+        fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+            ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA
+                | ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
+                | ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+        }
+
+        fn on_ready(&mut self) {}
+        fn on_request_format_list(&mut self) {}
+        fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
+        fn on_remote_copy(&mut self, _: &[ClipboardFormat]) {}
+        fn on_format_data_request(&mut self, _: FormatDataRequest) {}
+        fn on_format_data_response(&mut self, _: FormatDataResponse<'_>) {}
+        fn on_file_contents_request(&mut self, _: FileContentsRequest) {}
+        fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
+        fn on_lock(&mut self, _: LockDataId) {}
+        fn on_unlock(&mut self, _: LockDataId) {}
+
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
     }
 
+    fn encode_pdu(pdu: &ClipboardPdu<'_>) -> Vec<u8> {
+        let mut buf = vec![0u8; pdu.size()];
+        pdu.encode(&mut WriteCursor::new(&mut buf)).unwrap();
+        buf
+    }
+
+    fn capabilities_buf() -> Vec<u8> {
+        encode_pdu(&ClipboardPdu::Capabilities(Capabilities::new(
+            ClipboardProtocolVersion::V2,
+            ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA
+                | ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
+                | ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES,
+        )))
+    }
+
+    fn format_list_buf(formats: &[ClipboardFormat]) -> Vec<u8> {
+        encode_pdu(&ClipboardPdu::FormatList(
+            FormatList::new_unicode(formats, true).unwrap(),
+        ))
+    }
+
+    fn file_format_list_buf() -> Vec<u8> {
+        format_list_buf(&[ClipboardFormat {
+            id: ClipboardFormatId(49171),
+            name: Some(ClipboardFormatName::new("FileGroupDescriptorW")),
+        }])
+    }
+
+    fn text_format_list_buf() -> Vec<u8> {
+        format_list_buf(&[ClipboardFormat {
+            id: ClipboardFormatId::CF_UNICODETEXT,
+            name: None,
+        }])
+    }
+
+    fn connection_with_cliprdr(clock: &Arc<AtomicU64>) -> ConnectionState {
+        let cliprdr: CliprdrServer = Cliprdr::with_lock_timeouts(
+            Box::new(ClockBackend(Arc::clone(clock))),
+            Duration::from_millis(100),
+            Duration::from_secs(60 * 60),
+        );
+
+        let mut conn = ConnectionState::default();
+        conn.static_channels.insert(cliprdr);
+        // Returns the *previous* id, so `None` is the expected first attach.
+        conn.static_channels
+            .attach_channel_id(TypeId::of::<CliprdrServer>(), 1004);
+
+        conn
+    }
+
+    /// An expired lock is released once its inactivity timeout elapses -- but
+    /// only because something drove the sweep.
+    // oracle: mutant discarding the Unlock PDU the sweep produced, or sending it inside the inactivity window.
     #[test]
-    fn image_remotefx_is_picked_when_the_client_lists_no_remotefx() {
-        let image_only = [
-            listed_codec(1, None),
-            listed_codec(5, Some(RemoteFxCodec::ImageRemoteFx)),
-        ];
-        assert_eq!(picked(&image_only, true, true), Some((5, RemoteFxCodec::ImageRemoteFx)));
-        assert_eq!(picked(&[listed_codec(1, None)], true, true), None);
-        assert_eq!(picked(&[], true, true), None);
+    fn an_expired_lock_is_released_when_the_sweep_is_driven() {
+        let clock = Arc::new(AtomicU64::new(0));
+        let mut conn = connection_with_cliprdr(&clock);
+
+        let cliprdr = conn.get_svc_processor::<CliprdrServer>().unwrap();
+        cliprdr.process(&capabilities_buf()).unwrap();
+        // Files on the remote clipboard make the channel lock it (2.2.4.1).
+        let messages = cliprdr.process(&file_format_list_buf()).unwrap();
+        assert!(
+            messages.len() >= 2,
+            "a file FormatList must answer FormatListResponse AND send LockData, got {} message(s)",
+            messages.len()
+        );
+
+        // The remote clipboard changes: the lock expires but is deliberately
+        // NOT released yet, because downloads from it may still be in flight.
+        conn.get_svc_processor::<CliprdrServer>()
+            .unwrap()
+            .process(&text_format_list_buf())
+            .unwrap();
+
+        assert!(
+            conn.drive_cliprdr_timeouts(1002).unwrap().is_empty(),
+            "a lock that expired 0ms ago is still inside its inactivity window"
+        );
+
+        clock.store(500, Ordering::SeqCst);
+        assert!(
+            matches!(
+                conn.drive_cliprdr_timeouts(1002).unwrap().as_slice(),
+                [ConnectionOutput::ResponseFrame(_)]
+            ),
+            "past the inactivity timeout the sweep must emit an Unlock PDU; \
+             no output means the server leaks the lock for the rest of the session"
+        );
+    }
+
+    /// A session without a clipboard channel must not be an error path: the
+    /// timer fires for every connection.
+    // oracle: mutant failing the sweep on a connection without a clipboard channel.
+    #[test]
+    fn a_session_without_a_clipboard_channel_sweeps_quietly() {
+        let mut conn = ConnectionState::default();
+
+        assert!(conn.drive_cliprdr_timeouts(1002).unwrap().is_empty());
     }
 }
 
@@ -7034,7 +10614,11 @@ mod clipboard_completion_tests {
     #[test]
     fn lease_queued_before_retirement_cannot_release_a_replacement_sessions_lock() {
         let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let event = ServerEvent::ClipboardLease { active: active.clone(), id: 7, retain: false };
+        let event = ServerEvent::ClipboardLease {
+            active: active.clone(),
+            id: 7,
+            retain: false,
+        };
         active.store(false, std::sync::atomic::Ordering::Release);
         assert!(live_clipboard_event(event).is_none());
     }
@@ -7085,7 +10669,7 @@ mod clipboard_completion_tests {
             },
             ServerEvent::Clipboard(message(2)),
         ];
-        prioritize_batch(&mut events);
+        macrdp::prioritize_batch(&mut events);
         assert!(matches!(events[0], ServerEvent::SessionClipboard { .. }));
         assert!(matches!(events[1], ServerEvent::Clipboard(_)));
         assert!(matches!(events[2], ServerEvent::Egfx(_)));

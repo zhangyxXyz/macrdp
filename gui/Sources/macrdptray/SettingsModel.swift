@@ -18,6 +18,7 @@ private struct ConfigurationReview: Error { let warnings: [String] }
 // exactly as before. Only declarative config lives in the draft.
 final class SettingsModel: ObservableObject {
     unowned let controller: AppController
+    let isSample: Bool
 
     /// Config exactly as last read from disk (all keys, GUI-managed or not).
     /// The draft compares against this verbatim; legacy-key back-compat (e.g.
@@ -41,8 +42,23 @@ final class SettingsModel: ObservableObject {
     /// main-menu "Section" items can navigate the window too.
     @Published var section: SettingsSection = .status
 
+    /// A model over `sample` instead of the on-disk config, for
+    /// `--render-screenshots`: reads and writes nothing.
+    init(controller: AppController, sample: [String: String]) {
+        self.controller = controller
+        self.isSample = true
+        self.saved = sample
+        self.draft = sample
+        capabilities = try? ServerCapabilities(data: Data("""
+        {"schema_version":1,"features":["config_validation","modifier_layout"],
+         "supported_config_keys":["NETWORK_AUTODETECT","MODIFIER_LAYOUT","RESOLUTION_POLICY",
+         "LIVE_RESIZE","VD_HIDPI","DISPLAY_WAKE_TIMEOUT_SECS","MAIN_DISPLAY_WHILE_CONNECTED","MULTI_MONITOR"]}
+        """.utf8))
+    }
+
     init(controller: AppController) {
         self.controller = controller
+        self.isSample = false
         controller.ensureConfigExists()
         let loaded = Result { try ConfigDocument(data: Data(contentsOf: controller.configURL)) }
         let document = try? loaded.get()
@@ -173,15 +189,31 @@ final class SettingsModel: ObservableObject {
         // already enables VD when a mode is chosen, so this can't fight a VD-off.
         if (draft["VIRTUAL_DISPLAY"] ?? "0") != "1" {
             if modeActive { draft["PRIMARY_MODE"] = "none" }
+            if draft["RESTORE_WINDOWS_ON_DISCONNECT"] == "1" {
+                draft["RESTORE_WINDOWS_ON_DISCONNECT"] = "0"
+            }
             if draft["CAPTURE_PRIMARY"] == "1" { draft["CAPTURE_PRIMARY"] = "0" }
         }
         // No headless mode => clear the lock/unlock pair. Both only run inside the
         // headless session watcher, so without a mode the server ignores them
         // (with a startup warning) and a stale ON would silently re-arm the moment
         // a mode is picked again. `primaryMode` honors a legacy CAPTURE_PRIMARY=1.
+        // The main-display switch is for plain virtual-display mode: the
+        // headless modes do it themselves, and the server refuses both.
+        if (draft["VIRTUAL_DISPLAY"] ?? "0") != "1" || primaryMode != "none" {
+            if draft["MAIN_DISPLAY_WHILE_CONNECTED"] == "1" {
+                draft["MAIN_DISPLAY_WHILE_CONNECTED"] = "0"
+            }
+        }
         if primaryMode == "none" {
             if draft["LOCK_ON_DISCONNECT"] == "1" { draft["LOCK_ON_DISCONNECT"] = "0" }
             if draft["AUTO_UNLOCK"] == "1" { draft["AUTO_UNLOCK"] = "0" }
+        }
+        // Multi-monitor only where the server accepts it: it refuses to start
+        // with --multi-monitor and no virtual display, a headless mode, or
+        // --no-client-resolution (in EXTRA_FLAGS).
+        if draft["MULTI_MONITOR"] == "1" && !multiMonitorAllowed {
+            draft["MULTI_MONITOR"] = "0"
         }
         // Tunnel off => clear the video-migrate child. Tunnel on + migrate on =>
         // ensure H.264 (the migrate toggle is UI-disabled until the tunnel is on,
@@ -191,6 +223,15 @@ final class SettingsModel: ObservableObject {
         } else if (draft["UDP_MIGRATE_EGFX"] ?? "0") == "1" {
             draft["ENABLE_H264"] = "1"
         }
+    }
+
+    // MARK: - Multi-monitor
+
+    /// Whether `MULTI_MONITOR` can be on: the server needs the virtual display
+    /// and refuses it with a headless mode or `--no-client-resolution`. (A HiDPI
+    /// virtual display is fine: multi-monitor sessions run at 1x.)
+    var multiMonitorAllowed: Bool {
+        return bool("VIRTUAL_DISPLAY") && primaryMode == "none" && resolutionPolicy == "client"
     }
 
     // MARK: - Network bind (loopback <-> all interfaces, port preserved)
@@ -358,6 +399,12 @@ final class SettingsModel: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url,
               let bundle = Bundle(url: url)?.bundleIdentifier else { return }
+        // The id is the app's own claim; refuse one that isn't a plain bundle
+        // id rather than write it into config.env (see ConfigSafety.swift).
+        guard isValidBundleIdentifier(bundle) else {
+            NSSound.beep()
+            return
+        }
         var list = excludeList()
         list.append(bundle)
         setExcludeList(list)

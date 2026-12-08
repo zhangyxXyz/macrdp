@@ -8,11 +8,20 @@ use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandl
 #[cfg(not(target_os = "macos"))]
 use tracing::trace;
 
-/// Shared cell the vendored server fills with the connected client's Windows
-/// keyboard-layout identifier (KLID); 0 = unknown / not announced. Read by the
-/// input handler to auto-select a non-US layout when `--keyboard-layout` isn't
-/// given. Mirrors the `display_suppressed` shared-flag pattern.
-pub type SharedKeyboardLayout = std::sync::Arc<std::sync::atomic::AtomicU32>;
+/// What the connected client announced about its keyboard, filled per
+/// connection by `conn_hooks::KeyboardLayoutHook`. Read by the input handler to
+/// auto-select a non-US layout when `--keyboard-layout` isn't given.
+#[derive(Debug, Default)]
+pub struct ClientKeyboard {
+    /// The client's Windows keyboard-layout identifier (KLID); 0 = unknown /
+    /// not announced.
+    pub klid: std::sync::atomic::AtomicU32,
+    /// The client runs on macOS (General capability set platform), so its
+    /// keyboard has Mac key labels.
+    pub mac_client: std::sync::atomic::AtomicBool,
+}
+
+pub type SharedKeyboardLayout = std::sync::Arc<ClientKeyboard>;
 
 // Display changes initiated by the server must invalidate the mouse mapping
 // immediately. The TTL below still handles external arrangement changes.
@@ -30,10 +39,37 @@ pub struct MacInputHandler {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     desktop_size: crate::capture::SharedDesktopSize,
     /// Records mouse-button-down timestamps so the H.264 path can lower its
-    /// keyframe threshold briefly after a click. `None` unless `--enable-h264`.
+    /// keyframe threshold briefly after a click. `None` with `--no-h264`.
     click_signal: Option<crate::capture::ClickSignal>,
+    /// Shared with `InputRelease`, so the connection hook can release what a
+    /// connection left pressed when it ends (the server owns this handler).
     #[cfg(target_os = "macos")]
-    inner: macos::Inner,
+    inner: std::sync::Arc<std::sync::Mutex<macos::Inner>>,
+}
+
+/// Releases the keys, buttons and modifiers the ended connection left pressed
+/// on the Mac. `conn_hooks::InputReleaseHook` calls it from `on_disconnected`.
+#[derive(Clone)]
+pub struct InputRelease {
+    #[cfg(target_os = "macos")]
+    inner: std::sync::Arc<std::sync::Mutex<macos::Inner>>,
+}
+
+impl InputRelease {
+    pub fn release_all(&self, why: &'static str) {
+        #[cfg(target_os = "macos")]
+        lock_inner(&self.inner).release_all(why);
+        #[cfg(not(target_os = "macos"))]
+        let _ = why;
+    }
+}
+
+/// A panic while the lock was held leaves the state as it was; input goes on.
+#[cfg(target_os = "macos")]
+fn lock_inner(inner: &std::sync::Mutex<macos::Inner>) -> std::sync::MutexGuard<'_, macos::Inner> {
+    inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl MacInputHandler {
@@ -67,15 +103,36 @@ impl MacInputHandler {
             desktop_size,
             click_signal,
             #[cfg(target_os = "macos")]
-            inner,
+            inner: std::sync::Arc::new(std::sync::Mutex::new(inner)),
         })
+    }
+
+    /// The handle `conn_hooks::InputReleaseHook` uses when a connection ends.
+    pub fn release_handle(&self) -> InputRelease {
+        InputRelease {
+            #[cfg(target_os = "macos")]
+            inner: std::sync::Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl MacInputHandler {
+    /// --multi-monitor: share the cell the multi-monitor capture fills, so a
+    /// pointer event goes to the monitor it lands on.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    pub fn with_active_monitors(self, monitors: crate::multi_monitor::ActiveMonitors) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            lock_inner(&self.inner).active_monitors = monitors;
+        }
+        self
     }
 }
 
 impl RdpServerInputHandler for MacInputHandler {
     fn keyboard(&mut self, event: KeyboardEvent) {
         #[cfg(target_os = "macos")]
-        self.inner.keyboard(event);
+        lock_inner(&self.inner).keyboard(event);
         #[cfg(not(target_os = "macos"))]
         trace!(?event, "keyboard event (stub)");
     }
@@ -100,7 +157,7 @@ impl RdpServerInputHandler for MacInputHandler {
         {
             let (width, height) = self.desktop_size.get_for_input();
             let letterbox = self.desktop_size.letterbox();
-            self.inner.mouse(event, width, height, letterbox);
+            lock_inner(&self.inner).mouse(event, width, height, letterbox);
         }
         #[cfg(not(target_os = "macos"))]
         trace!(?event, "mouse event (stub)");
@@ -119,6 +176,24 @@ impl RdpServerInputHandler for MacInputHandler {
 ///   screen edge rather than off-screen.
 ///
 /// Pure (no platform deps) so it's unit-tested on every target.
+/// --multi-monitor: desktop point `(x, y)` on monitor `(mx, my, mw, mh)`
+/// (desktop pixels), mapped onto that monitor's display at global bounds
+/// `(ox, oy, w, h)` (points). A point off the monitor (in a gap) is clamped to
+/// its nearest edge.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn map_onto_monitor(
+    (x, y): (u16, u16),
+    (mx, my, mw, mh): (u16, u16, u16, u16),
+    (ox, oy, w, h): (f64, f64, f64, f64),
+) -> (f64, f64) {
+    let local = |p: u16, start: u16, len: u16| {
+        f64::from(p.saturating_sub(start).min(len.saturating_sub(1)))
+    };
+    let sx = w / f64::from(mw.max(1));
+    let sy = h / f64::from(mh.max(1));
+    (ox + local(x, mx, mw) * sx, oy + local(y, my, mh) * sy)
+}
+
 fn map_client_to_display(
     x: u16,
     y: u16,
@@ -169,6 +244,42 @@ fn map_client_to_display(
     )
 }
 
+/// The inverse of [`map_client_to_display`]: a point offset `(mx, my)` in the
+/// `sw`x`sh` display (points) to the client frame (`dw`x`dh` pixels), for a
+/// Pointer Position Update. Rounded and clamped into the frame.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn map_display_to_client(
+    mx: f64,
+    my: f64,
+    dw: u16,
+    dh: u16,
+    sw: f64,
+    sh: f64,
+    letterbox: bool,
+) -> (u16, u16) {
+    let dwf = f64::from(dw.max(1));
+    let dhf = f64::from(dh.max(1));
+    let sw = sw.max(1.0);
+    let sh = sh.max(1.0);
+    let (x, y) = if letterbox {
+        let mac_aspect = sw / sh;
+        let (cw, ch) = if dwf / dhf > mac_aspect {
+            (dhf * mac_aspect, dhf)
+        } else {
+            (dwf, dwf / mac_aspect)
+        };
+        let off_x = (dwf - cw) / 2.0;
+        let off_y = (dhf - ch) / 2.0;
+        (mx / sw * cw + off_x, my / sh * ch + off_y)
+    } else {
+        (mx * dwf / sw, my * dhf / sh)
+    };
+    (
+        x.round().clamp(0.0, dwf - 1.0) as u16,
+        y.round().clamp(0.0, dhf - 1.0) as u16,
+    )
+}
+
 /// macOS virtual keycodes whose `Ctrl+<key>` combo is remapped to `Cmd+<key>`
 /// under --map-ctrl-to-cmd: C V X A Z S F N T W O P R G , (copy / paste / cut /
 /// select-all / undo / save / find / new / new-tab / close / open / print /
@@ -211,6 +322,40 @@ fn is_remappable_shortcut(vk: u16) -> bool {
 /// way `map_client_to_display` is; the impure inputs are gathered by
 /// `Inner::click_remap_active`, which checks the cheap flags through this
 /// function first and only then pays for the frontmost-app lookup.
+/// How `Inner::key` handles a key in the translated block while a non-US
+/// layout is active.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum LayoutRoute {
+    /// Translate the key-down to a character and post it as a string. With
+    /// `release_keycode`, the key is down as a keycode (an earlier Ctrl+K
+    /// down or repeat): post that keycode's up first.
+    Translate { release_keycode: bool },
+    /// Post the keycode, as with no layout.
+    Keycode,
+    /// Swallow the key-up of a translated key-down (its string already went
+    /// out as a key-down and key-up of keycode 0).
+    Swallow,
+}
+
+/// The route of one event of a key in the translated block under a non-US
+/// layout. `plain` means no Cmd/Ctrl is held now; `keycode_held` means the
+/// key's last key-down went out as a keycode. The key-up follows the last
+/// key-down, not the modifiers held at the key-up: Ctrl+K down goes out as a
+/// keycode, so its up must too, also when Ctrl is released first. An
+/// auto-repeat down after Ctrl is released is translated, so the keycode is
+/// released first and the up is swallowed.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn layout_route(down: bool, plain: bool, keycode_held: bool) -> LayoutRoute {
+    match (down, plain, keycode_held) {
+        (true, true, held) => LayoutRoute::Translate {
+            release_keycode: held,
+        },
+        (true, false, _) | (false, _, true) => LayoutRoute::Keycode,
+        (false, _, false) => LayoutRoute::Swallow,
+    }
+}
+
 fn should_remap_click(remap_on: bool, ctrl: bool, cmd: bool, alt: bool, excluded: bool) -> bool {
     remap_on && ctrl && !cmd && !alt && !excluded
 }
@@ -225,6 +370,50 @@ fn is_activating_click(left_button: bool, cmd: bool, ctrl: bool) -> bool {
     left_button && !cmd && !ctrl
 }
 
+/// Non-modifier keys this server posted a key-down for on the Mac and no
+/// key-up yet, by macOS virtual keycode.
+///
+/// No key-up comes for a key that was down when the connection ended (a
+/// dropped link, a killed client, a takeover): the Mac keeps it pressed until
+/// the same key is pressed again, for the local user and the next client.
+/// `Inner::release_all` posts a key-up for each key in this set. Modifiers are
+/// tracked apart, in `ModifierState`, because they are posted as FlagsChanged.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Default)]
+struct HeldKeys {
+    down: std::collections::BTreeSet<u16>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl HeldKeys {
+    /// Record a posted key-down (`down`) or key-up of `vk`.
+    fn note(&mut self, vk: u16, down: bool) {
+        if down {
+            self.down.insert(vk);
+        } else {
+            self.down.remove(&vk);
+        }
+    }
+
+    /// Forget every held key; returns them (ascending) for the caller to post
+    /// a key-up each.
+    fn take_all(&mut self) -> Vec<u16> {
+        std::mem::take(&mut self.down).into_iter().collect()
+    }
+}
+
+/// What releases held input on the Mac (see `resync_plan`).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum ResyncTrigger {
+    /// A connection ended or a new one began.
+    ConnectionEdge,
+    /// The client's window got the focus back (`keystate::FocusIn`).
+    FocusIn,
+    /// No input for `mods_resync_idle_ms()`.
+    IdleGap,
+}
+
 /// What `resync_modifiers_if_stale` must do for one trigger. Split out pure —
 /// like `should_remap_click` — so the decision table is unit-tested on every
 /// target; the method itself only gathers the inputs and performs the effects.
@@ -232,27 +421,31 @@ fn is_activating_click(left_button: bool, cmd: bool, ctrl: bool) -> bool {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct ResyncPlan {
     /// Buttons to release with a synthetic Up (left, right, middle). Only on a
-    /// connection edge: an idle gap must never drop a drag in progress.
+    /// connection edge: an idle gap must never drop a drag in progress, and
+    /// mstsc sends the button-down of the click that gives it the focus
+    /// before its focus-in Synchronize.
     release_buttons: [bool; 3],
-    /// Drop `remapped_keys` and the click latch. Connection edge only —
-    /// clearing the latch on an idle gap would undo the down/up consistency fix.
-    clear_gesture_state: bool,
+    /// Post a key-up for each held key and remapped key, and forget the
+    /// per-key state. On a connection edge and a focus-in: no key-up comes
+    /// for a key released in another window.
+    release_keys: bool,
+    /// Drop the click latch. Connection edge only — clearing it while a
+    /// button can still be down would undo the down/up consistency fix.
+    clear_click_latch: bool,
     /// Post the `FlagsChanged` that releases held modifiers. Gated on a
     /// modifier actually being held, so a clean reconnect doesn't bother macOS.
     post_flags_changed: bool,
 }
 
-/// `reconnected`: a new served connection began. `buttons_down`: left, right,
-/// middle as currently tracked. `mods_held`: any non-lock modifier is held.
+/// `buttons_down`: left, right, middle as currently tracked. `mods_held`: any
+/// non-lock modifier is held.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn resync_plan(reconnected: bool, buttons_down: [bool; 3], mods_held: bool) -> ResyncPlan {
+fn resync_plan(trigger: ResyncTrigger, buttons_down: [bool; 3], mods_held: bool) -> ResyncPlan {
+    let edge = trigger == ResyncTrigger::ConnectionEdge;
     ResyncPlan {
-        release_buttons: if reconnected {
-            buttons_down
-        } else {
-            [false; 3]
-        },
-        clear_gesture_state: reconnected,
+        release_buttons: if edge { buttons_down } else { [false; 3] },
+        release_keys: trigger != ResyncTrigger::IdleGap,
+        clear_click_latch: edge,
         post_flags_changed: mods_held,
     }
 }
@@ -293,12 +486,63 @@ fn scroll_lines(accum: i32, delta: i32) -> (i32, i32) {
     (lines.clamp(-5, 5), accum - lines * SCROLL_UNITS_PER_LINE)
 }
 
+/// One wheel unit in an ainput wheel value. FreeRDP's ainput channel sends
+/// wheel values in 16.16 fixed point: one notch (120 units) is `120 << 16`
+/// (FreeRDP 3 `freerdp_client_send_wheel_event`).
+const AINPUT_WHEEL_ONE: i64 = 1 << 16;
+
+/// Converts an ainput wheel value to whole wheel units, as the normal input
+/// path sends them. Returns the units and the fraction to keep for the next
+/// event. A reversal starts from zero.
+fn ainput_wheel_units(rest: i32, value: i32) -> (i32, i32) {
+    let total = if value != 0 && rest != 0 && (rest < 0) != (value < 0) {
+        i64::from(value)
+    } else {
+        i64::from(rest) + i64::from(value)
+    };
+    let units = total / AINPUT_WHEEL_ONE;
+    let rest = total - units * AINPUT_WHEEL_ONE;
+    // |total| <= 2^32, so |units| <= 2^16 and |rest| < 2^16: both fit.
+    (
+        i32::try_from(units).unwrap_or_default(),
+        i32::try_from(rest).unwrap_or_default(),
+    )
+}
+
 #[cfg(test)]
 mod coord_tests {
     use super::{
-        is_remappable_shortcut, map_client_to_display, remove_switcher_selection, resync_plan,
-        scroll_lines, should_alt_q_quit, should_remap_click, wheel_delta, ResyncPlan,
+        ainput_wheel_units, is_remappable_shortcut, layout_route, map_client_to_display,
+        map_display_to_client, remove_switcher_selection, resync_plan, scroll_lines,
+        should_alt_q_quit, should_remap_click, wheel_delta, HeldKeys, LayoutRoute, ResyncPlan,
+        ResyncTrigger,
     };
+
+    #[test]
+    fn a_point_maps_onto_its_monitors_display() {
+        // The secondary monitor (1366x768) at desktop (1920,0); its display at
+        // global (3840,0), 1:1.
+        let secondary = (1920, 0, 1366, 768);
+        let display = (3840.0, 0.0, 1366.0, 768.0);
+        assert_eq!(
+            super::map_onto_monitor((1920, 0), secondary, display),
+            (3840.0, 0.0)
+        );
+        assert_eq!(
+            super::map_onto_monitor((3285, 767), secondary, display),
+            (5205.0, 767.0)
+        );
+        // A point in the gap under it clamps to its bottom edge.
+        assert_eq!(
+            super::map_onto_monitor((2000, 900), secondary, display),
+            (3920.0, 767.0)
+        );
+        // A 2x HiDPI display: half the pixels in points.
+        assert_eq!(
+            super::map_onto_monitor((100, 50), (0, 0, 1920, 1080), (0.0, 0.0, 960.0, 540.0)),
+            (50.0, 25.0)
+        );
+    }
 
     #[test]
     fn reverse_scroll_inverts_the_wheel_only_when_on() {
@@ -322,61 +566,151 @@ mod coord_tests {
         assert_eq!(scroll_lines(59, i32::MAX), (5, i32::MAX % 60));
     }
 
+    /// FreeRDP's ainput channel sends one notch as `120 << 16`: it must
+    /// scroll as far as one notch from the normal input path (2 lines).
+    #[test]
+    fn an_ainput_notch_scrolls_like_a_normal_notch() {
+        assert_eq!(ainput_wheel_units(0, 120 << 16), (120, 0));
+        assert_eq!(ainput_wheel_units(0, -120 << 16), (-120, 0));
+        let (units, _) = ainput_wheel_units(0, 120 << 16);
+        assert_eq!(scroll_lines(0, units), (2, 0));
+    }
+
+    #[test]
+    fn ainput_fractions_add_up_and_reset_on_reversal() {
+        assert_eq!(ainput_wheel_units(0, 1 << 15), (0, 1 << 15));
+        assert_eq!(ainput_wheel_units(1 << 15, 1 << 15), (1, 0));
+        assert_eq!(ainput_wheel_units(1 << 15, -(3 << 15)), (-1, -(1 << 15)));
+        assert_eq!(ainput_wheel_units(0, i32::MIN), (-32768, 0));
+        assert_eq!(ainput_wheel_units(65535, i32::MAX), (32768, 65534));
+    }
+
     #[test]
     fn scroll_reversal_ignores_the_previous_direction() {
         let (_, accum) = scroll_lines(0, -1236);
         assert_eq!(scroll_lines(accum, 120), (2, 0));
     }
 
-    /// Connection edge: every tracked button is released, the gesture state is
-    /// cleared, and `FlagsChanged` is posted only if a modifier was held.
+    /// A key that went down and not up is released by `take_all`; a key that
+    /// went down and up is not; auto-repeat downs count once; after `take_all`
+    /// nothing is held.
     #[test]
-    fn resync_plan_connection_edge_releases_buttons_and_clears_state() {
+    fn held_keys_tracks_downs_without_ups() {
+        let mut h = HeldKeys::default();
+        h.note(0x28, true); // K down
+        h.note(0x28, true); // auto-repeat
+        h.note(0x00, true); // A down
+        h.note(0x00, false); // A up
+        h.note(0x31, true); // Space down
+        assert_eq!(h.take_all(), vec![0x28, 0x31]);
+        assert!(h.take_all().is_empty(), "take_all forgets the keys");
+        h.note(0x07, false); // a stray key-up (its down was before a reset)
+        assert!(h.take_all().is_empty());
+    }
+
+    /// Under a non-US layout the key-up follows the key's last key-down.
+    #[test]
+    fn layout_key_up_follows_its_last_key_down() {
+        use LayoutRoute::*;
+        // Plain typing: translate the down, swallow the up.
+        assert_eq!(
+            layout_route(true, true, false),
+            Translate {
+                release_keycode: false
+            }
+        );
+        assert_eq!(layout_route(false, true, false), Swallow);
+        // Ctrl+K, Ctrl released before K: the up goes out as a keycode (it was
+        // swallowed, and K stayed down on the Mac).
+        assert_eq!(layout_route(true, false, false), Keycode);
+        assert_eq!(layout_route(false, true, true), Keycode);
+        // Ctrl+K held, Ctrl released, K repeats: release the keycode first,
+        // then translate; the up is then swallowed.
+        assert_eq!(
+            layout_route(true, true, true),
+            Translate {
+                release_keycode: true
+            }
+        );
+        // K translated, then Ctrl pressed before the K up: still swallowed.
+        assert_eq!(layout_route(false, false, false), Swallow);
+        // Ctrl held for the whole key: keycodes.
+        assert_eq!(layout_route(false, false, true), Keycode);
+    }
+
+    /// Connection edge: every tracked button and key is released, the click
+    /// latch is cleared, and `FlagsChanged` is posted only if a modifier was
+    /// held.
+    #[test]
+    fn resync_plan_connection_edge_releases_everything() {
+        use ResyncTrigger::ConnectionEdge;
         // Mid-drag disconnect: left held, no modifier left.
         assert_eq!(
-            resync_plan(true, [true, false, false], false),
+            resync_plan(ConnectionEdge, [true, false, false], false),
             ResyncPlan {
                 release_buttons: [true, false, false],
-                clear_gesture_state: true,
+                release_keys: true,
+                clear_click_latch: true,
                 post_flags_changed: false,
             },
-            "latch/remapped_keys are cleared even though no modifier was held"
+            "keys and the latch are cleared even though no modifier was held"
         );
         // Every button + a held modifier.
         assert_eq!(
-            resync_plan(true, [true, true, true], true),
+            resync_plan(ConnectionEdge, [true, true, true], true),
             ResyncPlan {
                 release_buttons: [true, true, true],
-                clear_gesture_state: true,
+                release_keys: true,
+                clear_click_latch: true,
                 post_flags_changed: true,
             }
         );
         // Clean reconnect: nothing to release, nothing to post — but state
         // is still cleared.
         assert_eq!(
-            resync_plan(true, [false; 3], false),
+            resync_plan(ConnectionEdge, [false; 3], false),
             ResyncPlan {
                 release_buttons: [false; 3],
-                clear_gesture_state: true,
+                release_keys: true,
+                clear_click_latch: true,
                 post_flags_changed: false,
             }
         );
+    }
+
+    /// Focus-in Synchronize: keys and modifiers go up, buttons and the click
+    /// latch stay. mstsc sends the button-down of the focus click before the
+    /// Synchronize, so releasing it would end that click and break a drag.
+    #[test]
+    fn resync_plan_focus_in_releases_keys_not_buttons() {
+        assert_eq!(
+            resync_plan(ResyncTrigger::FocusIn, [true, true, true], true),
+            ResyncPlan {
+                release_buttons: [false; 3],
+                release_keys: true,
+                clear_click_latch: false,
+                post_flags_changed: true,
+            }
+        );
+        assert!(!resync_plan(ResyncTrigger::FocusIn, [false; 3], false).post_flags_changed);
     }
 
     /// Idle gap: modifiers only. A drag/click in progress inside a live
     /// connection is legitimate state, and the latch must survive.
     #[test]
     fn resync_plan_idle_gap_touches_modifiers_only() {
+        use ResyncTrigger::IdleGap;
         assert_eq!(
-            resync_plan(false, [true, true, true], true),
+            resync_plan(IdleGap, [true, true, true], true),
             ResyncPlan {
                 release_buttons: [false; 3],
-                clear_gesture_state: false,
+                release_keys: false,
+                clear_click_latch: false,
                 post_flags_changed: true,
             },
-            "buttons and latch survive an idle gap"
+            "buttons, keys and latch survive an idle gap"
         );
-        assert!(!resync_plan(false, [false; 3], false).post_flags_changed);
+        assert!(!resync_plan(IdleGap, [false; 3], false).post_flags_changed);
     }
 
     /// Quitting from the switcher keeps the selection in place (the next app
@@ -539,6 +873,44 @@ mod coord_tests {
         assert!(approx(my, sh - 1.0));
     }
 
+    /// A Mac point maps to the client frame and back to (about) the same
+    /// point; the black bands are outside the picture.
+    #[test]
+    fn display_to_client_is_the_inverse_of_client_to_display() {
+        // 1:1, stretch and letterbox (16:9 Mac in a 4:3 frame), pillarbox.
+        for (dw, dh, letterbox) in [
+            (1280u16, 720u16, false),
+            (1920, 1080, false),
+            (1024, 768, false),
+            (1024, 768, true),
+            (1440, 720, true),
+        ] {
+            for (mx, my) in [(0.0, 0.0), (640.0, 360.0), (1279.0, 719.0), (100.5, 600.25)] {
+                let (x, y) = map_display_to_client(mx, my, dw, dh, 1280.0, 720.0, letterbox);
+                let (bx, by) = map_client_to_display(x, y, dw, dh, 1280.0, 720.0, letterbox);
+                let tol = (1280.0 / f64::from(dw)).max(720.0 / f64::from(dh)).max(1.0);
+                assert!(
+                    (bx - mx).abs() <= tol && (by - my).abs() <= tol,
+                    "{dw}x{dh} lb={letterbox} ({mx},{my}) -> ({x},{y}) -> ({bx},{by})"
+                );
+            }
+        }
+        // 1:1 is exact.
+        assert_eq!(
+            map_display_to_client(500.0, 287.0, 1280, 720, 1280.0, 720.0, false),
+            (500, 287)
+        );
+        // Letterbox: a 16:9 picture in 1024x768 has bands of 96 rows.
+        assert_eq!(
+            map_display_to_client(0.0, 0.0, 1024, 768, 1280.0, 720.0, true),
+            (0, 96)
+        );
+        assert_eq!(
+            map_display_to_client(1280.0, 720.0, 1024, 768, 1280.0, 720.0, true),
+            (1023, 672)
+        );
+    }
+
     #[test]
     fn letterbox_when_client_taller_than_mac() {
         // Mac 1512x982 (~1.54) into 1280x1024 (1.25, taller) → bars top/bottom.
@@ -675,10 +1047,9 @@ pub fn set_map_ctrl_to_cmd(on: bool) {
 /// `LeftMouseDragged`.
 ///
 /// **Who raises it matters.** `RdpServerInputHandler` has only
-/// `keyboard`/`mouse`, so the connection edge has to come from the server, and
-/// it is raised (vendored `ironrdp-server` divergence 24) once at the top of
-/// `run_connection` / `serve_negotiated` — the two places that each call
-/// `accept_finalize` exactly once, with reactivations looping *inside* it. Two
+/// `keyboard`/`mouse`, so the connection edge has to come from the server:
+/// `conn_hooks::InputResetHook` raises it in `on_connection_info`, which the
+/// server calls once per served connection and not on a reactivation. Two
 /// tempting seams were rejected: the display `updates()` path (re-runs on every
 /// live resize and blank-recovery reactivation, so it would clear a held
 /// modifier — and, once button state is included, break a drag — with no user
@@ -688,8 +1059,7 @@ pub fn set_map_ctrl_to_cmd(on: bool) {
 static MODS_RESET_REQUEST: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicBool>> =
     std::sync::OnceLock::new();
 
-/// The shared reset flag. Hand a clone to the server via
-/// `RdpServer::set_input_reset_handle`; the input handler drains it on its next
+/// The shared reset flag. `conn_hooks::InputResetHook` raises it; the input handler drains it on its next
 /// event. Idempotent — every call returns the same `Arc`.
 pub fn modifier_reset_handle() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
     MODS_RESET_REQUEST
@@ -721,6 +1091,12 @@ pub fn init_focus_observer() {}
 mod modifiers;
 #[cfg(any(target_os = "macos", test))]
 mod scancodes;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod unicode_keys;
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod keystate;
+
 pub use modifiers::ModifierLayout;
 
 // Set once at startup; each input handler snapshots the layout so held keys
@@ -752,7 +1128,11 @@ mod macos {
     use std::time::{Duration, Instant};
 
     use super::is_remappable_shortcut;
-    use super::scancodes::{is_numeric_pad_vk, scancode_to_cgkeycode, to_iso_key_order};
+    use super::keystate::{FocusIn, KeypadKeys, NumLock, SCANCODE_NUM_LOCK};
+    use super::scancodes::{
+        is_numeric_pad_vk, keypad_navigation_vk, scancode_to_cgkeycode, to_iso_key_order,
+    };
+    use super::unicode_keys::{UnicodeAction, UnicodeKeys};
 
     use anyhow::{anyhow, Result};
     use core_graphics::display::CGDisplay;
@@ -1026,6 +1406,9 @@ mod macos {
         // --detach-primary disabling the built-in mid-flight) doesn't
         // strand events on stale coords.
         target_display_id: Option<u32>,
+        /// --multi-monitor: the monitors and their displays, when a
+        /// multi-monitor session is being served (see `move_to`).
+        pub(super) active_monitors: crate::multi_monitor::ActiveMonitors,
         // TTL cache for `target_bounds`: the CoreGraphics bounds query sits
         // on the busiest input path (mouse-move fires hundreds of times/s
         // during a drag) while display geometry changes only on a rare
@@ -1048,15 +1431,36 @@ mod macos {
         // nearly every event truncated to zero and the scroll never moves.
         scroll_v_accum: i32,
         scroll_h_accum: i32,
+        // Fraction of a wheel unit left from ainput wheel values (16.16 fixed
+        // point). See `ainput_scroll()`.
+        ainput_v_rest: i32,
+        ainput_h_rest: i32,
         // Virtual keycodes whose key-down we intercepted as a symbolic
         // hotkey (Cmd+Tab, Cmd+Space, screencapture combos). The matching
         // key-up gets swallowed too so the focused app doesn't see a bare
         // release with no preceding press.
         consumed_keys: HashSet<u16>,
+        // Non-modifier keys posted down and not up yet; released by
+        // `release_all` when a connection ends or starts.
+        held_keys: super::HeldKeys,
+        // Keys in the layout's translated block whose last key-down went out
+        // as a keycode (Ctrl/Cmd held), so their key-up goes out as a keycode
+        // too (see `layout_route`).
+        keycode_keys: HashSet<u16>,
+        // RDP Unicode key events: surrogate pairs joined into one character.
+        unicode: UnicodeKeys,
         // Virtual keycodes currently held that we remapped Ctrl→Cmd on the way
         // down (--map-ctrl-to-cmd). The matching key-up is posted with the same
         // Cmd swap + restores the real (Ctrl) modifier state.
         remapped_keys: HashSet<u16>,
+        // The client's Num Lock (macOS has none): with it off the keypad
+        // keys post navigation keys, as on Windows.
+        num_lock: NumLock,
+        // The keycode each held keypad key went down as (see `KeypadKeys`).
+        keypad_keys: KeypadKeys,
+        // Tells a focus-in Synchronize, which releases the held keys, from a
+        // lock-only one (see `FocusIn`).
+        focus_in: FocusIn,
         // Whether the Ctrl→Cmd swap was applied to the CURRENTLY-HELD left
         // button, latched at button-down and reused for the drag and the up.
         // The verdict must not be recomputed per event: the down itself fires
@@ -1083,6 +1487,7 @@ mod macos {
         // (e.g. a reconnect from a differently-configured client).
         klid_handle: Option<super::SharedKeyboardLayout>,
         last_klid: u32,
+        last_mac_client: bool,
         auto_layout: bool,
     }
 
@@ -1147,6 +1552,7 @@ mod macos {
                 physical_mods: ModifierState::default(),
                 modifier_layout: super::modifier_layout(),
                 target_display_id,
+                active_monitors: std::sync::Arc::default(),
                 cached_bounds: None,
                 bounds_cached_at: Instant::now(),
                 bounds_generation: 0,
@@ -1155,14 +1561,23 @@ mod macos {
                 click_middle: None,
                 scroll_v_accum: 0,
                 scroll_h_accum: 0,
+                ainput_v_rest: 0,
+                ainput_h_rest: 0,
                 consumed_keys: HashSet::new(),
+                held_keys: super::HeldKeys::default(),
+                keycode_keys: HashSet::new(),
+                unicode: UnicodeKeys::default(),
                 remapped_keys: HashSet::new(),
+                num_lock: NumLock::default(),
+                keypad_keys: KeypadKeys::default(),
+                focus_in: FocusIn::default(),
                 left_click_remapped: false,
                 last_event_ms: u64::MAX,
                 reset_request: super::modifier_reset_handle(),
                 layout,
                 klid_handle,
                 last_klid: 0,
+                last_mac_client: false,
                 auto_layout,
             })
         }
@@ -1192,7 +1607,7 @@ mod macos {
                 .target_display_id
                 .or_else(crate::display_session::active_display_id)
             {
-                Some(id) => CGDisplay::new(id),
+                Some(id) => CGDisplay::new(crate::virtual_display::current_id(id)),
                 None => CGDisplay::main(),
             };
             let b = d.bounds();
@@ -1220,9 +1635,33 @@ mod macos {
         /// CGEventFlag equivalent on macOS, so we reconcile that one: if our
         /// internal toggle disagrees with the client, flip ours and emit a
         /// FlagsChanged so any focused app's AlphaShift query is correct
-        /// from the first keystroke. (Num/Scroll/Kana Lock are kernel-side
-        /// concepts on Windows that macOS doesn't model.)
+        /// from the first keystroke. Num Lock is kept here (`num_lock`): it
+        /// decides what the keypad keys post. (Scroll/Kana Lock are
+        /// kernel-side concepts on Windows that macOS doesn't model.)
+        ///
+        /// A focus-in Synchronize (`FocusIn`) also releases the held keys and
+        /// modifiers: no key-up comes for a key released while the client's
+        /// window had no focus. Mouse buttons stay down.
         fn synchronize(&mut self, sync: SynchronizeFlags) {
+            if self.focus_in.synchronize(monotonic_ms()) {
+                let mods = self.mods.cg_flags().bits();
+                let had_mods = self.mods.any_held();
+                let (keys, remapped) = self.apply_resync(super::ResyncTrigger::FocusIn);
+                if !keys.is_empty() || !remapped.is_empty() || had_mods {
+                    tracing::info!(
+                        why = "focus-in Synchronize",
+                        keycodes = ?keys,
+                        remapped = ?remapped,
+                        modifier_flags = format!("0x{mods:08X}"),
+                        "released held input"
+                    );
+                }
+            }
+            let want_num = sync.contains(SynchronizeFlags::NUM_LOCK);
+            if want_num != self.num_lock.is_on() {
+                debug!(want = want_num, "syncing Num Lock to client state");
+                self.num_lock.synchronize(want_num);
+            }
             let want_caps = sync.contains(SynchronizeFlags::CAPS_LOCK);
             if want_caps != self.mods.caps_lock {
                 debug!(
@@ -1240,15 +1679,18 @@ mod macos {
         /// Both triggers exist because a modifier key-up that never arrived
         /// leaves `mods` asserting a key the user is not holding, and once
         /// clicks carry the modifier flags a stuck Ctrl turns every left click
-        /// into a secondary click. Nothing in the protocol reconciles a held
-        /// modifier (Synchronize carries lock keys only). But the two triggers
-        /// clear DIFFERENT amounts, deliberately:
+        /// into a secondary click. A focus-in Synchronize from the client also
+        /// releases the keys and modifiers (`synchronize`; not the buttons),
+        /// but only when the client sends one. The two triggers here clear
+        /// DIFFERENT amounts, deliberately:
         ///
         ///  * **A new served connection** (`reset_request`, raised by the
         ///    vendored server once at the top of `run_connection` /
         ///    `serve_negotiated` — never on a reactivation, never for a
-        ///    preemption candidate) — clears EVERYTHING, unconditionally:
-        ///    modifiers, the click latch, outstanding remapped key-downs, and
+        ///    preemption candidate) — clears EVERYTHING, unconditionally
+        ///    (`release_all`, which also runs when a connection ends):
+        ///    modifiers, non-modifier keys still down (a key-up is posted),
+        ///    the click latch, outstanding remapped key-downs, and
         ///    any button still down — which is RELEASED (a synthetic Up through
         ///    `button()`), not merely forgotten, since macOS itself still
         ///    believes it held. Nothing from the previous connection is live,
@@ -1286,12 +1728,50 @@ mod macos {
             let reconnected = self
                 .reset_request
                 .swap(false, std::sync::atomic::Ordering::Relaxed);
-            if !(idled || reconnected) {
+            if reconnected {
+                self.release_all("new connection");
                 return;
             }
+            if !idled {
+                return;
+            }
+            self.apply_resync(super::ResyncTrigger::IdleGap);
+        }
 
+        /// Release everything a connection may have left pressed on the Mac:
+        /// mouse buttons, non-modifier keys, remapped Ctrl->Cmd keys and held
+        /// modifiers (Caps Lock, a toggle, stays). Runs when a connection ends
+        /// (`conn_hooks::InputReleaseHook`, from `on_disconnected`) and again
+        /// on the first input of the next connection (`reset_request`), which
+        /// then finds nothing left. Nothing from the previous connection is
+        /// live, so none of it is worth keeping.
+        pub fn release_all(&mut self, why: &'static str) {
+            let buttons = [self.left_down, self.right_down, self.middle_down];
+            let mods = self.mods.cg_flags().bits();
+            let had_mods = self.mods.any_held();
+            let (keys, remapped) = self.apply_resync(super::ResyncTrigger::ConnectionEdge);
+            // A Tab up of the old connection must not make the first
+            // Synchronize of the next one a focus-in.
+            self.focus_in = FocusIn::default();
+            if buttons.contains(&true) || !keys.is_empty() || !remapped.is_empty() || had_mods {
+                tracing::info!(
+                    why,
+                    keycodes = ?keys,
+                    remapped = ?remapped,
+                    modifier_flags = format!("0x{mods:08X}"),
+                    buttons = buttons.iter().filter(|b| **b).count(),
+                    "released held input"
+                );
+            }
+        }
+
+        /// The effects of `resync_plan`. On a connection edge and a focus-in
+        /// it also posts a key-up for every held key and remapped key, before
+        /// the modifiers go up, as a real keyboard would, and returns them
+        /// (held keys, remapped keys).
+        fn apply_resync(&mut self, trigger: super::ResyncTrigger) -> (Vec<u16>, Vec<u16>) {
             let plan = super::resync_plan(
-                reconnected,
+                trigger,
                 [self.left_down, self.right_down, self.middle_down],
                 self.mods.any_held(),
             );
@@ -1315,15 +1795,47 @@ mod macos {
                 self.button(CGMouseButton::Center, false);
             }
 
+            // Keys whose key-up never came, posted with the modifier flags
+            // still set. A remapped Ctrl->Cmd key went down as Cmd+key, so
+            // its up does too (`post_ctrl_as_cmd` restores the real flags).
+            let mut released = (Vec::new(), Vec::new());
+            if plan.release_keys {
+                released.0 = self.held_keys.take_all();
+                let flags = self.mods.cg_flags();
+                for &vk in &released.0 {
+                    let Ok(ev) = CGEvent::new_keyboard_event(self.source.clone(), vk, false) else {
+                        warn!(vk, "CGEvent::new_keyboard_event failed (release)");
+                        continue;
+                    };
+                    let mut f = flags;
+                    if is_numeric_pad_vk(vk) {
+                        f |= CGEventFlags::CGEventFlagNumericPad;
+                    }
+                    ev.set_flags(f);
+                    ev.post(CGEventTapLocation::HID);
+                }
+                released.1 = self.remapped_keys.drain().collect();
+                released.1.sort_unstable();
+                for &vk in &released.1 {
+                    self.post_ctrl_as_cmd(vk, false);
+                }
+                // The Num Lock key's press is forgotten; the state stays.
+                self.unicode = UnicodeKeys::default();
+                self.num_lock.forget_key();
+                self.keypad_keys.clear();
+                // Swallowed hotkey downs: nothing was posted for them, so
+                // nothing to release.
+                self.consumed_keys.clear();
+                self.keycode_keys.clear();
+            }
+
             // Snapshot first so the log shows WHAT was stuck.
             let stuck = self.mods.cg_flags().bits();
             clear_modifier_pair(&mut self.mods, &mut self.physical_mods);
 
-            if plan.clear_gesture_state {
-                // Drop the remaining per-gesture state regardless of whether a
-                // modifier was held (see the doc): an outstanding remapped
-                // key-down or a latch left by a Down whose Up never came.
-                self.remapped_keys.clear();
+            if plan.clear_click_latch {
+                // Regardless of whether a modifier was held (see the doc): a
+                // latch left by a Down whose Up never came.
                 self.left_click_remapped = false;
             }
 
@@ -1333,11 +1845,7 @@ mod macos {
             // carrying the now-empty set releases all of them.
             if plan.post_flags_changed {
                 debug!(
-                    reason = if reconnected {
-                        "new connection"
-                    } else {
-                        "idle gap"
-                    },
+                    reason = ?trigger,
                     stuck_flags = format!("0x{stuck:08X}"),
                     "clearing stale held modifiers"
                 );
@@ -1346,6 +1854,7 @@ mod macos {
                 CMD_RELEASE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 commit_cycle_session();
             }
+            released
         }
 
         /// When auto-detecting (no explicit `--keyboard-layout`), (re)resolve
@@ -1360,17 +1869,20 @@ mod macos {
             let Some(handle) = &self.klid_handle else {
                 return;
             };
-            let klid = handle.load(std::sync::atomic::Ordering::Relaxed);
-            if klid == self.last_klid {
+            let klid = handle.klid.load(std::sync::atomic::Ordering::Relaxed);
+            let mac_client = handle.mac_client.load(std::sync::atomic::Ordering::Relaxed);
+            if klid == self.last_klid && mac_client == self.last_mac_client {
                 return;
             }
             self.last_klid = klid;
+            self.last_mac_client = mac_client;
             self.layout = if klid != 0 && (klid & 0xFFFF) != 0x0409 {
-                let spec = format!("0x{:04x}", klid & 0xFFFF);
+                let spec = crate::keyboard_layout::client_layout_spec(klid, mac_client);
                 let resolved = crate::keyboard_layout::KeyboardLayout::resolve(&spec);
                 match &resolved {
                     Some(l) => tracing::info!(
                         klid = format!("0x{klid:04X}"),
+                        mac_client,
                         layout = %l.label(),
                         "auto-selected the client's keyboard layout"
                     ),
@@ -1386,10 +1898,36 @@ mod macos {
         }
 
         fn key(&mut self, scancode: u8, extended: bool, down: bool) {
-            let Some(mut vk) = scancode_to_cgkeycode(scancode, extended) else {
+            self.focus_in
+                .note_key(scancode, extended, down, monotonic_ms());
+            self.num_lock.note_scancode(scancode, extended, down);
+            // On Windows the Num Lock key only toggles Num Lock, so it posts
+            // nothing to the Mac; Pause (Left Ctrl + 0x45) does not toggle it.
+            if scancode == SCANCODE_NUM_LOCK && !extended {
+                let num_lock_key = self.num_lock.key(down);
+                trace!(
+                    down,
+                    num_lock_key,
+                    on = self.num_lock.is_on(),
+                    "scancode 0x45: Num Lock state only, nothing posted"
+                );
+                return;
+            }
+            // With Num Lock off the keypad keys move the cursor, as on
+            // Windows (the client sends the same scancode either way).
+            let keypad_nav = if !extended && !self.num_lock.is_on() {
+                keypad_navigation_vk(scancode)
+            } else {
+                None
+            };
+            let Some(mut vk) = keypad_nav.or_else(|| scancode_to_cgkeycode(scancode, extended))
+            else {
                 tracing::debug!(scancode, extended, down, "unmapped scancode");
                 return;
             };
+            if !extended && keypad_navigation_vk(scancode).is_some() {
+                vk = self.keypad_keys.route(scancode, down, vk);
+            }
             // Keep physical state for fixed remote maintenance chords. Logical
             // state drives every emitted keyboard/mouse event and app shortcut.
             if ModifierState::is_modifier_vk(vk) {
@@ -1510,16 +2048,32 @@ mod macos {
             // Cmd/Ctrl held, produce the character this key yields in the
             // configured layout and post it as a Unicode string, leaving the
             // Mac's own input source untouched. Cmd/Ctrl combos fall through to
-            // the keycode path below so shortcuts still work. Once a layout is
-            // active these keys are fully owned here — the matching key-up is
-            // swallowed too (Unicode string events have no release side, like
-            // the RDP Unicode-keyboard path).
-            if self.layout.is_some()
-                && !self.mods.has_cmd()
-                && !self.mods.has_ctrl()
-                && crate::keyboard_layout::is_translatable_keycode(vk)
-            {
-                if down {
+            // the keycode path below so shortcuts still work. A translated key
+            // posts its string as a key-down and key-up of keycode 0 at the
+            // client's key-down, and the client's key-up is swallowed; the key-up of a
+            // key whose down went out as a keycode goes out as a keycode, even
+            // when the Cmd/Ctrl was released first (`layout_route`).
+            let route = (self.layout.is_some()
+                && crate::keyboard_layout::is_translatable_keycode(vk))
+            .then(|| {
+                let plain = !self.mods.has_cmd() && !self.mods.has_ctrl();
+                super::layout_route(down, plain, self.keycode_keys.contains(&vk))
+            });
+            match route {
+                None => {}
+                Some(super::LayoutRoute::Swallow) => return,
+                Some(super::LayoutRoute::Keycode) => {
+                    if down {
+                        self.keycode_keys.insert(vk);
+                    } else {
+                        self.keycode_keys.remove(&vk);
+                    }
+                }
+                Some(super::LayoutRoute::Translate { release_keycode }) => {
+                    if release_keycode {
+                        self.keycode_keys.remove(&vk);
+                        self.post_key(vk, false);
+                    }
                     let shift = self.mods.has_shift();
                     let option = self.mods.has_alt();
                     let caps = self.mods.caps_lock;
@@ -1530,20 +2084,30 @@ mod macos {
                     {
                         // Empty string = a pending dead key; swallow it and let
                         // the composed character arrive on the next keystroke.
+                        // Post the key-up at once: the client's key-up of this
+                        // key is swallowed, and without an up keycode 0 (the A
+                        // key) stays down on the Mac.
                         if !text.is_empty() {
                             let utf16: Vec<u16> = text.encode_utf16().collect();
-                            if let Ok(ev) =
-                                CGEvent::new_keyboard_event(self.source.clone(), 0, true)
-                            {
-                                ev.set_string_from_utf16_unchecked(&utf16);
-                                ev.post(CGEventTapLocation::HID);
+                            for down in [true, false] {
+                                if let Ok(ev) =
+                                    CGEvent::new_keyboard_event(self.source.clone(), 0, down)
+                                {
+                                    ev.set_string_from_utf16_unchecked(&utf16);
+                                    ev.post(CGEventTapLocation::HID);
+                                }
                             }
                         }
                     }
+                    return;
                 }
-                return;
             }
 
+            self.post_key(vk, down);
+        }
+
+        /// Post a key-down or key-up of `vk` with the held modifier flags.
+        fn post_key(&mut self, vk: u16, down: bool) {
             let Ok(ev) = CGEvent::new_keyboard_event(self.source.clone(), vk, down) else {
                 warn!(vk, down, "CGEvent::new_keyboard_event failed");
                 return;
@@ -1557,6 +2121,7 @@ mod macos {
             }
             ev.set_flags(flags);
             ev.post(CGEventTapLocation::HID);
+            self.held_keys.note(vk, down);
         }
 
         /// Emit one FlagsChanged event for `vk` from the HID source. The
@@ -1713,6 +2278,7 @@ mod macos {
                     .target_display_id
                     .or_else(crate::display_session::active_display_id)
                 {
+                    let id = crate::virtual_display::current_id(id);
                     std::thread::spawn(move || {
                         let moved = gather_windows_onto_display(id);
                         tracing::info!(
@@ -1896,17 +2462,22 @@ mod macos {
             }
         }
 
-        fn unicode(&self, c: u16, down: bool) {
-            // For unicode, send a "null" keycode and set the string. Only fire
-            // on key-down — Mac doesn't have a release-side for typed text.
-            if !down {
-                return;
-            }
-            let Ok(ev) = CGEvent::new_keyboard_event(self.source.clone(), 0, true) else {
+        /// An RDP Unicode key event (one UTF-16 unit): a key down or up with
+        /// the "null" keycode, carrying the character. A surrogate pair (emoji)
+        /// is joined into one character (see `unicode_keys`). The key up is
+        /// posted too, as for a real key, so keycode 0 does not stay down.
+        fn unicode(&mut self, c: u16, down: bool) {
+            self.focus_in.note_unicode(down);
+            let (down, text) = match self.unicode.feed(c, down) {
+                UnicodeAction::Down(text) => (true, text),
+                UnicodeAction::Up(text) => (false, text),
+                UnicodeAction::None => return,
+            };
+            let Ok(ev) = CGEvent::new_keyboard_event(self.source.clone(), 0, down) else {
                 warn!("unicode CGEvent create failed");
                 return;
             };
-            ev.set_string_from_utf16_unchecked(&[c]);
+            ev.set_string_from_utf16_unchecked(&text);
             ev.post(CGEventTapLocation::HID);
         }
 
@@ -1946,7 +2517,7 @@ mod macos {
                 // RDP's horizontal wheel is positive to the right; macOS's
                 // horizontal scroll delta is positive to the left.
                 MouseEvent::HorizontalScroll { value } => self.scroll(0, -i32::from(value)),
-                MouseEvent::Scroll { x, y } => self.scroll(y, x),
+                MouseEvent::Scroll { x, y } => self.ainput_scroll(x, y),
                 MouseEvent::RelMove { x, y } => self.move_rel(x, y),
                 _ => trace!(?event, "mouse event not implemented"),
             }
@@ -1961,7 +2532,31 @@ mod macos {
             }
         }
 
+        /// --multi-monitor: the global point for desktop `(x, y)` on the
+        /// monitor it lands on (the nearest one in a gap), or `None` outside
+        /// a multi-monitor session.
+        fn multi_monitor_point(&self, x: u16, y: u16) -> Option<(f64, f64)> {
+            let guard = self
+                .active_monitors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (layout, ids) = guard.as_ref()?;
+            let i = layout.monitor_at(x, y);
+            let m = layout.monitors().get(i)?;
+            let id = crate::virtual_display::current_id(*ids.get(i)?);
+            let b = CGDisplay::new(id).bounds();
+            Some(super::map_onto_monitor(
+                (x, y),
+                (m.x, m.y, m.width, m.height),
+                (b.origin.x, b.origin.y, b.size.width, b.size.height),
+            ))
+        }
+
         fn move_to(&mut self, x: u16, y: u16, desktop_w: u16, desktop_h: u16, letterbox: bool) {
+            if let Some((gx, gy)) = self.multi_monitor_point(x, y) {
+                self.post_move(gx, gy);
+                return;
+            }
             // Scale desktop coords → screen points, then translate into the
             // target display's slot in the global coord space. The origin
             // offset is what makes CGEventPost route events to a non-primary
@@ -1996,6 +2591,9 @@ mod macos {
         fn post_move(&mut self, sx: f64, sy: f64) {
             self.last_x = sx;
             self.last_y = sy;
+            // A client move of the Mac cursor: never sent back as a Pointer
+            // Position Update (see `cursor::moves`).
+            crate::cursor::moves::note_client_move((sx, sy));
 
             let etype = if self.left_down {
                 CGEventType::LeftMouseDragged
@@ -2135,6 +2733,19 @@ mod macos {
             if down && (activating_click || remap_on) {
                 update_focus_from_click(self.last_x, self.last_y, activating_click);
             }
+        }
+
+        /// A wheel event from the ainput channel (FreeRDP). Its values are
+        /// wheel units in 16.16 fixed point, so convert them to whole units
+        /// first; else one notch hits the 5-line cap. `x` is positive to the
+        /// right, as on the normal input path, so it is negated the same way.
+        fn ainput_scroll(&mut self, x: i32, y: i32) {
+            let (v, v_rest) = super::ainput_wheel_units(self.ainput_v_rest, y);
+            let (h, h_rest) = super::ainput_wheel_units(self.ainput_h_rest, x);
+            self.ainput_v_rest = v_rest;
+            self.ainput_h_rest = h_rest;
+            // |h| <= 2^16 (see `ainput_wheel_units`), so the negation cannot overflow.
+            self.scroll(v, -h);
         }
 
         fn scroll(&mut self, vertical: i32, horizontal: i32) {
@@ -4459,6 +5070,9 @@ mod macos {
             );
             match (moved, down, up) {
                 (Ok(m), Ok(d), Ok(u)) => {
+                    // The client's Cmd+Space moves the cursor here: not a
+                    // Mac-side move to send back (`cursor::moves`).
+                    crate::cursor::moves::note_client_move((center.x, center.y));
                     m.set_flags(CGEventFlags::empty());
                     d.set_flags(CGEventFlags::empty());
                     u.set_flags(CGEventFlags::empty());

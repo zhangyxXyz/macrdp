@@ -1,4 +1,47 @@
+import Darwin
 import Foundation
+
+/// A sandboxed File Provider gets a system quarantine attribute at creation.
+/// macOS can reject attempts to replace it with EPERM. Keep that protection,
+/// and create our own download marker only if the new private file has none.
+enum DownloadQuarantine {
+  static func valid(_ marker: String) -> Bool {
+    let fields = marker.split(separator: ";", omittingEmptySubsequences: false)
+    guard fields.count >= 3, fields[0] == "0086" || fields[0] == "0081",
+      !fields[1].isEmpty, fields[1].allSatisfy(\.isHexDigit)
+    else { return false }
+    return true
+  }
+
+  static func ensure(on fd: Int32) throws {
+    let key = "com.apple.quarantine"
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    func existing() throws -> Bool {
+      let count = buffer.withUnsafeMutableBytes {
+        fgetxattr(fd, key, $0.baseAddress, $0.count, 0, 0)
+      }
+      if count < 0 {
+        let code = errno
+        if code == ENOATTR { return false }
+        throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+      }
+      guard let marker = String(bytes: buffer.prefix(count), encoding: .utf8), valid(marker)
+      else { throw FilesError.invalid }
+      return true
+    }
+    if try existing() { return }
+    let stamp = String(UInt64(Date().timeIntervalSince1970), radix: 16)
+    let marker = Data("0081;\(stamp);macrdp;".utf8)
+    let status = marker.withUnsafeBytes {
+      fsetxattr(fd, key, $0.baseAddress, $0.count, 0, XATTR_CREATE)
+    }
+    if status != 0 {
+      let code = errno
+      guard code == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+    }
+    guard try existing() else { throw FilesError.invalid }
+  }
+}
 
 struct FileSnapshot: Codable, Equatable {
   let session: String
@@ -119,6 +162,9 @@ struct FilesClient {
       offset += Int64(data.count)
     }
     try Task.checkCancellation()
+    // This path downloads directly via RANGE requests, bypassing Rust's
+    // eager-paste quarantine. Mark the private file before publishing it.
+    try DownloadQuarantine.ensure(on: handle.fileDescriptor)
     try handle.synchronize()
     try handle.close()
     try FileManager.default.moveItem(at: partial, to: complete)

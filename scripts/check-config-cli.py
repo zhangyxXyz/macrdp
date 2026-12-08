@@ -44,6 +44,20 @@ with tempfile.TemporaryDirectory(prefix="macrdp-config-smoke-") as temporary:
             assert report["config_revision"].startswith("sha256:")
         return report
 
+    defaults = validate("")["effective"]
+    assert defaults["enable_h264"] and defaults["network_autodetect"] and defaults["lossless_text"]
+    assert defaults["stats_transport"] == "unix" and "stats_port" not in defaults
+    assert defaults["max_client_size"] == "4096x2304"
+    assert validate("STATS_PORT=40245\n")["warnings"]
+    multi = validate(base + "MULTI_MONITOR=1\nMULTI_MONITOR_MAX=4\nMAIN_DISPLAY_WHILE_CONNECTED=1\n")
+    assert multi["effective"]["multi_monitor"] and multi["effective"]["main_display_while_connected"]
+    assert not multi["warnings"]
+    for incompatible in ["RESOLUTION_POLICY=fixed", "PRIMARY_MODE=detach", "MULTI_MONITOR_MAX=17"]:
+        validate(base + "MULTI_MONITOR=1\n" + incompatible + "\n", valid=False)
+    validate("MAIN_DISPLAY_WHILE_CONNECTED=1\n", valid=False)
+    validate("NETWORK_AUTODETECT=1\nEXTRA_FLAGS=--no-network-autodetect\n", valid=False)
+    validate("GUARD_MAX_PENDING=0\n", valid=False)
+
     fixed = validate(base + "RESOLUTION_POLICY=fixed\nLIVE_RESIZE=0\n")
     assert fixed["effective"]["resolution_policy"] == "fixed"
     assert fixed["effective"]["live_resize"] is False

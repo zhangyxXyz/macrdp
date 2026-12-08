@@ -18,6 +18,14 @@ coordination. Cancellation removes partial files. The journal is bounded to
 4,096 items / 4 MiB; source files are bounded to 128 GiB, with no full-file RAM
 buffer. OS/container metadata may remain after removing a domain.
 
+Before publishing the URLs, the broker opens the placeholders for metadata
+only and verifies the download quarantine marker on each file. A copy cannot
+serve content requests until all its files are marked. A registration or
+marking failure triggers complete-file fallback. Private sandbox staging
+files keep the system quarantine attribute because macOS can refuse an
+attempt to replace it. File Provider does not reliably copy that attribute
+from staging to the user-visible URL.
+
 The provider broker retains at most 64 copies / 4,096 files. Non-current idle
 copies expire after ten minutes; all source locks expire after two hours.
 Pinning uses reference-counted protocol leases established before callbacks can
@@ -48,13 +56,12 @@ python3 scripts/check-file-provider-system.py \
   --build-root /absolute/separate/system-checks --allow-system-registration
 ```
 
-Measured: nine adapter checks, including >16 MiB streaming, short reads, cat/mmap,
-invalid credentials, journal restoration, duplicate names, reply tampering,
-disconnect and cancellation. Six real OS checks cover zero-range dataless metadata,
-direct POSIX hydration, offline cached reads, failed disconnected reads,
-same-domain/same-name reconnect and stale URL rejection. These do not prove an
-actual mstsc transfer; Windows-side screenshot and reconnect validation is pending.
-Ad-hoc loading on this Mac was tested, not notarized distribution.
+The ten adapter checks cover streaming, short reads, file mapping, credential
+and reply validation, local edits, journal restoration, disconnect and
+cancellation. The eight system checks exercise real macOS files with a
+synthetic source, including offline edits, cache eviction and same-name
+reconnects. The Rust broker integration test also checks the quarantine
+marker before and after hydration. Live Windows client checks remain separate.
 
 ## 简体中文
 
@@ -76,10 +83,13 @@ Mac／RDP 登录密码，不依赖 App Group、录屏或设备控制 entitlement
 不支持的批次和 `--no-lazy-paste` 回退为完整下载后发布，不再发布稀疏占位文件。文件传输
 要求协商剪贴板锁。纯图片回退仍在原安全边界内提供 PNG，普通 provider 文件提供文件 URL。
 
-构建／检查命令见上文。普通检查不注册；带 `--allow-system-registration` 的系统检查会
-注册并清理自己的测试域。已测 9 项适配层及 6 项真实 OS 行为（合成源），包括同域同名重连。
-不能等同 Windows mstsc 端到端已经通过；截图复制与真实重连仍待用户验证。临时签名本机
-加载已验证，Developer ID／公证分发未验证。
+发布剪贴板文件地址前，服务会逐个写入并回读文件的下载隔离标记。整批文件确认标记后，
+扩展才可以请求内容。沙盒内的临时文件保留系统设置的隔离标记。标记失败时，服务会尝试
+下载完整文件，并在发布前检查隔离标记。
+
+构建和检查命令见上文。10 项适配层检查不注册系统域。8 项系统检查会注册并移除独立的
+测试域，覆盖本地编辑、缓存清退、断线与同名重连。Rust 集成测试还会检查按需读取前后的
+隔离标记。这些用例使用合成数据，真实 Windows 客户端的传输需另行验证。
 
 Thanks to [macrdp](https://github.com/clintcan/macrdp) and
 [IronRDP](https://github.com/Devolutions/IronRDP) contributors.

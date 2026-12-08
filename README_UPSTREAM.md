@@ -6,7 +6,7 @@
 
 A native RDP server for macOS, written in Rust on top of [IronRDP]. Connect from `mstsc`, the Windows App / Microsoft Remote Desktop, or FreeRDP and drive your Mac — authenticated against your local Mac account (NLA/CredSSP, TLS). What you get:
 
-- **Desktop:** H.264 video (hardware-encoded, opt-in, with optional adaptive bitrate) or legacy bitmaps; keyboard (non-US layouts auto-detected) and mouse with the real cursor shape; the session follows your client's resolution.
+- **Desktop:** H.264 video (hardware-encoded, on by default, with optional adaptive bitrate) or legacy bitmaps; keyboard (non-US layouts auto-detected) and mouse with the real cursor shape; the session follows your client's resolution.
 - **Clipboard & files:** text, images and rich text both ways; copy files and folders between Mac and Windows.
 - **Audio:** Mac audio to the client; the client's microphone as a real Mac input device *(experimental)*.
 - **Devices from the client:** drives mounted in Finder (read-write), smart cards for macOS apps, the webcam as a real Mac camera, and USB devices *(experimental)*.
@@ -18,10 +18,21 @@ This is the macOS equivalent of `xrdp`. Not a client, not a VNC bridge.
 
 v0 — daily-driver usable on a trusted LAN and over a VPN (ZeroTier, high-latency and mobile links included). Scope and limits: [Production readiness](#production-readiness).
 
-**Latest: [v0.10.6](https://github.com/clintcan/macrdp/releases/latest)** — a wrong password at setup no longer causes a restart loop, a HiDPI (Retina-style) virtual display, and Windows 10 mstsc shows a picture.
+**Latest: [v0.16.0](https://github.com/clintcan/macrdp/releases/latest)** — a security release (two advisories): UDP multitransport and the login lockout hardened, and local channels closed to other accounts on the Mac. Smart-card users: reinstall the handler after upgrading.
 
 **Recent releases**
 
+- **v0.15.0** (2026-12-06) — H.264 video by default, keys released in another window no longer stay down, macrdp built on current upstream IronRDP
+- **v0.14.0** (2026-12-04) — sharp text over H.264, sound about 25 ms sooner, steadier blank recovery on Windows 10 mstsc
+- **v0.13.0** (2026-12-01) — snappier sessions (no longer a background daemon), a faster first connect, a simpler controller with a user manual
+- **v0.12.0** (2026-11-27) — four security fixes, a quicker first connect after a restart, HiDPI with multi-monitor, the Dock and menu bar on the remote screen
+- **v0.11.2** (2026-11-25) — USB redirection works again (broken since v0.10.10), and quieter logs
+- **v0.11.1** (2026-11-25) — multi-monitor follows the client's monitor changes; a multi-monitor capture leak fixed
+- **v0.11.0** (2026-11-25) — multi-monitor sessions (experimental), connection quality by default, windows that follow you
+- **v0.10.10** (2026-11-24) — IronRDP rebased onto current upstream, lossy audio and video on two UDP tunnels, clipboard and cursor fixes
+- **v0.10.9** (2026-11-21) — Windows App on Windows connects first time, connection-quality reporting, IronRDP from a fork
+- **v0.10.7** (2026-11-20) — no frozen start on Windows 10 mstsc, an ack-lag cap, UDP out of experimental
+- **v0.10.6** (2026-11-16) — no restart loop on a wrong password, a HiDPI virtual display, Windows 10 mstsc pictures
 - **v0.10.5** (2026-11-13) — UDP multitransport fixes: mstsc's tunnel stays up, lossy audio plays again
 - **v0.10.4** (2026-11-13) — true-colour cursors, native-style app switching, `--reverse-scroll`, pre-login timeout
 - **v0.10.3** (2026-11-13) — Finder writes to redirected drives; the keyframe backoff works
@@ -45,15 +56,18 @@ Full per-release notes (what shipped, what was verified live, and the war storie
 
 ## Production readiness
 
-Short version: **production-ready for single-user use on a LAN or VPN** — soak-tested past 48 h twice with no leaks or panics, hardened, and abuse-tested. **Not an enterprise RDP server:** one session at a time, a solo project with no SLA, and features marked *experimental* (for example USB, microphone, lock-on-disconnect/auto-unlock) haven't been soak-tested. **Never expose it — or any RDP server — on a public IP;** reach it over a VPN or RD Gateway.
+Short version: **production-ready for single-user use on a LAN or VPN** — soak-tested past 48 h four times with no leaks or panics, hardened, and abuse-tested. **Not an enterprise RDP server:** one session at a time, a solo project with no SLA, and features marked *experimental* (for example multi-monitor, USB, microphone, camera, lock-on-disconnect/auto-unlock) haven't been soak-tested. **Never expose it — or any RDP server — on a public IP;** reach it over a VPN or RD Gateway.
 
-**Solid (verified on real mstsc / Microsoft Remote Desktop / FreeRDP):** TLS + NLA/CredSSP auth against your Mac account (Keychain-backed, real CA certs supported, per-IP rate-limiting + lockout + audit log); the full daily workflow (display, input incl. non-US layouts, clipboard/files both ways, audio, drive + smart-card redirection, headless virtual displays); H.264 with congestion-responsive rate control that degrades gracefully instead of freezing; signed/notarized packaging with a LaunchAgent, menu-bar controller, and a health-check watchdog; soak-tested past 48 h twice (v0.9.3, v0.9.6; no leaks, 0 panics) and abuse-tested; 250+ tests in CI.
+**Solid (verified on real mstsc / Microsoft Remote Desktop / FreeRDP):** TLS + NLA/CredSSP auth against your Mac account (Keychain-backed, real CA certs supported, per-IP rate-limiting + lockout + audit log); the full daily workflow (display, input incl. non-US layouts, clipboard/files both ways, audio, drive + smart-card redirection, headless virtual displays); H.264 with congestion-responsive rate control that degrades gracefully instead of freezing; signed/notarized packaging with a LaunchAgent, menu-bar controller, and a health-check watchdog; soak-tested past 48 h four times (v0.9.3, v0.9.6 and two IronRDP updates; no leaks, 0 panics) and abuse-tested; 470+ tests in CI.
 
-**Know before relying on it:** single session/single user; no multi-monitor or printer redirection; DRM video and password-manager windows capture black (macOS policy, not fixable); synthetic input can't reach the login window/secure fields (same); reconnecting *mstsc* can briefly show a blank screen (client quirk — the server now auto-heals it in ~4 s by reactivating the RDP core in place, no user action); the UDP paths are opt-in and newer than the TCP core; it's a solo v0 on vendored [IronRDP] forks, no SLA. **Never expose any RDP server on a raw public IP — reach it over a VPN or RD Gateway.**
+**Know before relying on it:** single session/single user; no printer redirection (multi-monitor is experimental); DRM video and password-manager windows capture black (macOS policy, not fixable); synthetic input can't reach the login window/secure fields (same); reconnecting *mstsc* can briefly show a blank screen (client quirk — the server now auto-heals it in ~4 s by reactivating the RDP core in place, no user action); the UDP paths are opt-in and newer than the TCP core; it's a solo v0 on a fork of [IronRDP], no SLA. **Never expose any RDP server on a raw public IP — reach it over a VPN or RD Gateway.**
 
 Details and the path to closing the gaps: [docs/production-readiness-roadmap.md](docs/production-readiness-roadmap.md).
 
 ## Quick start
+
+**New to macrdp? Read the [user manual](docs/user-manual.md)**: installing, connecting, every
+setting in the controller with screenshots, and troubleshooting.
 
 **With Homebrew** (Apple Silicon, macOS 14+), installing the same notarized build as the releases:
 
@@ -71,12 +85,12 @@ Then open **macrdpController** from /Applications. It's a menu-bar app, so nothi
 
 ```bash
 cargo build --release
-codesign -s - --force target/release/macrdp   # ad-hoc sign so TCC grants persist
+codesign -s - --force target/release/macrdp   # ad-hoc sign: TCC grants hold for this build (re-grant after a rebuild)
 ./target/release/macrdp
 ```
 
 First run will prompt for:
-1. **Screen Recording permission** (System Settings → Privacy & Security → Screen Recording → enable `macrdp` → restart it).
+1. **Screen Recording permission** (System Settings → Privacy & Security → Screen Recording → enable `macrdp` → restart it). If the permission is removed while macrdp runs, the client is told why it can't connect; mstsc words this as "the user account is not authorized for remote login", so check Screen Recording first.
 2. **Accessibility permission** (same path, "Accessibility" — required to forward keyboard and mouse).
 3. Your Mac password at the terminal — validated against your local account via PAM `checkpw`, then used as the RDP credential.
 
@@ -85,8 +99,8 @@ Then connect from a client to `<your-mac-ip>:3390` with your Mac username and pa
 Common flags to try next (full reference: [docs/configuration.md](docs/configuration.md)):
 
 ```bash
-./macrdp --enable-h264                      # H.264 video — crisper AND lighter than the default bitmaps
-./macrdp --enable-h264 --adaptive-bitrate   # + congestion-responsive rate control (recommended off-LAN)
+./macrdp --adaptive-bitrate                 # congestion-responsive H.264 rate control (recommended off-LAN)
+./macrdp --no-h264                          # legacy bitmaps only, not H.264
 ./macrdp --bind 0.0.0.0:3390                # accept LAN connections (keep it OFF public IPs)
 ./macrdp --virtual-display --width 2560 --height 1440   # headless second desktop; local screen untouched
 ./macrdp --map-ctrl-to-cmd                  # Windows Ctrl+C/V/X muscle memory drives macOS copy/paste
@@ -153,6 +167,7 @@ Each release also carries **`macrdp-<ver>-usb.dmg`**, built and attached by hand
 
 | Guide | What's in it |
 |-------|--------------|
+| **[User manual](docs/user-manual.md)** | Start here: install, first start, connecting from each client, every controller setting (with screenshots), bringing your drives, microphone, webcam and smart card along, shortcuts, troubleshooting, and removing macrdp. |
 | **[Configuration & CLI](docs/configuration.md)** | Every flag, the auth-hardening environment variables (rate-limit/lockout/audit), headless mode (`--virtual-display`, `--detach-primary`/`--capture-primary`), and a full set of example invocations. |
 | **[Video](docs/video.md)** | The H.264/EGFX pipeline, Retina capture (`--hidpi`), client-resolution auto-adopt and letterboxing, bitrate/keyframe tuning, the mstsc reconnect-blank quirk and its in-place auto-recovery, and the vImage color-conversion benchmarks. |
 | **[Audio](docs/audio.md)** | RDPSND PCM, opt-in AAC compression (`--enable-aac`), the self-healing capture stream, mute-on-minimize — and the experimental **microphone redirection** (`--enable-microphone-redirection`): the client's mic as a real macOS input device. |
@@ -167,13 +182,19 @@ Each release also carries **`macrdp-<ver>-usb.dmg`**, built and attached by hand
 
 ## Why this was made
 
-This was done to scratch an itch. There are practically no active open source RDP servers for macOS. The closest project with this functionality is xrdp; however it only runs on Linux/Unix machines and has no homebrew equivalent on Macs. The initial POC was done in a few hours with the help of Claude and ran pretty well from the start. Additional combing through pcap files and documentation, and debugging each mstsc/FreeRDP connect, is what makes this work tedious yet rewarding when it finally works. Multi-monitor support is on the list for when I'm bored or need a distraction from real life.
+This was done to scratch an itch. There are practically no active open source RDP servers for macOS. The closest project with this functionality is xrdp; however it only runs on Linux/Unix machines and has no homebrew equivalent on Macs. The initial POC was done in a few hours with the help of Claude and ran pretty well from the start. Additional combing through pcap files and documentation, and debugging each mstsc/FreeRDP connect, is what makes this work tedious yet rewarding when it finally works. Multi-monitor support was on the list for when I'm bored or need a distraction from real life; it arrived (experimental) in v0.11.0.
 
 ## Support this project
 
-macrdp is free and open source. If it's helped you out, you can buy me a coffee to help me get through the bumps — totally optional, no pressure.
+macrdp is free and open source, built and maintained by one person in their spare time. If it's helped you out, support is welcome — totally optional, no pressure.
 
 - ☕ **[Buy me a coffee on Ko-fi](https://ko-fi.com/clintcan)**
+
+It goes to what keeps macrdp working: the Apple developer membership that signs and notarizes every release, the Windows, Mac and mobile clients and USB devices it's tested against, and the time spent tracking down client-specific bugs and contributing fixes upstream to [IronRDP].
+
+**Using macrdp at work?** If your team or an MSP relies on it, a sponsorship helps keep it maintained and secure. Get in touch through the Ko-fi page to talk about sponsoring, the issues that matter most to your team, or a supported build.
+
+Other ways to help, just as welcome: report bugs with your client and its version, test releases with a client you use, or send a pull request (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## License
 

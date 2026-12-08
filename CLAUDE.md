@@ -9,6 +9,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 > - `@docs/macos-gotchas.md` — TCC, CGVirtualDisplay, QoS, activation (always loaded)
 > - `@docs/known-quirks.md` — hard-won client/codec/audio behavioural notes (always loaded)
 > - `@docs/conventions.md` — conventions worth keeping when adding code (always loaded)
+> - `docs/user-manual.md` — the user-facing manual (install, connect, every controller setting with
+>   screenshots, troubleshooting). **When the controller's settings window changes, regenerate its
+>   screenshots** (`gui/.build/release/macrdptray --render-screenshots docs/images/manual`, drawn
+>   offscreen from a sample config) **and update the manual's text.**
 > - `docs/features.md` — what works today, per-feature caveats. Read before changing or
 >   describing a feature's behaviour.
 > - `docs/architecture.md` — module map + cross-cutting design (TLS, auth, session and
@@ -17,23 +21,30 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 >   Read before adding or changing a flag, or when a command/tunable is needed.
 > - `docs/oss-rdp-server-comparison.md` — the verified evidence behind the "first OSS
 >   RDP server to…" claims (and what NOT to claim). Read before repeating any of them.
->
-> The `vendor/ironrdp-*/` forks each have their own nested `CLAUDE.md` (the
-> divergence logs) that load only when you work inside those directories.
+> - `docs/ironrdp-divergences.md` — macrdp's divergences in the `ironrdp-*` crates, which
+>   come from clintcan/IronRDP (branch `macrdp-fc998f1c`). Read before changing an IronRDP crate.
 
 ## Status
 
-Functional v0 — daily-driver usable on a trusted LAN and over the internet
-(VPN/ZeroTier). **Latest release: v0.10.6** (a wrong or missing startup password
-no longer restarts the server in a loop: it waits and re-reads the Keychain, #267;
-HiDPI virtual display, #201; Windows 10 mstsc pictures, #228; pre-EGFX frame, #265;
-experimental `--capture-nv12`, #204; `--alt-q-quit`, #200).
-Next: #230 (Windows 10 frozen start), ported and waiting on rophy's OK.
-**Per-release detail — what shipped, what was verified live, the war stories — lives in
-`docs/release-history.md`; read it before reasoning about when/why something changed.**
-Release cuts update that file, the README Status (replace the **Latest** line and push the
-previous release down as a one-line bullet in **Recent releases** — keep it a list, never a
-paragraph), and this Status line.
+**Fork v0.18.0-dev** integrates upstream through `7d7468e`.
+Keep virtual display creation behind authentication. This fork does not enable
+upstream `deferred_setup`. Configuration validation, display recovery and
+device naming have fork-specific tests and UI paths. The service
+checks physical output after the last virtual display disappears. For live
+verification, check active hardware modes and layout on every expected panel.
+Virtual copies can retain the same serial numbers and bounds.
+
+During upstream merges, keep upstream implementations and tests where behavior
+matches. Keep fork changes narrow and document the regression they prevent.
+
+For release cuts, add a standalone `## v0.x.y-dev` heading to `CHANGELOG.md`
+and update `docs/release-history.md` and this status. Keep the READMEs focused
+on features, setup and the relationship between branches. Refresh
+`README_UPSTREAM.md` from the synced upstream revision. The fork's tag workflow
+uses the tag-restricted `release-signing` environment to sign and notarize the
+server and controller, including the embedded camera extension. Check both
+bundles, provenance and checksums after downloading the draft. The historical
+upstream `-usb` DMG instructions apply to upstream packages only.
 
 ## Before you call a change "live"
 

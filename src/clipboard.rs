@@ -837,7 +837,7 @@ struct MacCliprdrBackend {
     // same caller. If we fire our own Mac->client advertise here too, it
     // queues onto the shared ServerEvent channel that the sibling
     // dispatch_events loop drains independently, racing the ack through
-    // ironrdp-server's shared writer mutex (see vendor/ironrdp-server
+    // ironrdp-server's shared writer mutex (see ironrdp-server's
     // SharedWriter): under any write contention (e.g. the initial
     // full-frame video paint happening at the same moment), our advertise
     // or the client-clipboard fetch it can crowd out may reach the wire
@@ -1064,9 +1064,16 @@ impl MacCliprdrBackend {
         );
     }
 
-    /// Serve a single FileContentsRequest against the path snapshot built
-    /// during the most recent file-copy advertise. Returns `None` on any
-    /// failure so the caller can synthesize a CB_RESPONSE_FAIL.
+    /// Resolve the descriptor on the channel before dispatching I/O. A missing
+    /// or expired lock must never fall through to a newer clipboard copy.
+    fn path_for_request(&self, request: &FileContentsRequest) -> Option<PathBuf> {
+        let index = usize::try_from(request.index).ok()?;
+        match request.data_id {
+            Some(id) => self.local_file_locks.get(&id)?.get(index).cloned(),
+            None => self.file_paths.get(index).cloned(),
+        }
+    }
+
     fn serve_file_contents(
         path: std::path::PathBuf,
         request: FileContentsRequest,
@@ -1135,6 +1142,77 @@ fn skip_connect_time_fetch(mac: &pb::Snapshot, session_end_cc: i64) -> bool {
     mac.has_content && !mac.is_remote && mac.change_count != session_end_cc
 }
 
+/// The descriptors to offer for a Mac file copy, and the path behind each one,
+/// in the same order: the client asks for file N by its position in the list.
+fn build_file_copy(entries: Vec<pb::FileEntry>) -> (Vec<FileDescriptor>, Vec<PathBuf>) {
+    let mut snapshot = Vec::with_capacity(entries.len());
+    let mut files = Vec::with_capacity(entries.len());
+    for e in entries {
+        // Reject invalid entries before building either list. The channel
+        // rejects the whole copy if any one descriptor cannot be encoded.
+        if !descriptor_fits_wire(&e.name, e.relative_path.as_deref()) {
+            warn!(
+                name = %e.name,
+                relative_path = ?e.relative_path,
+                "not offering a file the client can't receive (empty, too long, or an absolute path)"
+            );
+            continue;
+        }
+        let mut fd = FileDescriptor::new(e.name);
+        if let Some(rp) = e.relative_path {
+            fd = fd.with_relative_path(rp);
+        }
+        if e.is_dir {
+            fd = fd.with_attributes(ClipboardFileAttributes::DIRECTORY);
+        } else {
+            fd = fd.with_attributes(ClipboardFileAttributes::NORMAL);
+            if let Some(sz) = e.size {
+                fd = fd.with_file_size(sz);
+            }
+        }
+        files.push(fd);
+        snapshot.push(e.path);
+    }
+    (files, snapshot)
+}
+
+/// Cap on per-lock path snapshots, matching ironrdp-cliprdr's
+/// `MAX_LOCKED_FILE_LISTS` (which evicts its oldest lock there and tells us
+/// through `on_unlock`, so this only bounds locks it didn't store).
+const MAX_LOCKED_PATH_SNAPSHOTS: usize = 100;
+
+/// MS-RDPECLIP 2.2.5.2.3.1: `cFileName` holds 260 UTF-16 code units,
+/// including the terminating NUL.
+const MAX_WIRE_NAME_UTF16: usize = 259;
+
+/// Check the channel's wire limits before constructing the paired snapshot.
+/// Absolute paths are always excluded, independent of client capabilities.
+fn descriptor_fits_wire(name: &str, relative_path: Option<&str>) -> bool {
+    if name.is_empty() || name.contains('\0') || relative_path.is_some_and(|p| p.contains('\0')) {
+        return false;
+    }
+    let relative_path = relative_path.filter(|p| !p.is_empty());
+    let wire_len = match relative_path {
+        Some(p) => p.encode_utf16().count() + 1 + name.encode_utf16().count(),
+        None => name.encode_utf16().count(),
+    };
+    if MAX_WIRE_NAME_UTF16 < wire_len {
+        return false;
+    }
+    !looks_absolute(relative_path.unwrap_or(name))
+}
+
+/// A superset of ironrdp-cliprdr's `is_absolute_path`: a leading `/` or `\`
+/// (Unix, UNC and `\\?\` paths), or a drive letter and colon.
+fn looks_absolute(path: &str) -> bool {
+    let mut chars = path.chars();
+    match (chars.next(), chars.next()) {
+        (Some('/' | '\\'), _) => true,
+        (Some(drive), Some(':')) => drive.is_ascii_alphabetic(),
+        _ => false,
+    }
+}
+
 /// Read the current Mac pasteboard and push the appropriate "we have
 /// something to copy" event into the server. Returns
 /// [`Advertised::SenderGone`] if the sender has been dropped (the server is
@@ -1182,37 +1260,23 @@ fn advertise_pasteboard_with_files(
             return Advertised::NothingToSend;
         }
         if !entries.is_empty() {
-            let mut snapshot = Vec::with_capacity(entries.len());
-            let mut files = Vec::with_capacity(entries.len());
-            for e in entries {
-                let mut fd = FileDescriptor::new(e.name);
-                if let Some(rp) = e.relative_path {
-                    fd = fd.with_relative_path(rp);
-                }
-                if e.is_dir {
-                    fd = fd.with_attributes(ClipboardFileAttributes::DIRECTORY);
-                } else {
-                    fd = fd.with_attributes(ClipboardFileAttributes::NORMAL);
-                    if let Some(sz) = e.size {
-                        fd = fd.with_file_size(sz);
-                    }
-                }
-                files.push(fd);
-                snapshot.push(e.path);
+            let (files, snapshot) = build_file_copy(entries);
+            if !files.is_empty() {
+                debug!(
+                    file_count = files.len(),
+                    "advertising file copy to client (recursive)"
+                );
+                return send(
+                    sender,
+                    ServerEvent::Clipboard(ClipboardMessage::SendInitiateFileCopyWithSnapshot {
+                        files,
+                        snapshot: Arc::new(FilePathsSnapshot(snapshot)),
+                    }),
+                );
             }
-            debug!(
-                file_count = files.len(),
-                "advertising file copy to client (recursive)"
-            );
-            return send(
-                sender,
-                ServerEvent::Clipboard(ClipboardMessage::SendInitiateFileCopyWithSnapshot {
-                    files,
-                    snapshot: Arc::new(FilePathsSnapshot(snapshot)),
-                }),
-            );
         }
-        // Files claimed but read empty (race) — fall through to format list.
+        // Files claimed but read empty (race), or none could be sent to the
+        // client — fall through to format list.
     }
 
     let mut formats = Vec::new();
@@ -1735,16 +1799,7 @@ impl CliprdrBackend for MacCliprdrBackend {
 
     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
         let stream = request.stream_id;
-        let path = usize::try_from(request.index)
-            .ok()
-            .and_then(|index| match request.data_id {
-                Some(id) => self
-                    .local_file_locks
-                    .get(&id)
-                    .and_then(|paths| paths.get(index))
-                    .cloned(),
-                None => self.file_paths.get(index).cloned(),
-            });
+        let path = self.path_for_request(&request);
         let fallback =
             ClipboardMessage::SendFileContentsResponse(FileContentsResponse::new_error(stream));
         crate::clipboard_io::schedule(
@@ -1785,7 +1840,9 @@ impl CliprdrBackend for MacCliprdrBackend {
         }
         let paths = &self.file_paths;
         let retained = self.local_file_locks.values().map(Vec::len).sum::<usize>();
-        if self.local_file_locks.len() < 128 && retained.saturating_add(paths.len()) <= 20_000 {
+        if self.local_file_locks.len() < MAX_LOCKED_PATH_SNAPSHOTS
+            && retained.saturating_add(paths.len()) <= 20_000
+        {
             self.local_file_locks.insert(data_id.0, paths.clone());
         } else {
             warn!("outgoing file lock snapshot limit reached");
@@ -2432,6 +2489,177 @@ mod tests {
             ));
             TempPath(p)
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn range_request(index: i32, data_id: Option<u32>) -> FileContentsRequest {
+        FileContentsRequest {
+            stream_id: 1,
+            index,
+            flags: FileContentsFlags::RANGE,
+            position: 0,
+            requested_size: 64,
+            data_id,
+        }
+    }
+
+    fn entry(name: &str, relative_path: Option<&str>, path: &str) -> pb::FileEntry {
+        pb::FileEntry {
+            name: name.to_owned(),
+            size: Some(1),
+            is_dir: false,
+            path: PathBuf::from(path),
+            relative_path: relative_path.map(str::to_owned),
+        }
+    }
+
+    /// The bug this guards: a Mac copy made while the client is pasting an
+    /// earlier one replaced the path list, so the rest of that paste got the
+    /// new copy's bytes under the old copy's names.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_locked_paste_keeps_its_files_after_a_new_mac_copy() {
+        let (mut backend, _rx) = test_backend();
+        let a = tmpfile(b"copy A");
+        let b = tmpfile(b"copy B");
+        backend.file_paths = vec![a.0.clone()];
+        backend.on_lock(LockDataId(7));
+        backend.file_paths = vec![b.0.clone()];
+
+        let locked = backend
+            .path_for_request(&range_request(0, Some(7)))
+            .and_then(|p| MacCliprdrBackend::serve_file_contents(p, range_request(0, Some(7))))
+            .unwrap();
+        assert_eq!(
+            locked.data(),
+            b"copy A",
+            "a request under lock 7 reads what was locked"
+        );
+        let current = backend
+            .path_for_request(&range_request(0, None))
+            .and_then(|p| MacCliprdrBackend::serve_file_contents(p, range_request(0, None)))
+            .unwrap();
+        assert_eq!(
+            current.data(),
+            b"copy B",
+            "a request without a lock reads the current copy"
+        );
+    }
+
+    /// ironrdp-cliprdr refuses a request for a lock it doesn't hold (never
+    /// taken, released, or evicted at its cap, which it reports through
+    /// `on_unlock`), so we never serve one from the current files either.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_request_for_an_unknown_or_released_lock_fails() {
+        let (mut backend, _rx) = test_backend();
+        let a = tmpfile(b"copy A");
+        backend.file_paths = vec![a.0.clone()];
+        assert!(backend
+            .path_for_request(&range_request(0, Some(8)))
+            .and_then(|p| MacCliprdrBackend::serve_file_contents(p, range_request(0, Some(8))))
+            .is_none());
+        backend.on_lock(LockDataId(7));
+        assert!(backend
+            .path_for_request(&range_request(0, Some(7)))
+            .and_then(|p| MacCliprdrBackend::serve_file_contents(p, range_request(0, Some(7))))
+            .is_some());
+        backend.on_unlock(LockDataId(7));
+        assert!(backend
+            .path_for_request(&range_request(0, Some(7)))
+            .and_then(|p| MacCliprdrBackend::serve_file_contents(p, range_request(0, Some(7))))
+            .is_none());
+    }
+
+    /// ironrdp-cliprdr calls `on_lock` even when it holds no file list, so a
+    /// client sending Lock PDUs must not grow the map without bound.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lock_snapshots_are_capped_and_skip_an_empty_list() {
+        let (mut backend, _rx) = test_backend();
+        backend.on_lock(LockDataId(1));
+        assert!(backend.local_file_locks.is_empty(), "nothing to snapshot");
+
+        let a = tmpfile(b"copy A");
+        backend.file_paths = vec![a.0.clone()];
+        let cap = u32::try_from(MAX_LOCKED_PATH_SNAPSHOTS).unwrap();
+        for id in 0..cap + 10 {
+            backend.on_lock(LockDataId(id));
+        }
+        assert_eq!(backend.local_file_locks.len(), MAX_LOCKED_PATH_SNAPSHOTS);
+        backend.on_lock(LockDataId(0));
+        assert_eq!(
+            backend.local_file_locks.len(),
+            MAX_LOCKED_PATH_SNAPSHOTS,
+            "re-locking a held id at the cap still works"
+        );
+    }
+
+    #[test]
+    fn the_wire_name_limit_counts_utf16_units() {
+        assert!(!descriptor_fits_wire("a\0b", None));
+        assert!(!descriptor_fits_wire("a", Some("b\0c")));
+        assert!(descriptor_fits_wire(&"a".repeat(259), None));
+        assert!(!descriptor_fits_wire(&"a".repeat(260), None));
+        // 130 characters outside the BMP occupy 260 UTF-16 units.
+        assert!(!descriptor_fits_wire(&"\u{1F600}".repeat(130), None));
+        assert!(descriptor_fits_wire(&"\u{1F600}".repeat(129), None));
+        // `folder\name`: 200 + 1 + 58 = 259 fits, one more doesn't.
+        let folder = "f".repeat(200);
+        assert!(descriptor_fits_wire(&"n".repeat(58), Some(&folder)));
+        assert!(!descriptor_fits_wire(&"n".repeat(59), Some(&folder)));
+        assert!(!descriptor_fits_wire("", None));
+        assert!(
+            descriptor_fits_wire("report.txt", Some("")),
+            "an empty folder is no folder"
+        );
+    }
+
+    #[test]
+    fn absolute_paths_are_never_offered() {
+        for path in [
+            "/etc",
+            "\\\\server\\share",
+            "\\\\?\\C:\\x",
+            "//server/share",
+            "C:\\x",
+            "c:x",
+        ] {
+            assert!(!descriptor_fits_wire(path, None), "{path}");
+            assert!(
+                !descriptor_fits_wire("file.txt", Some(path)),
+                "{path} as the folder"
+            );
+        }
+        assert!(descriptor_fits_wire("file.txt", Some("My Folder\\sub")));
+        assert!(
+            descriptor_fits_wire("notes: draft.txt", None),
+            "a colon later in the name is fine"
+        );
+    }
+
+    /// The bug this guards: ironrdp-cliprdr dropped an entry it couldn't send,
+    /// renumbering the list the client saw while our path list kept the old
+    /// order, so the client's file N was served from another file.
+    #[test]
+    fn a_file_list_with_an_unsendable_entry_stays_aligned() {
+        let long = "x".repeat(300);
+        let (files, paths) = build_file_copy(vec![
+            entry("first.txt", None, "/tmp/first.txt"),
+            entry(&long, None, "/tmp/long"),
+            entry("second.txt", Some("/abs"), "/tmp/abs/second.txt"),
+            entry("third.txt", Some("Folder"), "/tmp/Folder/third.txt"),
+        ]);
+        let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["first.txt", "third.txt"]);
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from("/tmp/first.txt"),
+                PathBuf::from("/tmp/Folder/third.txt")
+            ]
+        );
+        assert_eq!(files[1].relative_path.as_deref(), Some("Folder"));
     }
 
     #[test]

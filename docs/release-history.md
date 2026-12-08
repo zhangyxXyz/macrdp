@@ -1,22 +1,339 @@
 # Release history
 
-What each release delivered, newest first. (This is the narrative version —
-see the [GitHub releases](https://github.com/clintcan/macrdp/releases) for
-tags, dates, and downloadable artifacts.)
+The fork entries come first. Upstream release notes follow for historical context.
 
-## Fork v0.10.8 — dependency security and clipboard staging
+## Fork v0.18.0-dev — signed release and upstream security updates
+
+The fork now publishes development builds as GitHub prereleases with a
+`v0.x.y-dev` tag. Install the server and controller together. Check the
+archive’s `SOURCE_COMMIT` to identify a specific build.
+
+Each user gets a stable virtual display identity across restarts. Extra
+monitors follow the serial actually assigned to the primary. Recovery
+checks vendor, product and serial so a concurrent test display cannot be
+mistaken for the active session.
+
+The fork also fixes a macOS 27 disconnect failure. When a virtual
+display disappeared during display sleep, WindowServer could leave virtual
+copies of the two monitors online with the original serial numbers. macrdp now
+checks for active hardware modes after removing the last virtual display and
+attempts recovery if those checks fail.
+
+On 2026-12-08, testing on a locked Mac with two 4K Dell U2720QM monitors
+covered forced display sleep before virtual display removal and a local
+FreeRDP Detach session. The client received a non-uniform 3840×2160 frame.
+A reconnect with a 350 ms delay also succeeded. With both hardware outputs
+offline, a separate process twice registered, resized and released a 4K
+HiDPI display. After the final disconnect both
+monitors returned to their original modes and layout without virtual copies
+or cable changes. Windows clients and booting with all monitors unplugged
+were outside this test.
+
+The controller waits for launchd to finish
+unloading the old agent and checks the replacement PID. The clipboard broker
+marks each user-visible placeholder before allowing content requests. The
+sandboxed provider keeps the system quarantine on its staging file. The OS
+broker test checks quarantine before and after a real on-demand read.
+
+This fork integrates upstream through [`7d7468e`](https://github.com/clintcan/macrdp/commit/7d7468ebe5e0c7a75483f4a85303910f430517df).
+It includes the UDP, authentication lockout and local helper security updates,
+the new H.264 and network auto-detection defaults, and experimental multiple
+monitors. Virtual displays are still created after authentication. The fork
+keeps transactional configuration, File Provider transfers, remote-only audio
+and the disconnect lock checks. Both applications ship together with the
+camera extension and microphone driver. See the [fork changelog](../CHANGELOG.md#v0180-dev)
+and [controller guide](../gui/README.md).
+
+## Fork v0.10.8-dev — dependency security and clipboard staging
 
 **Power-policy rebuild (2026-11-19):** the default sleep blocker changes from
 `caffeinate -dimsu` to `-ims`: the host remains awake, while display sleep and
 screen locking follow macOS settings. `--allow-sleep` still opts out of the
-system-sleep blocker. The version remains v0.10.8; `SOURCE_COMMIT` identifies
-the rebuilt package. Laptop battery and closed-lid limitations still apply.
+system-sleep blocker. Laptop battery and closed-lid limitations still apply.
 
 The fork adopts patched zlib and stable RSA, removes the RSA audit exception,
 and includes upstream Picky fixes and atomic clipboard staging. See the
-[bilingual changelog](../CHANGELOG.md#v0108) for the exact changes and
+[bilingual changelog](../CHANGELOG.md#v0108-dev) for the exact changes and
 [review record](release-review-2026-11-17.md#stable-rsa-follow-up--rsa-稳定版跟进)
 for the validation of the fixes.
+
+---
+
+The entries below describe **upstream** releases, hardware tests and packaging.
+Use the [fork release page](https://github.com/zhangyxXyz/macrdp/releases) for this build.
+
+## v0.16.0 — security release
+
+A security release. It fixes the issues in two advisories, [GHSA-hj29-c88f-pgxc](https://github.com/clintcan/macrdp/security/advisories/GHSA-hj29-c88f-pgxc) (network) and [GHSA-cq74-q9j5-33c7](https://github.com/clintcan/macrdp/security/advisories/GHSA-cq74-q9j5-33c7) (other accounts on the same Mac), found in an internal security review. Please upgrade, especially if you turned on UDP multitransport or your Mac has more than one user account. **Smart-card users: reinstall the smart-card handler after upgrading** (the menu-bar controller offers it).
+
+- **UDP multitransport (off by default).** A peer now counts as connected only once it acknowledges the server's random sequence number, so a forged source address gets nothing back but one small reply, and the server's buffering is bounded. Before, a sender could make macrdp flood a third party, or grow its memory without limit.
+- **Login lockout.** The lockout now counts refused logons, including attempts made while another session is live, and only a successful logon resets it; how a connection ends no longer touches it. IPv6 is counted per /64. An address may have at most 3 connections waiting for a login verdict at once (`GUARD_MAX_PENDING`). **Loopback is exempt only when macrdp is bound to loopback** (`GUARD_EXEMPT_LOOPBACK` overrides). A client that drops in the middle of the login exchange counts as one refusal, which the next successful logon clears.
+- **Local channels closed to other accounts.** A redirected drive's NFS server now serves only macrdp's own mount (a random per-mount key in every file handle, a secret export path, one mount answer). The smart-card bridge and the stats endpoint are Unix sockets in your Library folder with a check of the connecting user; the app-switcher HUD and the screen shield talk over a private socket pair with no port. The "macrdp Microphone" device accepts audio only from the logged-in user. Ports 40242–40245 are gone, with `MACRDP_SCARD_PORT`, `MACRDP_HUD_PORT`, `MACRDP_SHIELD_PORT`, `MACRDP_STATS_PORT` and `STATS_PORT`.
+- **Input from a connected client is bounded.** Drive labels can't name a parent or hidden folder, and two drives with the same name get separate mountpoints; a pasted file larger than the free disk space is refused; channel messages are capped (256 MiB static, 64 MiB dynamic); directory listings stop at 100,000 entries.
+- **Helpers and settings.** Release builds use only the helpers inside the app (the `MACRDP_*_HELPER` overrides work in debug builds only), and system tools run from `/usr/bin`. The controller keeps every `config.env` value on its own line and checks an app's bundle ID before adding it.
+- **Pasted files are marked as downloaded,** as AirDrop and browsers do, so Gatekeeper checks a pasted app or script before it runs. Documents open as usual.
+- **Smart-card handler and microphone driver updates.** The controller detects an outdated smart-card handler (it can't reach the new bridge) and offers the update at launch and in Settings, and offers the updated microphone driver as before.
+- **IronRDP updated** to fork commits with the UDP listener changes, the client's address reported with the login result, and the bounded drive listing.
+- **Docs:** the security model is stated plainly (any process running as your own user can read the login password macrdp keeps in the Keychain), and the roadmap has a "Road to 1.0" section.
+
+**Verified before release**
+
+- fmt, clippy (stable and nightly) and all tests; each security fix has a test that fails when the fix is removed.
+- Attack checks against the fixed code: UDP amplification from 57–220× down to one 20-byte reply, and memory flat (6.6 → 6.8 MB) under a 200,000-datagram flood, spoofed and handshake-completing, in and out of order.
+- Live with Windows 11 mstsc on a MacBook: UDP multitransport (reliable and lossy tunnels, H.264 over UDP, AAC); the lockout with wrong passwords against v0.15.0 as a control, including takeover attempts while a session was live; a redirected drive's read/write/rename/delete and mount attacks refused (with and without the export path); a 574 MB file pasted both ways byte-exact; the screen shield and the app switcher; the smart-card bridge read a TPM virtual smart card as the user and as root and refused another account; the microphone refused another account's feed.
+- On the Mac mini (2026-12-06/07, about 19 h of daily use with Windows 11 mstsc over the LAN, UDP on with AAC on the lossy tunnel, multi-monitor, YouTube): no errors from the changes. Frame delivery measured the same as v0.15.0 with the same video pinned (47.8 vs 44.8 fps sent). The issues it surfaced also occur on earlier releases and are listed below.
+
+**Known issues**
+
+- mstsc can end the session with a protocol error (0xd06) most likely when Windows switches the display mstsc runs on, for example when you return to a Windows PC you had been using remotely from another computer: mstsc's graphics decoder fails (Event Viewer: `GfxEventDecodingW2S1PduFailed`, 0x80070057). Reconnect. A client limitation, also seen on v0.11.2 (see known-quirks.md).
+- After a burst of congestion (a resize, say) the adaptive bitrate can stay low for a while, so video looks blocky; on an all-wired setup, turning adaptive bitrate off and setting a fixed bitrate avoids it.
+- Sound can crackle for the first minute of an mstsc session, before audio moves to the UDP tunnel.
+- Copying anything on the client while a large file is being pasted onto the Mac aborts the paste; copying files over 2 GB through the clipboard fails at 2 GB (a Windows limit; use drive redirection).
+- With fast user switching, if a different user is at the Mac's console, smart cards and the redirected microphone don't work.
+- mstsc with **Smart sizing** on can squeeze a multi-monitor session into one monitor's width; turn Smart sizing off (see the manual).
+- A cursor hidden with macOS's hidden flag (Firefox's full-screen video) still shows on the client.
+
+## v0.15.0 — H.264 by default
+
+New installs and command-line users now get H.264 video, which needs far less bandwidth than bitmaps once the screen moves and enables lossless text, adaptive bitrate and blank recovery. Keys released in another window no longer stay down, and macrdp now builds on current upstream IronRDP.
+
+- **H.264 is on by default, thanks @rophy (#353).** `--no-h264` (config `ENABLE_H264=0`) serves bitmaps only; `--enable-h264` is still accepted and does nothing. **Existing controller installs keep bitmaps:** their config has `ENABLE_H264=0` written in it, so nothing changes silently. To switch, turn on *H.264 video* in the controller's Settings → Video. Clients without H.264 (Windows App for Android) still get bitmaps automatically.
+- **A key released in another window no longer stays down, thanks @rophy (#351).** mstsc and FreeRDP send no key-up for a key released while their window has no focus; when they get the focus back, macrdp now releases the keys it still thought were held.
+- **FreeRDP mouse wheel, thanks @rophy (#346).** Wheel values from FreeRDP's advanced-input channel are scaled and oriented like the normal input path.
+- **IronRDP updated (#350).** macrdp now builds on upstream IronRDP `fc998f1c`. Seven of macrdp's changes to IronRDP are now upstream, leaving 15 (see `docs/ironrdp-divergences.md`).
+- **Docs:** Blank is the recommended screen mode over Detach (it connects faster and lets the Mac lock); a security policy and a contributing guide.
+
+**Verified before release**
+
+- CI green on Linux and macOS (fmt, clippy, all tests, `cargo deny`, the IronRDP pin guard).
+- On the Mac mini with #350 (2026-12-04/05): Windows 11 mstsc with AAC over the lossy UDP tunnel, a live resize, a USB Xbox controller, the camera, and the clipboard (text, formatted text, files); Windows App for Android (graphics pipeline declined, bitmap updates, rotation); a client takeover.
+- Drive redirection: an automated read/write/rename/delete run with FreeRDP (byte-exact 5 MB read and 3 MB write), and mounted on the mini.
+- Microphone end to end from FreeRDP on a MacBook to the mini's virtual microphone (Voice Memos recorded and played back). FreeRDP's macOS client needs `/microphone:sys:mac,channel:2` up to FreeRDP 3.34.1 (fixed upstream after it).
+- #351 and #353: rophy's live tests (Windows 10 mstsc, FreeRDP), plus fmt, clippy and the tests here; not yet run on the mini.
+- **No 48-hour soak for this release.**
+
+**Known issues**
+
+- mstsc with **Smart sizing** on can squeeze a multi-monitor session into one monitor's width; turn Smart sizing off (see the manual).
+- Multi-monitor: the Detach and Blank modes and Windows App for macOS are untested with several monitors.
+- A cursor hidden with macOS's hidden flag (Firefox's full-screen video) still shows on the client.
+
+## v0.14.0 — Sharp text over H.264, sound sooner, steadier blank recovery
+
+Text and UI stay sharp over H.264: once the screen is quiet, macrdp re-sends the changed text tiles losslessly. Sound reaches the client about 25 ms sooner, and blank recovery no longer disturbs a healthy Windows 10 mstsc session. All four changes are by @rophy.
+
+- **Lossless text, on by default, thanks @rophy (#341).** H.264 blurs small text and thin lines. When the screen goes quiet, macrdp now sends the tiles that changed again with ClearCodec, which is lossless, so text, icons and UI edges come out exact. It works on single-monitor sessions; it's off for multi-monitor, `--capture-nv12` and H.264 over the lossy UDP tunnel, and `--no-lossless-text` (`LOSSLESS_TEXT=0`) turns it off. Every H.264 frame now also tells the client which tiles changed.
+- **Sound about 25 ms sooner, thanks @rophy (#344).** The resampler now processes each ScreenCaptureKit audio buffer as soon as it arrives instead of waiting for part of the next one, and its own delay dropped from 11.7 ms to 3.3 ms. Measured on FreeRDP: 23–27 ms less from a sound starting to the client receiving it.
+- **Blank recovery leaves a healthy Windows 10 mstsc alone, thanks @rophy (#342).** Windows 10 mstsc mixes zero and nonzero render times in its reports while it shows the desktop, which blank recovery read as a black screen: 10 of 40 fresh connects were needlessly re-handshaked and one was dropped. For mstsc-class clients (graphics capabilities up to V10.6) the detector now counts nonzero reports instead of needing three in a row; Windows App for macOS keeps the stricter rule, so a real blank on it is still recovered.
+- **Blank recovery no longer loses an armed attempt, thanks @rophy (#343).** A recovery armed while the capture was throttled (the keyframe drain, the frame-rate floor) was counted but never ran, so the last attempt could be lost and a black session stayed black.
+- **Dependency update: `pin-project-lite` 0.2.19.** 0.2.17 was yanked from crates.io; nothing in macrdp was affected.
+
+**Verified before release**
+
+- CI green on Linux and macOS (fmt, clippy, all tests, `cargo deny`, the IronRDP pin guard).
+- Lossless text: live on the Mac mini with Windows App for macOS at 2× (Retina).
+- Blank recovery: 40 Windows 10 mstsc connects with no false recovery (rophy); the recovered attempts, 10 of 10 on mstsc (rophy).
+- Audio: rophy's FreeRDP measurements; Windows 11 mstsc with AAC over the lossy UDP tunnel on a MacBook (2026-12-03).
+- Windows App for Android connected and stayed connected (graphics pipeline declined, bitmap updates) on 2026-12-03.
+- **No 48-hour soak for this release.**
+
+**Known issues**
+
+- mstsc with **Smart sizing** on can squeeze a multi-monitor session into one monitor's width; turn Smart sizing off (see the manual).
+- Multi-monitor: the Detach and Blank modes and Windows App for macOS are untested with several monitors.
+- A cursor hidden with macOS's hidden flag (Firefox's full-screen video) still shows on the client.
+
+## v0.13.0 — Snappier sessions, a faster first connect, a simpler controller
+
+macrdp now runs as an interactive app instead of a background daemon, so its timers fire on time. The first connect after a restart shows the desktop about 2 s sooner. The controller has a simpler settings window and a user manual. Plus a round of keyboard, audio, clipboard and display fixes.
+
+- **The server ran as a background daemon (#331, #335, #339).** Without a `ProcessType`, launchd started macrdp's LaunchAgent as a daemon, and macOS then ran its timers late. A 33 ms wait woke 70 ms late on an M5 and 113 ms late on an M1, against 4–8 ms now. That covered every timer: the frames that push the last keystroke through mstsc's buffer, the cursor poll, audio and bitrate. A server started from a terminal never showed it. The controller updates an older install's plist itself and keeps its environment variables; launchd uses the new one from the next login, or from the controller's Start or Restart. Found by SferaDev; the fix and the testing are ours.
+- **A faster first connect (#337, #338).** The display setup (re-sizing and arranging the virtual displays, starting capture) now runs alongside the connection's handshake instead of before it. On a two-monitor mstsc connect, the video channel is ready at about 1.4 s instead of 7 s, and the desktop appears at about 5 s instead of 7.5 s. `MACRDP_FAST_CONNECT=0` restores the old order. Testing it found and fixed three problems:
+  - audio that started during the setup could stay silent for the whole session;
+  - mstsc restarting its graphics handshake mid-session left the desktop black (an older bug that fast connect made more likely);
+  - the start-up keyframes were read as congestion on a fast link.
+- **A simpler controller (#324) and a user manual (#325).** The settings window has five sections, with Start, Stop and Restart in it. [docs/user-manual.md](user-manual.md) covers install, connecting, every setting (with screenshots) and troubleshooting.
+- **Keyboard fixes, thanks @rophy (#317, #318, #321, #326, #327).**
+  - Held keys are released when a connection ends.
+  - Ctrl+key and translated characters no longer leave a key down under a non-US layout.
+  - A Windows client's French or British layout types the Windows layout.
+  - Num Lock follows the client, and the keypad navigates when it's off.
+- **No audio sent while nothing plays, thanks @rophy (#329).** An idle session with sound enabled no longer streams about 180 KB/s of silence.
+- **Blank mode keeps the Dock and hot corners, thanks @antonmos (#323, #328).** Hidden panels now go above the virtual display, so a right-side Dock and all four hot corners work, also after a resize.
+- **Fixed: zeros in a pasted file (#330).** A client may answer a file-chunk request with fewer bytes than asked; the rest of the chunk was left as zeros. macrdp now asks again for the remainder.
+- **Dependency update: `curve25519-dalek` 5.1.0 (RUSTSEC-2026-0620).** The advisory concerns only its AVX-512 backend on x86, which macrdp never enables (it builds for Apple Silicon with default settings), so no release was exposed.
+- **Diagnostics (#333, #336).** A keyframe-backoff episode logs what caused it. `MACRDP_VT_REALTIME=0` turns off VideoToolbox's real-time mode, with a benchmark; it stays on by default, since turning it off was faster on an idle Mac but far worse on a busy one.
+
+**Verified before release**
+
+- CI green on Linux and macOS (fmt, clippy, all tests, `cargo deny`, the IronRDP pin guard).
+- Live on the Mac mini, which ran each change as it landed: about 15 two-monitor mstsc connects (Windows 11), with YouTube for sound and the timing measurements above; Windows App for macOS at 2× (Retina) and FreeRDP 3.26, with live resizes, from a MacBook Pro; the controller's plist update on a real install; a 267 MB file paste from mstsc (byte-identical).
+- **No 48-hour soak for this release.** The mini ran these builds for about a day.
+
+**Known issues**
+
+- The black-desktop fix (recreating the surfaces after mstsc restarts its graphics handshake) is unit-tested but hasn't been seen live since the fix; the trigger didn't recur during testing.
+- mstsc with **Smart sizing** on can squeeze a multi-monitor session into one monitor's width; turn Smart sizing off (see the manual).
+- Multi-monitor: the Detach and Blank modes and Windows App for macOS are untested with several monitors.
+- A cursor hidden with macOS's hidden flag (Firefox's full-screen video) still shows on the client.
+
+## v0.12.0 — Security fixes, a quicker first connect, HiDPI with multi-monitor
+
+Four security fixes found in a review of macrdp's network-facing code, a quicker first connect after a restart, HiDPI in multi-monitor sessions, an option to put the Dock and menu bar on the remote screen, and the camera back in the DMG.
+
+- **Security: a few idle connections could keep everyone out (#307).** With takeovers on (the default), the server negotiated only one newcomer at a time besides the connection being served, so two connections held open without sending anything kept everyone else from connecting, renewably and with no credentials. Up to eight newcomers now negotiate at once. Fix submitted upstream (Devolutions/IronRDP#2535); macrdp carries it as fork divergence (37) meanwhile.
+- **Security: the UDP listener reflected small packets as large ones (#308).** With UDP multitransport on (off by default), a 20-byte SYN from any address got a 1232-byte reply, then keepalives for a minute: a 62× reflection. A reply is now no larger than the packet that caused it (real clients pad their SYN to that size, so they see no change), peers that never answer are dropped after 5 s, and the peer table is capped at 256.
+- **Fixed: reconnecting often could trip the connection rate limit (#311).** Every connection used one of the 10 attempts per minute an address gets, even after logging in. A connection that authenticates now gives its attempt back, so only failed logins and port scans count.
+- **The self-signed certificate names the Mac (#310).** A newly generated certificate carries the Mac's host name and addresses and is valid for 10 years (it was "localhost" until the year 4096), and an expired one is replaced at startup. Existing certificates are left as they are; `docs/cli.md` says how to regenerate one.
+- **A quicker first connect after a restart (#303).** The virtual display starts at the size the last session used, so a returning client needs no display change; on a test MacBook the first connect after a restart dropped from 4.5 s to 1.3 s. The blank-screen detector also starts its clock at the first frame, so a slow start is no longer mistaken for a blank screen.
+- **HiDPI in multi-monitor sessions (#305).** `--virtual-display-hidpi` now works with `--multi-monitor`: a single-monitor session from a Retina client is sharp at 2×, and a multi-monitor session runs at 1×.
+- **New: `--main-display-while-connected` (#304, config `MAIN_DISPLAY_WHILE_CONNECTED`).** In plain virtual-display mode, the session's primary monitor becomes the Mac's main display while a client is connected, so the Dock and menu bar are on the remote screen; when the last client leaves, the Mac's own screen is main again and windows come back to it. A setting in the controller.
+- **Fixed: the camera in the DMG (#319, #320).** The v0.11.2 DMG's controller was built without the camera extension, so "Enable macrdp Camera" failed with "Missing entitlement". This release's DMG includes it, and the DMG build now refuses a controller without it.
+- **Review fixes (#306).** A code review before this release fixed eight smaller issues in the changes above, among them a remembered display size that could stop macrdp from starting.
+- Looked into and left as is: a reported NTLM relay (#309) isn't exploitable, since CredSSP binds the TLS key separately; and answering a refused connection with a negotiation failure instead of a reset (#316) would make mstsc show a misleading reason, for every failure code.
+
+**Verified before release**
+
+- Soak: v0.11.2 ran 54 h on the Mac mini (2026-11-25 to 11-27) with every redirection feature on: one process throughout, no panics, no critical log lines; memory peaked at 105 MB in the first hours and was 35 MB at the end, threads and file handles stayed bounded. It also took about 900 hostile connections, malformed handshakes and UDP floods without a restart.
+- CI green on Linux and macOS (fmt, clippy, all tests, `cargo deny`, the IronRDP pin guard, and now the fork's UDP listener tests).
+- The release build procedure in `packaging/README.md` dry-run end to end: the server with its USB entitlement, the controller with the camera extension, both checked in the DMG.
+- Live during development: the security fixes against the measured attacks (two idle connections; a 20-byte UDP SYN) and with real mstsc (UDP audio, takeovers, the new certificate's prompt); the first-connect, HiDPI and main-display changes on a MacBook Pro test server with a MacBook Air (Retina) and a Windows PC with two monitors.
+
+**Known issues**
+
+- Upstream behaviour noted, not changed: Quit doesn't interrupt a connection that is still in its handshake.
+- USB: after an auto-reconnect mstsc doesn't re-offer redirected USB devices (connect afresh).
+- Multi-monitor: a layout change takes 2–6 s to appear; adding or removing a monitor mid-session, the Detach/Blank modes and Windows App for macOS are untested or unsupported.
+- A cursor hidden with macOS's hidden flag (Firefox's full-screen video) still shows on the client.
+
+## v0.11.2 — USB redirection works again
+
+USB redirection has presented no devices since v0.10.10; this release fixes it, and quiets a log warning.
+
+- **Fixed: USB redirection (#300).** From v0.10.10 to v0.11.1 a redirected USB device never appeared on the Mac. The IronRDP rebase in v0.10.10 changed how one handshake message is decoded, and macrdp's USB code stopped answering it (clintcan/IronRDP#8). Also, a device's control channel no longer stalls when its transfer ring wraps.
+- **Quieter logs with `RUST_LOG` set, and a warning for a bad one (#292, thanks @rophy).** With `RUST_LOG` set, rustls no longer logs an "Illegal SNI extension" warning on every mstsc or FreeRDP connection; an invalid `RUST_LOG` is reported at startup instead of being silently ignored.
+
+**Verified before release**
+
+- CI green on Linux and macOS; fmt (stable and nightly), clippy, all tests, `cargo deny` and the IronRDP pin guard pass.
+- Live on the Mac mini with Windows 11 mstsc: an Xbox controller redirected over RemoteFX USB works on the Mac; microphone, drive, smart-card (a TPM virtual smart card) and camera redirection re-verified on the rebased IronRDP.
+
+**Known issues**
+
+- USB: after an auto-reconnect mstsc doesn't re-offer redirected USB devices (connect afresh); mstsc sometimes resets a device by itself shortly after connecting, and it comes back about 15 s later.
+- Multi-monitor: a layout change takes 2–6 s to appear; adding or removing a monitor mid-session, the Detach/Blank modes and Windows App for macOS are untested or unsupported.
+- A cursor hidden with macOS's hidden flag (Firefox's full-screen video) still shows on the client.
+
+## v0.11.1 — Multi-monitor follows layout changes, and stops leaking captures
+
+Multi-monitor sessions now follow a client's monitor changes without reconnecting, and a capture leak in v0.11.0's multi-monitor sessions is fixed.
+
+- **Live layout changes in multi-monitor sessions (#298).** When the client's monitors change mid-session (a monitor's resolution, say), the remote monitors follow, 2–6 s after the client reports it. With H.264 the change is applied in place, by restarting the graphics pipeline as MS-RDPEDISP asks, with no reconnect. Windows App on Windows reports a change only after its window is minimized and restored, or after Ctrl+Alt+Break; mstsc reports it at once. Uses a further IronRDP fork change (clintcan/IronRDP#7).
+- **Fixed: multi-monitor sessions leaked their screen captures (#298).** Every multi-monitor session in v0.11.0 left its captures running after it ended; enough of them can starve macOS's screen capture. Restarting macrdp, which an upgrade does, ends any leaked ones.
+- **Blank-screen recovery now works in multi-monitor sessions (#298),** and a reactivation macrdp triggers no longer counts as a disconnect, so window-follow doesn't sweep the windows away and back (this also helps single-monitor resizes in the Detach/Blank modes).
+- **A virtual display gets the mode it asks for** when macOS would keep an earlier one (#298).
+
+**Verified before release**
+
+- CI green on Linux and macOS; fmt (stable and nightly), clippy, all tests, `cargo deny` and the IronRDP pin guard pass.
+- Live on the Mac mini with Windows 11 and two monitors: mstsc and Windows App on Windows follow resolution changes on the secondary monitor in place; windows stay put; a macrdp restart reconnects with the current layout, and a blank reconnect heals.
+
+**Known issues**
+
+- Multi-monitor: a layout change takes 2–6 s to appear; adding or removing a monitor mid-session, the Detach/Blank modes and Windows App for macOS are untested or unsupported.
+- A cursor hidden with macOS's hidden flag (Firefox's full-screen video) still shows on the client.
+- Windows App on Windows: a small audio/video offset at connect, fixed by the resync hotkey.
+
+## v0.11.0 — Multi-monitor sessions, connection quality by default, windows that follow you
+
+A client's monitors can each get their own remote monitor, the client's connection-quality view works by default, and windows move to the remote session and back on their own.
+
+- **Multi-monitor sessions (experimental, #294).** With `--multi-monitor` (`MULTI_MONITOR=1`) and `--virtual-display`, a client using several monitors (mstsc "Use all my monitors", Windows App's multiple displays) gets one virtual display per monitor, arranged like the client's, each with its own capture and H.264 stream. Pointer events go to the monitor they land on, and the bitrate is split by monitor area. Off by default; one-monitor clients are unaffected. Needs two IronRDP fork changes (acceptor (8), server (36)) so the session uses the client's monitor layout.
+- **Connection quality reported by default (#293).** macrdp measures round-trip time and bandwidth (a 256 KiB burst while the client logs in, then small probes) and reports them, so mstsc and Windows App no longer warn "Your network might be slow" on a fast network. `NETWORK_AUTODETECT=0` or `--no-network-autodetect` turns it off. **Upgrading:** the v0.10.9 and v0.10.10 install template wrote `NETWORK_AUTODETECT=0`, which keeps it off; remove that line, or use the controller's new toggle.
+- **Windows follow you in plain virtual-display mode (#296).** `--restore-windows-on-disconnect` (`RESTORE_WINDOWS_ON_DISCONNECT=1`) now also works without a Detach/Blank mode: on connect the Mac's windows move onto the virtual display the client sees (the primary monitor in a multi-monitor session), on disconnect they move back to the Mac's screen. No more Ctrl+Alt+G on every connect.
+- **Controller (#294, #295, #296):** toggles for multi-monitor, connection-quality reporting and moving windows to the remote session.
+- **The virtual display survives being re-registered (#231, thanks @SferaDev).** When macOS gave the virtual display a new id (seen after a session ended while the Mac was locked with its displays asleep), every reconnect failed until a restart; macrdp now follows the new id, or recreates the display when it's gone.
+- **Connecting to a locked Mac with its displays asleep works (#232, thanks @SferaDev).** A client that authenticates wakes the displays, and capture waits for them.
+
+**Verified before release**
+
+- CI green on Linux and macOS; fmt (stable and nightly), clippy, all tests, `cargo deny` and the IronRDP pin guard pass.
+- Live on the Mac mini with Windows 11, two monitors (1920x1080 and 1366x768): multi-monitor on mstsc and Windows App on Windows (each monitor shows its display, clicks and window drags land right, a macrdp restart reconnects by itself, single-monitor sessions after a multi-monitor one are unchanged); windows gathered on connect and returned on disconnect; connection quality "good" on mstsc, Windows App and the legacy bitmap path; connecting to a locked Mac with its displays asleep.
+
+**Known issues**
+
+- Multi-monitor: moving or resizing the client window between layouts isn't followed, blank recovery is off, and it can't be combined with the Detach/Blank modes or a HiDPI virtual display. Windows App for macOS and the legacy bitmap path are untested.
+- A cursor hidden with macOS's hidden flag (Firefox's full-screen video) still shows on the client.
+- Windows App on Windows: a small audio/video offset at connect, fixed by the resync hotkey.
+
+## v0.10.10 — IronRDP rebased onto upstream, two UDP tunnels, clipboard and cursor fixes
+
+macrdp now builds on a current upstream IronRDP, lossy audio and video can both use UDP in one session, and a batch of fixes from contributors.
+
+- **IronRDP rebased onto upstream master 79e763a0 (#275, #276, thanks @rophy).** The fork's changes now sit on upstream code 295 commits newer, and 9 of them are no longer needed. Soaked for 48 hours with no restarts, panics or errors.
+- **Lossy audio and video on two UDP tunnels (#288).** With `--enable-lossy-audio` and `--udp-migrate-egfx` both on, mstsc is offered a second, reliable UDP tunnel for video next to the lossy one for audio. Before, video stayed on TCP. Live on Windows 11 mstsc: fast connect, monitor moves, minimize and restore. `MACRDP_UDP_SECOND_TUNNEL=0` turns it off.
+- **Mac file paste could be corrupted (#290, found by @zhangyxXyz).** Copying another file on the Mac while Windows was still pasting a large one could feed the rest of the paste the new file's bytes; and a file the client can't receive (a name too long, for example) shifted the numbering so another file was served.
+- **The client is told when Screen Recording is missing (#277, thanks @rophy).** If the permission is removed while macrdp runs, the client gets an "insufficient privileges" error instead of a silent failure (mstsc words it as the account not being authorized).
+- **Default session-size cap of 4096x2304 (#281, thanks @rophy).** Larger requests showed a black screen on mstsc and FreeRDP; `--max-client-size` still overrides it. Retina sessions (3456x2168) are not affected.
+- **Animated cursors (#284, #289, thanks @rophy),** such as Chrome's and Safari's busy cursor, now show, as a still image.
+- **Emoji typed from the client arrive as one character (#280, thanks @rophy),** and the last pixel column and row of the H.264 picture are painted (#279, thanks @rophy).
+- **Capture fixes (#282, #283, thanks @antonmos):** a resize left over from the previous connection no longer sets the next connection's size, and on the legacy bitmap path, screen areas changed in a dropped frame are repainted.
+- **`--version`, and the version in the startup log; a fatal error is now written to `macrdp.log` as well as stderr (#286, #287, thanks @rophy).**
+- **Opt-in: `--enable-mac-pointer-moves` (#285, thanks @rophy)** sends the Mac's own pointer moves to the client (off by default).
+- **Security:** `url` 2.5.9 for RUSTSEC-2026-0592 (#278).
+
+**Verified before release**
+
+- CI green on Linux and macOS; fmt (stable and nightly), clippy, all tests, `cargo deny` and the IronRDP pin guard pass.
+- 48-hour soak of the IronRDP rebase on the Mac mini: no restarts, panics or errors; memory flat.
+- Live on the Mac mini with mstsc (Windows 11): picture, sound, resize, minimize/restore, clipboard both ways, drive, stuck-modifier reset, wrong password refused, auto-reconnect; Windows App on Windows connects first time; two UDP tunnels; the paste race (300 MB, byte-exact); cursors.
+
+**Known issues**
+
+- A cursor hidden with macOS's hidden flag (Firefox's full-screen video) still shows on the client.
+- Windows App on Windows: a small audio/video offset at connect, fixed by the resync hotkey (also in v0.10.9).
+
+## v0.10.9 — Windows App on Windows connects first time, connection-quality reporting, IronRDP from a fork
+
+The `v0.10.8` tag was never released: its release build stopped in the new IronRDP pin check (below), whose cleanup failed on GitHub's macOS runner after the check itself had passed. v0.10.9 is v0.10.8 plus that fix.
+
+Windows App on Windows no longer disconnects and reconnects three times after connecting, a new opt-in setting reports connection quality to the client, and macrdp now takes its IronRDP changes from a fork instead of copies in this repo.
+
+- **Windows App on Windows connects first time (#273, fixes #269).** It connected and showed the desktop, then was dropped and reconnected three times before it stayed up. Blank-screen recovery mistook it for a black screen: this client reports a render time only for its first frame and zero afterwards, even while it's working. Recovery is now off for clients that advertise its newer graphics capability versions (Windows App on Windows and iOS). mstsc and Windows App for macOS keep it.
+- **`--network-autodetect` (#274, from #235, thanks @JulyStar-Lv).** Reports round-trip time and bandwidth to the client, which Windows shows in its connection-quality view. At connect time macrdp sends a 256 KiB burst to measure the real bandwidth: without it, the measurement only saw macrdp's own video rate and mstsc and Windows App warned "Your network might be slow" on a fast LAN. Off by default (`NETWORK_AUTODETECT=1`).
+- **IronRDP changes now live on a fork (#271, thanks @rophy).** Every `ironrdp-*` crate comes from clintcan/IronRDP (branch `macrdp`) instead of copies under `vendor/`, one commit per change, so `git log` and `git blame` show each one's history. The move itself changed no source; #274's connect-time measurement was then added on the fork.
+- **Supply-chain guard (#272).** `scripts/check-ironrdp-pin.sh` checks that every IronRDP pin is one commit on a protected branch of the fork. It runs in CI, in the daily security scan and before every release build. On the fork, GitHub Actions are off and only the owner can update the `macrdp` branches. Its cleanup is best effort, so a leftover temporary directory can't fail a check that passed.
+
+**Verified before release**
+
+- CI green on Linux and macOS. `cargo fmt --check` passes on stable and nightly, `cargo clippy --all-targets -- -D warnings` passes, all 389 tests pass, the fork's 40 server tests pass, and `cargo deny` is clean.
+- **#273:** live on the Mac mini, Windows App on Windows stayed connected first time, and mstsc and Windows App for macOS kept recovery armed.
+- **#274:** with the setting on, mstsc showed 95.42 Mbps and Windows App on Windows 91.27 Mbps, both "good", with no warning and no noticeable login delay. With it off (the release build, normal config), mstsc and Windows App on Windows connected normally.
+- **#271:** at its pin, the four crates' source was byte-identical to v0.10.7's `vendor/` copies. Live: mstsc three times, FreeRDP, and a wrong password still refused.
+
+**Known issues**
+
+- Lossy audio and `--udp-migrate-egfx` can't both move to UDP in the same session.
+
+## v0.10.7 — no frozen start on Windows 10 mstsc, an ack-lag cap, UDP out of experimental
+
+Windows 10 mstsc no longer starts some H.264 sessions frozen, a new opt-in setting keeps fast clients from building a video backlog, and UDP multitransport and lossy audio are no longer experimental.
+
+- **Windows 10 mstsc no longer starts H.264 sessions frozen (#230, fixes #229, thanks @rophy).** A legacy bitmap update that reached mstsc just before H.264 started could leave the session frozen on that picture: 7 of 8 fresh connects in rophy's tests. A new connection now holds legacy updates until H.264 is ready, for at most 3 s (`MACRDP_EGFX_LEGACY_HOLD_MS`, 0 = off), and sends the held frame over H.264. A client that declines H.264 gets legacy updates at once.
+- **`--h264-max-unacked-frames N` (#262, thanks @antonmos).** Caps how many shipped H.264 frames may await the client's acknowledgement on the TCP path; past it, frames are dropped until the client catches up. On Windows App for macOS at 3456×2168, `H264_MAX_UNACKED_FRAMES=3` cut ship-to-acknowledge latency from 236 to 57 ms (median) and from 2282 to 178 ms (99th percentile). Off by default; try 3–4 for large sessions.
+- **UDP multitransport and lossy audio are no longer experimental (#270).** `--enable-udp-multitransport` and `--enable-lossy-audio` are supported, still opt-in. Behind the change: a regression test for lossy audio's channel switch (#268), the path that silently broke in v0.10.0–v0.10.4, and a 48 h soak on mstsc with both on. `--udp-migrate-egfx` stays experimental.
+- **Security: `libz-sys` 1.1.33.** It fixes RUSTSEC-2026-0544, a heap overflow in zlib's gzip-file writer (`gz_vacate()`). macrdp reaches zlib only through `flate2` (PNG, and IronRDP's smart-card dependencies), which as far as we can tell doesn't use those gzip-file functions, but the update closes it either way.
+
+**Verified before release**
+
+- CI green on Linux and macOS. `cargo fmt --check` passes on stable and nightly, `cargo clippy --all-targets -- -D warnings` passes, all 385 tests pass, and `cargo deny` is clean.
+- **#230:** Windows 10 mstsc by rophy: 10 of 10 runs showed the picture with default capture and 10 of 10 with `CAPTURE_NV12=1`; with the hold off, 3 of 6 started frozen. On the Mac mini, Windows 11 mstsc, Windows App for macOS and FreeRDP 3.26 all connected with the desktop shown at once (hold under 1 ms to 0.5 s).
+- **#262:** mstsc on the Mac mini with `H264_MAX_UNACKED_FRAMES=3` at 3024×1898: no write stalls, the last keystroke shown promptly after fast typing, and a clean reconnect.
+- **UDP soak:** 48 h on the Mac mini (v0.10.6, 2026-11-17 to 11-19): no panics or restarts, memory back to its starting 22 MB, and a 27-hour mstsc session with lossy audio on UDP throughout. A ZeroTier connection correctly got no UDP offer.
+
+**Known issues**
+
+- Lossy audio and `--udp-migrate-egfx` can't both move to UDP in the same session.
 
 ## v0.10.6 — no restart loop on a wrong password, a HiDPI virtual display, Windows 10 mstsc pictures
 

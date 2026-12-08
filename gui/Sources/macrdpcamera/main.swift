@@ -1,5 +1,5 @@
 // macrdp Camera — a CoreMediaIO Camera **system extension** (macOS 12.3+) that
-// presents a virtual camera ("macrdp Camera") selectable in Photo Booth / Zoom /
+// presents a virtual camera ("Remote Camera" by default) selectable in Photo Booth / Zoom /
 // FaceTime / Teams. This is camera-redirection **Phase 3** — the payoff phase that
 // surfaces the redirected webcam (decoded to CVPixelBuffers by Phases 1+2) as a
 // real macOS capture device.
@@ -28,6 +28,7 @@
 
 import CoreMediaIO
 import CoreVideo
+import DeviceNameSupport
 import Foundation
 import IOKit.audio
 import os.log
@@ -42,24 +43,85 @@ private let kHeight: Int32 = 720
 private let kPixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
 private let logger = OSLog(subsystem: "com.clintcan.macrdp.camera", category: "extension")
 
+// CMIO bridges this string-valued property to the DAL address ('mrnm', 'glob', 0).
+private let nameProperty = CMIOExtensionProperty(rawValue: RedirectedDeviceName.cameraProperty)
+private let nameDefaultsKey = "CameraDisplayName"
+
+private func cameraError(_ code: Int, _ message: String) -> NSError {
+    NSError(domain: NSOSStatusErrorDomain, code: code, userInfo: [NSLocalizedDescriptionKey: message])
+}
 
 // MARK: - Provider (one virtual device)
 
 final class MacrdpCameraProviderSource: NSObject, CMIOExtensionProviderSource {
     private(set) var provider: CMIOExtensionProvider!
     private var deviceSource: MacrdpCameraDeviceSource!
+    private var renaming = false
 
-    init(clientQueue: DispatchQueue?) {
+    override init() {
         super.init()
-        provider = CMIOExtensionProvider(source: self, clientQueue: clientQueue)
-        deviceSource = MacrdpCameraDeviceSource(localizedName: "macrdp Camera")
+        // Serialize property writes, device publication, and stream start/stop.
+        provider = CMIOExtensionProvider(
+            source: self, clientQueue: DispatchQueue(label: "macrdp.camera.clients"))
+        let saved = UserDefaults.standard.string(forKey: nameDefaultsKey)
+        let name = saved.flatMap { try? RedirectedDeviceName.validated($0) }
+            ?? RedirectedDeviceName.cameraDefault
         do {
+            deviceSource = try MacrdpCameraDeviceSource(localizedName: name, owner: self)
             try provider.addDevice(deviceSource.device)
         } catch {
             os_log(.error, log: logger, "failed to add device: %{public}@", error.localizedDescription)
             fatalError("failed to add device: \(error.localizedDescription)")
         }
         os_log(.info, log: logger, "macrdp Camera provider started")
+    }
+
+    // localizedName is immutable. Finish the incoming CMIO property request
+    // before removing its target, then publish a new device with the same UID.
+    func rename(_ current: MacrdpCameraDeviceSource, to name: String) throws {
+        guard current === deviceSource else {
+            throw cameraError(Int(kCMIOHardwareBadDeviceError), "The camera has been replaced.")
+        }
+        guard !renaming else {
+            throw cameraError(Int(kCMIOHardwareNotStoppedError), "A camera rename is already in progress.")
+        }
+        guard name != current.device.localizedName else { return }
+        guard current.isIdle else {
+            throw cameraError(Int(kCMIOHardwareNotStoppedError), "Stop camera capture and redirection before renaming.")
+        }
+        let replacement = try MacrdpCameraDeviceSource(localizedName: name, owner: self)
+        renaming = true
+        provider.clientQueue.async { [self] in
+            // A capture may have started while the request was in transit.
+            guard current === deviceSource, current.isIdle else {
+                renaming = false
+                return
+            }
+            do {
+                try provider.removeDevice(current.device)
+            } catch {
+                renaming = false
+                os_log(.error, log: logger, "camera removal failed: %{public}@", error.localizedDescription)
+                return
+            }
+            // CMIO coalesces immediate removal/re-addition of the same UID.
+            // Give clients a separate removal event to invalidate localizedName.
+            provider.clientQueue.asyncAfter(deadline: .now() + .milliseconds(400)) { [self] in
+                defer { renaming = false }
+                do {
+                    try provider.addDevice(replacement.device)
+                    deviceSource = replacement
+                    UserDefaults.standard.set(name, forKey: nameDefaultsKey)
+                } catch {
+                    os_log(.error, log: logger, "camera rename failed: %{public}@", error.localizedDescription)
+                    do {
+                        try provider.addDevice(current.device)
+                    } catch {
+                        os_log(.error, log: logger, "camera restore failed: %{public}@", error.localizedDescription)
+                    }
+                }
+            }
+        }
     }
 
     // A client (a capturing app) connected/disconnected. Phase 3c validates the
@@ -91,6 +153,7 @@ final class MacrdpCameraProviderSource: NSObject, CMIOExtensionProviderSource {
 // MARK: - Device (owns the stream + the frame timer)
 
 final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
+    private weak var owner: MacrdpCameraProviderSource?
     private(set) var device: CMIOExtensionDevice!
     private var _streamSource: MacrdpCameraStreamSource!
     private var _streamSink: MacrdpCameraStreamSink!
@@ -109,21 +172,27 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
     private var _bufferAuxAttributes: NSDictionary!
     private var _stripeRow: UInt32 = 0
 
-    init(localizedName: String) {
+    var isIdle: Bool { _streamingCounter == 0 && _sinkCounter == 0 }
+
+    init(localizedName: String, owner: MacrdpCameraProviderSource) throws {
+        self.owner = owner
         super.init()
         // A STABLE device UUID (not a random one per launch): consuming apps and
         // macOS remember the device by id, and a fresh id every launch reads as a
         // brand-new camera. Derived once from the bundle identity.
-        let deviceID = UUID(uuidString: "6F1B2C3D-4E5A-6B7C-8D9E-A0B1C2D3E4F0")!
+        let deviceID = UUID(uuidString: RedirectedDeviceName.cameraUID)!
         device = CMIOExtensionDevice(
             localizedName: localizedName, deviceID: deviceID, legacyDeviceID: nil, source: self)
 
         let dims = CMVideoDimensions(width: kWidth, height: kHeight)
-        CMVideoFormatDescriptionCreate(
+        let formatStatus = CMVideoFormatDescriptionCreate(
             allocator: kCFAllocatorDefault,
             codecType: kPixelFormat,
             width: dims.width, height: dims.height,
             extensions: nil, formatDescriptionOut: &_videoDescription)
+        guard formatStatus == noErr, _videoDescription != nil else {
+            throw cameraError(Int(formatStatus), "Could not create the camera video format.")
+        }
 
         let pixelBufferAttributes: NSDictionary = [
             kCVPixelBufferWidthKey: dims.width,
@@ -131,8 +200,11 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
             kCVPixelBufferPixelFormatTypeKey: _videoDescription.mediaSubType,
             kCVPixelBufferIOSurfacePropertiesKey: [String: Any]() as NSDictionary,
         ]
-        CVPixelBufferPoolCreate(
+        let poolStatus = CVPixelBufferPoolCreate(
             kCFAllocatorDefault, nil, pixelBufferAttributes, &_bufferPool)
+        guard poolStatus == kCVReturnSuccess, _bufferPool != nil else {
+            throw cameraError(Int(poolStatus), "Could not create the camera pixel buffer pool.")
+        }
 
         let videoStreamFormat = CMIOExtensionStreamFormat(
             formatDescription: _videoDescription,
@@ -141,26 +213,24 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
             validFrameDurations: nil)
         _bufferAuxAttributes = [kCVPixelBufferPoolAllocationThresholdKey: 5]
 
+        // A long-lived producer may keep CMIO's original stream handles across
+        // a rename. Randomizing these IDs makes its next StartStream fail (-50).
         _streamSource = MacrdpCameraStreamSource(
             localizedName: "macrdp Camera.Video",
-            streamID: UUID(),
+            streamID: UUID(uuidString: "6F1B2C3D-4E5A-6B7C-8D9E-A0B1C2D3E4F1")!,
             streamFormat: videoStreamFormat,
             device: device)
         _streamSink = MacrdpCameraStreamSink(
             localizedName: "macrdp Camera.Video.Sink",
-            streamID: UUID(),
+            streamID: UUID(uuidString: "6F1B2C3D-4E5A-6B7C-8D9E-A0B1C2D3E4F2")!,
             streamFormat: videoStreamFormat,
             device: device)
-        do {
-            try device.addStream(_streamSource.stream)
-            try device.addStream(_streamSink.stream)
-        } catch {
-            fatalError("failed to add stream: \(error.localizedDescription)")
-        }
+        try device.addStream(_streamSource.stream)
+        try device.addStream(_streamSink.stream)
     }
 
     var availableProperties: Set<CMIOExtensionProperty> {
-        [.deviceTransportType, .deviceModel]
+        [.deviceTransportType, .deviceModel, nameProperty]
     }
 
     func deviceProperties(forProperties properties: Set<CMIOExtensionProperty>) throws
@@ -171,12 +241,27 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
             props.transportType = kIOAudioDeviceTransportTypeVirtual
         }
         if properties.contains(.deviceModel) {
-            props.model = "macrdp Camera"
+            props.model = "macrdp Camera" // Keep the model independent of the display name.
+        }
+        if properties.contains(nameProperty) {
+            let attributes = CMIOExtensionPropertyAttributes<AnyObject>(
+                minValue: nil, maxValue: nil, validValues: nil, readOnly: false)
+            props.setPropertyState(
+                CMIOExtensionPropertyState(value: device.localizedName as NSString, attributes: attributes),
+                forProperty: nameProperty)
         }
         return props
     }
 
-    func setDeviceProperties(_ deviceProperties: CMIOExtensionDeviceProperties) throws {}
+    func setDeviceProperties(_ deviceProperties: CMIOExtensionDeviceProperties) throws {
+        guard let state = deviceProperties.propertiesDictionary[nameProperty] else { return }
+        // The setter has no caller identity. Only accept a validated display
+        // string, never a path, a stream name, or a device identifier.
+        guard let raw = state.value as? String, let owner else {
+            throw cameraError(Int(kCMIOHardwareIllegalOperationError), "Invalid camera name request.")
+        }
+        try owner.rename(self, to: RedirectedDeviceName.validated(raw))
+    }
 
     // A source-stream consumer started. Ref-count so overlapping consumers share
     // one timer; start the test-pattern generator on the first.
@@ -357,15 +442,13 @@ final class MacrdpCameraStreamSource: NSObject, CMIOExtensionStreamSource {
 
     func startStream() throws {
         guard let deviceSource = device.source as? MacrdpCameraDeviceSource else {
-            fatalError("unexpected device source type")
+            throw cameraError(Int(kCMIOHardwareBadDeviceError), "The camera has been replaced.")
         }
         deviceSource.startStreaming()
     }
 
     func stopStream() throws {
-        guard let deviceSource = device.source as? MacrdpCameraDeviceSource else {
-            fatalError("unexpected device source type")
-        }
+        guard let deviceSource = device.source as? MacrdpCameraDeviceSource else { return }
         deviceSource.stopStreaming()
     }
 }
@@ -469,6 +552,6 @@ final class MacrdpCameraStreamSink: NSObject, CMIOExtensionStreamSource {
 
 // MARK: - Entry point
 
-let providerSource = MacrdpCameraProviderSource(clientQueue: nil)
+let providerSource = MacrdpCameraProviderSource()
 CMIOExtensionProvider.startService(provider: providerSource.provider)
 CFRunLoopRun()

@@ -1,7 +1,24 @@
 import Foundation
 import ConfigSupport
+import DeviceNameSupport
 
 final class ConfigDocumentTests {
+    func testDeviceDisplayNames() throws {
+        checkEqual(try RedirectedDeviceName.validated("  会议室 Camera ①  "), "会议室 Camera ①")
+        checkEqual(RedirectedDeviceName.cameraDefault, "Remote Camera")
+        checkEqual(RedirectedDeviceName.microphoneDefault, "Remote Microphone")
+        let limit = String(repeating: "🎙", count: 32)
+        checkEqual(try RedirectedDeviceName.validated(limit), limit)
+        for invalid in ["", "   ", "A\nB", "A\0B", "\tname", "A\u{2028}B", limit + "x"] {
+            checkThrows(try RedirectedDeviceName.validated(invalid))
+        }
+        for name in [RedirectedDeviceName.cameraDefault, RedirectedDeviceName.microphoneDefault] {
+            checkEqual(try RedirectedDeviceName.validated(name), name)
+        }
+        let selector = RedirectedDeviceName.cameraProperty.split(separator: "_")[1].utf8
+        checkEqual(selector.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }, RedirectedDeviceName.nameSelector)
+    }
+
     var cleanup: [() -> Void] = []
     deinit { cleanup.forEach { $0() } }
     func addTeardownBlock(_ block: @escaping () -> Void) { cleanup.append(block) }
@@ -22,7 +39,10 @@ final class ConfigDocumentTests {
     }
     func testRejectsMultilineChanges() throws {
         let doc = try ConfigDocument(data: Data())
-        checkThrows(try doc.replacing(["VD_WIDTH": "3840\nBIND=bad"]))
+        for separator in ["\n", "\r", "\r\n", "\0", "\t", "\u{0085}", "\u{2028}", "\u{2029}"] {
+            checkThrows(try doc.replacing(["VD_WIDTH": "3840\(separator)BIND=bad"]))
+            checkThrows(try doc.replacing(["VD_WIDTH\(separator)BIND": "bad"]))
+        }
     }
     private func fixture(_ body: String = "VD_WIDTH=1920\n") throws -> (URL, Data) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -137,6 +157,86 @@ final class ConfigDocumentTests {
         checkThrows(try ExtraFlags("--width '3840"))
         checkThrows(try ExtraFlags("--width 3840\\"))
     }
+    // Scripted launchctl responses with a virtual monotonic clock. No service is touched.
+    private let service = "gui/501/test.agent"
+    private let missing = (Int32(113), "Could not find service")
+    private let daemon = (Int32(0), "spawn type = daemon\n\tpid = 101\n")
+    private let running = (Int32(0), "originator pid = 8\n\tpid = 202\n")
+    private func simulateStartup(changed: Bool = false,
+        _ command: ([String]) -> (Int32, String)) throws {
+        var clock: TimeInterval = 0
+        try LaunchAgentStartup.start(domain: "gui/501", label: "test.agent", plist: "/test agent.plist",
+            changed: changed, now: { clock }, pause: { clock += $0 }, run: command)
+    }
+    func testMigrationWaitsForBootout() throws {
+        var replies: [(Int32, String)] = [daemon, daemon, (0, "state = exiting"), missing,
+                                         missing, (0, "state = waiting"), running]
+        var commands = [[String]]()
+        var attempts = 0
+        try simulateStartup { args in
+            commands.append(args)
+            if args[0] == "print" { return replies.removeFirst() }
+            if args[0] == "bootstrap" {
+                attempts += 1
+                if attempts == 1 { return (5, "Input/output error") }
+            }
+            return (0, "")
+        }
+        check(replies.isEmpty)
+        let query = ["print", service], bootstrap = ["bootstrap", "gui/501", "/test agent.plist"]
+        checkEqual(commands, [query, ["bootout", service], query, query, query, ["enable", service],
+                              bootstrap, bootstrap, query, query, query])
+    }
+    func testExistingAgentRestartsWithoutReload() throws {
+        var replies: [(Int32, String)] = [(0, "pid = 101"), (0, "pid = 101"), running]
+        var commands = [[String]]()
+        try simulateStartup { args in
+            commands.append(args)
+            return args[0] == "print" ? replies.removeFirst() : (0, "")
+        }
+        let query = ["print", service]
+        checkEqual(commands, [query, ["kickstart", "-k", service], query, query])
+        checkEqual(LaunchAgentStartup.pid(in: running.1), 202)
+        checkEqual(LaunchAgentStartup.pid(in: "originator pid = 8"), nil)
+    }
+    func testStartupFailsClosedOnLaunchctlErrors() {
+        for failed in ["print", "bootout", "enable", "bootstrap", "kickstart"] {
+            var stopped = false, sawError = false
+            checkThrows(try simulateStartup(changed: failed != "kickstart") { args in
+                checkFalse(sawError)
+                if args[0] == failed { sawError = true; return (1, "Denied") }
+                if args[0] == "print" { return stopped ? missing : running }
+                if args[0] == "bootout" { stopped = true }
+                return (0, "")
+            })
+            check(sawError)
+        }
+    }
+    func testStartupTimeoutAndFirstInstall() throws {
+        checkThrows(try simulateStartup { args in
+            check(["print", "bootout"].contains(args[0]))
+            return args[0] == "print" ? daemon : (0, "")
+        })
+        checkThrows(try simulateStartup { args in
+            return args[0] == "print" ? running : (0, "")
+        })
+        var attempts = 0
+        checkThrows(try simulateStartup { args in
+            if args[0] == "bootstrap" { attempts += 1; return (5, "Input/output error") }
+            return args[0] == "print" ? missing : (0, "")
+        })
+        checkEqual(attempts, 5)
+        var registered = false
+        try simulateStartup { args in
+            if args[0] == "print" { return registered ? running : missing }
+            if args[0] == "bootstrap" { registered = true }
+            return (0, "")
+        }
+        check(registered)
+        checkThrows(try simulateStartup { args in
+            return args[0] == "print" ? missing : (0, "")
+        })
+    }
     func testDisplayWakeTimeoutDraftAndRoundTrip() throws {
         let doc = try ConfigDocument(data: Data("VD_WIDTH=3840\nVD_HEIGHT=2160\nVD_HIDPI=1\nMODIFIER_LAYOUT=swap-left-win-alt\nAUTO_UNLOCK=1\n".utf8))
         let legacy = DisplayWakeTimeout(config: doc.values)
@@ -174,6 +274,11 @@ private func checkThrows<T>(_ expression: @autoclosure () throws -> T, file: Sta
         try tests.testConcurrentControllerCannotReplaceCandidate()
         try tests.testExtraFlagsGroupingMatchesServerGrammar()
         try tests.testDisplayWakeTimeoutDraftAndRoundTrip()
-        print("ConfigSupport: 14 tests passed (no server or user configuration touched)")
+        try tests.testDeviceDisplayNames()
+        try tests.testMigrationWaitsForBootout()
+        try tests.testExistingAgentRestartsWithoutReload()
+        tests.testStartupFailsClosedOnLaunchctlErrors()
+        try tests.testStartupTimeoutAndFirstInstall()
+        print("ConfigSupport: 19 tests passed (no server or user configuration touched)")
     }
 }

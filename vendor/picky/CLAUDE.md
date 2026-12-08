@@ -1,8 +1,8 @@
 # RSA stable compatibility and upstream fixes / RSA 稳定版兼容与上游修复
 
-Source: crates.io `picky 7.0.0-rc.25` (published source copied without Cargo cache metadata or its standalone lockfile).
-Upstream commit: `18a3a419adcbe0034f7fdfc694039cc970d53766`; repository path: `picky`.
-Crates.io archive SHA-256: `c1ae9cd78eb1d61be4790713d28368cf71c844218fcd91542768805423f02666`.
+Source: crates.io `picky 7.0.0-rc.27` (published source copied without Cargo cache metadata or its standalone lockfile).
+Upstream commit: `59487be05e6db1f01f5faa72fc926eb5fb4751b1`; repository path: `picky`.
+Crates.io archive SHA-256: `3bcf32b73bfc151bc07c3fbf35e729ad3078d48c581f8656c0f62a529fbf681c`.
 Upstream license files are retained. Package version is unchanged; this is a local compatibility patch, not an upstream release.
 
 ## Local changes

@@ -45,6 +45,55 @@ use objc2_foundation::{CGSize, NSString};
 
 type CGDirectDisplayID = u32;
 
+/// WindowServer can retain an external panel's vendor, model and serial on a
+/// virtual substitute. A missing key is unknown, never an affirmative answer.
+pub(super) fn virtual_device(id: u32) -> Option<bool> {
+    type CopyInfo = unsafe extern "C" fn(u32) -> CFDictionaryRef;
+    unsafe {
+        let sym = libc::dlsym(libc::RTLD_DEFAULT, c"CGSCopyDisplayInfoDictionary".as_ptr());
+        if sym.is_null() {
+            return None;
+        }
+        let copy_info: CopyInfo = std::mem::transmute(sym);
+        let raw = copy_info(id);
+        if raw.is_null() {
+            return None;
+        }
+        let info = CFDictionary::<CFString, CFType>::wrap_under_create_rule(raw);
+        let flag = info.find(CFString::new("kCGDisplayIsVirtualDevice"))?;
+        flag.downcast::<CFBoolean>().map(bool::from)
+    }
+}
+
+/// Probe for the physical output without toggling ports or changing settings.
+/// Like other CGS entry points this is optional. Verify the result separately.
+pub(super) fn detect_displays() -> bool {
+    unsafe {
+        let sym = libc::dlsym(libc::RTLD_DEFAULT, c"CGSDetectDisplays".as_ptr());
+        if sym.is_null() {
+            return false;
+        }
+        let detect: unsafe extern "C" fn() = std::mem::transmute(sym);
+        detect();
+        true
+    }
+}
+
+/// Inspect the borrowed array entries only through the array's count. A
+/// synthetic panel can have nonzero bounds and even a current mode but no
+/// hardware modes. Keep an enumeration error separate from an empty list.
+pub(super) fn has_modes(id: u32) -> Option<bool> {
+    unsafe {
+        let modes = CGDisplayCopyAllDisplayModes(id, std::ptr::null());
+        if modes.is_null() {
+            return None;
+        }
+        let count = CFArrayGetCount(modes);
+        CFRelease(modes);
+        Some(count > 0)
+    }
+}
+
 /// `CGSessionCopyCurrentDictionary()` — undocumented CoreGraphics/SkyLight
 /// symbol, the same "CGS" private-API family as `CGSConfigureDisplayEnabled`
 /// above. Returns a dictionary describing the current login-session state;
@@ -182,6 +231,7 @@ fn class_required(name: &str) -> Result<&'static AnyClass> {
 pub(super) struct Handle {
     raw: *mut AnyObject,
     display_id: u32,
+    product: u32,
 }
 
 // SAFETY: CGVirtualDisplay is a CF-bridged Obj-C class; CF types are
@@ -190,10 +240,15 @@ pub(super) struct Handle {
 unsafe impl Send for Handle {}
 
 impl Handle {
+    pub(super) fn product_id(&self) -> u32 {
+        self.product
+    }
+
     pub(super) fn display_id(&self) -> u32 {
         self.display_id
     }
 
+    /// The id the display reports now, which moves when WindowServer re-registers it.
     pub(super) fn live_display_id(&self) -> u32 {
         unsafe { msg_send![self.raw, displayID] }
     }
@@ -409,6 +464,7 @@ pub(super) struct DescriptorRejected;
 /// selects the scaled mode, so the caller picks it (`panel_size_mm`).
 /// `hidpi_capable` marks a display that may run HiDPI at some point in its
 /// life (it gets its own product id); `hidpi` is the initial mode.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create(
     width: u32,
     height: u32,
@@ -417,6 +473,8 @@ pub(super) fn create(
     hidpi_capable: bool,
     hidpi: bool,
     size_mm: (f64, f64),
+    serial: u32,
+    product_override: Option<u32>,
 ) -> Result<Handle> {
     let desc_class = class_required("CGVirtualDisplayDescriptor")?;
     let display_class = class_required("CGVirtualDisplay")?;
@@ -461,8 +519,13 @@ pub(super) fn create(
         // with a running macrdp: macOS applies mode settings per vendor/product,
         // so re-moding one display also re-modes the other (observed: a test's
         // re-modes dragged the agent's display from 3456×2170 to 800×502).
+        // A multi-monitor session's extra displays pass their own product
+        // id: one sharing the main display's had macOS refuse a mode for the
+        // main display that an extra display had used (seen live 2026-11-25).
         let product: u32 = if cfg!(test) {
             0x6D616354 // "macT"
+        } else if let Some(product) = product_override {
+            product
         } else if hidpi_capable {
             0x6D616348 // "macH"
         } else {
@@ -474,8 +537,10 @@ pub(super) fn create(
         // installs, or dev testing alongside a running instance) registering a
         // display with an identical vendor/product/serial triple gets its
         // descriptor rejected by CGVirtualDisplay initWithDescriptor: outright
-        // (returns nil). Per-process id keeps concurrent instances from colliding.
-        let _: () = msg_send![desc, setSerialNum: std::process::id()];
+        // (returns nil). The caller passes a stable per-user serial (falling
+        // back to the pid when another process holds it) and, with several
+        // displays, a per-display one, so they don't collide.
+        let _: () = msg_send![desc, setSerialNum: serial];
 
         // 2. CGVirtualDisplay instance from the descriptor.
         let display: *mut AnyObject = msg_send![display_class, alloc];
@@ -507,6 +572,7 @@ pub(super) fn create(
         Ok(Handle {
             raw: display,
             display_id,
+            product,
         })
     }
 }

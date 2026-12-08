@@ -1,105 +1,76 @@
 # macrdp Camera — building & activating the CoreMediaIO system extension (Phase 3)
 
 This is the operator runbook for camera-redirection **Phase 3**: presenting the
-redirected webcam (decoded by Phases 1+2) as a selectable macOS camera ("macrdp
-Camera") via a **CoreMediaIO Camera system extension**. It covers the one-time
+redirected webcam (decoded by Phases 1+2) as a selectable macOS camera
+(default name **Remote Camera**) via a **CoreMediaIO Camera system extension**. It covers the one-time
 Apple-portal setup, the build, and activation.
 
-**Status: Phase 3 is COMPLETE and LIVE-VERIFIED (2026-07-20).** A hand-assembled
+**Historical upstream verification (2026-07-20).** A hand-assembled
 (no-Xcode) `.systemextension` activates on real hardware, and a client webcam
 redirected over MS-RDPECAM presents as a live macOS camera in Photo Booth. Before
 changing anything here, read **"The four silent failure modes"** at the bottom — each
 one fails with no error and cost real debugging time.
 
-## What activates what
+For the signed fork release, install both apps from the same archive and skip to
+[activation](#activate-and-verify-on-the-target-mac). In **Media**, **Save name**
+updates the camera without a rebuild. Stop its video stream and close camera
+apps before changing names. **Reset to default** restores **Remote Camera**.
+For GitHub-hosted releases, see [release signing](release-signing.md).
 
-- **`macrdpController.app`** (the menu-bar app, `gui/`) embeds the extension at
-  `Contents/Library/SystemExtensions/com.clintcan.macrdp.controller.camera.systemextension`
-  (the filename MUST equal the bundle id) and activates it
-  via `OSSystemExtensionRequest` (menu → **Enable macrdp Camera…**). It needs the
-  `com.apple.developer.system-extension.install` entitlement + its own provisioning
-  profile. It is **not** sandboxed.
-- **`macrdp.app`** (the Rust server) is unchanged — in Phase 3b it becomes a CoreMediaIO
-  *client* that feeds the extension's sink stream. It needs neither the extension nor
-  any new entitlement.
-- The **extension** (`macrdpcamera`, a `SYSX` bundle) is app-sandboxed, in the shared
-  App Group, and presents the virtual camera. In 3a it emits a static test pattern.
+## Building the fork with your own team
 
-## Hard requirements (silent-failure traps — get these exactly right)
+The fork builds the camera extension from `gui/Sources/macrdpcamera` and embeds it in its own `macrdpController.app`. The installed Rust server already receives MS-RDPECAM and feeds the camera through CoreMediaIO. Signing the controller does not require rebuilding the server or changing its existing LaunchAgent, Screen Recording, or Accessibility grants.
 
-| Thing | Value |
+The example uses `io.github.zhangyxxyz` as the controller prefix. Choose another available prefix if needed. The two IDs serve different purposes:
+
+| Setting | Value for this fork installation |
 |---|---|
-| Extension bundle id | `com.clintcan.macrdp.controller.camera` — MUST be a child of the controller app id |
-| Controller app id | `com.clintcan.macrdp.controller` |
-| App Group | `<TeamID>.com.clintcan.macrdp` (e.g. `QGLA89KHM7.com.clintcan.macrdp`) — on the **extension** only |
-| `CMIOExtensionMachServiceName` | **byte-identical to the App Group id** |
-| Extension entitlements | `app-sandbox`, `application-groups` (NOT `device.camera`) |
-| Controller entitlements | `com.apple.developer.system-extension.install` only (unsandboxed) |
-| Install location | **`/Applications`** proper — NOT `~/Applications`, NOT run-from-DMG (else `OSSystemExtensionErrorUnsupportedParentBundleLocation`) |
-| Distribution | Developer ID Application + **notarized** (MAS not required; notarization IS, with SIP on) |
+| `BUNDLE_PREFIX` | `com.clintcan`, matching the existing server's launchd label `com.clintcan.macrdp` |
+| `CONTROLLER_BUNDLE_PREFIX` | `io.github.zhangyxxyz`, making the controller ID `io.github.zhangyxxyz.macrdp.controller` |
+| Embedded extension ID | Controller ID plus `.camera`; its bundle filename must be this ID plus `.systemextension` |
+| Extension App Group and CMIO Mach service | Both use `<TeamID>.io.github.zhangyxxyz.macrdp` by default |
 
-## One-time Apple Developer portal setup (self-serviceable — no Apple approval)
+### Before enrollment: local packaging regression
 
-Unlike the USB host-controller entitlement (which needed a Feedback-Assistant grant),
-everything here is self-serviceable in *Certificates, Identifiers & Profiles*.
+Run from the checkout on macOS with Swift, the macOS SDK and Python 3. If the installed Command Line Tools' macOS 27 SDK cannot load `SwiftUIMacros`, set `SWIFT_SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk` in the environment for this build. Both Swift products use that SDK. The ARM64 build can be inspected on an Intel runner as well.
 
-1. **App Group** → Identifiers → **App Groups** → register `group`-free id
-   `com.clintcan.macrdp` (the portal stores it as `<TeamID>.com.clintcan.macrdp`).
-2. **Extension App ID** → Identifiers → App IDs → `com.clintcan.macrdp.controller.camera`
-   → enable **App Groups**, assign the group above.
-3. **Controller App ID** → `com.clintcan.macrdp.controller` → enable the
-   **System Extension** capability (this is what authorizes
-   `com.apple.developer.system-extension.install`).
-4. **Provisioning profiles** (type: **Developer ID**, since this ships outside the MAS):
-   - one for `com.clintcan.macrdp.controller` → download as e.g.
-     `macrdp-controller.provisionprofile`
-   - one for `com.clintcan.macrdp.controller.camera` → e.g. `macrdp-camera.provisionprofile`
-     (the extension's app-group entitlement wants a profile; the controller's restricted
-     `system-extension.install` definitely does).
-
-## Build
-
-From the repo root, with the Developer ID identity + notary profile already set up
-(same as the entitled USB build — see `reference_developer_id_signing`):
-
-```bash
-CODESIGN_IDENTITY="Developer ID Application: Clint Christopher Canada (QGLA89KHM7)" \
-NOTARIZE=1 NOTARY_PROFILE=macrdp-notary \
-CAMERA_EXTENSION=1 \
-PROVISION_PROFILE=/path/to/macrdp-controller.provisionprofile \
-CAMERA_PROVISION_PROFILE=/path/to/macrdp-camera.provisionprofile \
-APP_DIR=/Applications \
-gui/make-tray-app.sh
+```sh
+CAMERA_EXTENSION=1 CODESIGN_IDENTITY=- MACRDP_TARGET=aarch64-apple-darwin \
+CONTROLLER_BUNDLE_PREFIX=io.github.zhangyxxyz \
+CONTROLLER_STAGE_DIR="$PWD/target/camera-rehearsal/work" \
+APP_DIR="$PWD/target/camera-rehearsal/out" gui/make-tray-app.sh
+python3 scripts/check-camera-bundle.py target/camera-rehearsal/out/macrdpController.app --mode adhoc
 ```
 
-`TEAM_ID` and `APP_GROUP` are derived automatically (`QGLA89KHM7`,
-`QGLA89KHM7.com.clintcan.macrdp`); override `APP_GROUP=` if you registered a different
-group. This builds the extension (`make-camera-extension.sh`), embeds + signs it,
-signs the controller with the entitlement + profile, notarizes the whole app, and
-installs to `/Applications/macrdpController.app`.
+This output is for static inspection only. The ad-hoc signatures carry the extension entitlements for inspection and cannot authorize activation on a default macOS installation. Leave the rehearsal bundle in `target/`.
 
-## Activate
+### After enrollment: sign and notarize
 
-1. During development, enable dev mode so the OS skips the version check between
-   rebuilds: `systemextensionsctl developer on` (reboot if it doesn't take effect;
-   community reports vary).
-2. Launch `/Applications/macrdpController.app` → menu → **Enable macrdp Camera…**.
-3. macOS will block it pending approval: **System Settings → Privacy & Security**,
-   scroll to *"System software from Clint Christopher Canada was blocked"* → **Allow**
-   (the menu offers an "Open Privacy & Security" button). You may need to re-run
-   **Enable macrdp Camera…** after approving.
-4. Check state: `systemextensionsctl list` → `activated enabled` for
-   `com.clintcan.macrdp.controller.camera`.
+1. Create a **Developer ID Application** certificate in your team and install it on the build Mac with its private key. `security find-identity -v -p codesigning` should show the identity. Register your **controller** App ID, enable **System Extension**, and generate a **Developer ID** provisioning profile for that App ID and certificate. [Apple's certificate guide](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/)
+2. The extension is sandboxed and uses a macOS **TeamID-prefixed** App Group. Apple authorizes this form against the signing Team ID without separate group registration or a profile solely for this group. The script also accepts an extension-specific `CAMERA_PROVISION_PROFILE` if your team provisions it. The controller's system extension installation capability still requires its own profile. [Apple's macOS App Group rules](https://developer.apple.com/documentation/xcode/accessing-app-group-containers)
+3. Create the notary Keychain profile locally with `xcrun notarytool store-credentials macrdp-fork-notary` and follow the prompts. Copy `packaging/camera-signing.env.example` to `target/camera-signing.env`, set the certificate name and controller profile path, and select the SDK if needed. Credentials stay in Keychain. Source this file only for the controller build: the server packaging script uses `PROVISION_PROFILE` for its separate USB entitlement.
 
-## Verify (Phases 3a + 3b + 3c — ALL LIVE-VERIFIED GREEN 2026-07-20)
+```sh
+( . ./target/camera-signing.env && gui/make-tray-app.sh )
+python3 scripts/check-camera-bundle.py target/camera-signed/out/macrdpController.app --mode distribution
+```
 
-1. **3a** — Open **Photo Booth** (or QuickTime → New Movie → camera dropdown, or Zoom
-   video settings) → pick **macrdp Camera** → you should see the **sweeping-white-stripe
-   test pattern**. That confirms the signing/activation/CMIO-wiring path works.
-2. **3b + 3c** — With the extension active, connect an RDP client, redirect a webcam
-   (Video capture devices) with `--enable-camera-redirection` on, and the **live webcam
-   should replace the test pattern** in Photo Booth. This confirms the sink feed +
-   the `420v` format + the producer authentication all work end-to-end.
+The signed build checks the embedded extension, entitlements, signing team and profile before it submits to Apple. After notarization it validates the stapled ticket and Gatekeeper assessment. The example stages the resulting controller in `target/camera-signed/out/` for review.
+
+## Activate and verify on the target Mac
+
+For scripted activation, run the installed controller directly with
+`/Applications/macrdpController.app/Contents/MacOS/macrdptray --activate-camera`.
+This uses the same system extension request as the button in Settings. Leave
+the process running during system approval. Exit status 0 means activated,
+1 means the request failed and 2 means macOS requires a reboot.
+The RDP redirection switch is a separate setting.
+
+1. Quit the menu-bar controller, replace `/Applications/macrdpController.app` with the verified signed controller, and open it from `/Applications`. In **Settings → Media → Camera**, click **Enable macrdp Camera…** and approve your team's extension when macOS asks. In **System Settings → General → Login Items & Extensions**, look under **Camera Extensions** when grouped by category, or open the details for **macrdpController** when grouped by app. On macOS 27 the latter labels it a media extension. Leave the host app installed. `systemextensionsctl list` should show your team and your `.controller.camera` ID as **activated enabled**.
+2. In FaceTime's **Video** menu or Zoom's video settings, select **Remote Camera** (or your custom camera name). When it is the only camera, FaceTime may show only **Automatic Camera Selection** and use it immediately. Check the camera name in Photo Booth's **Camera** menu. Before a client sends video, the extension displays a moving white stripe. This tests camera registration independently of Windows.
+3. Enable **Camera redirection** in the fork's settings and **Apply & restart** at a time when a server restart can disconnect the client. In Windows `mstsc`, open **Show Options → Local Resources → More → Video capture devices** and select the webcam before connecting. Reconnect and confirm the selected Mac camera changes from the test pattern to live Windows video. Disconnect and repeat once to verify the next session. Record device visibility and actual moving video separately.
+
+The historical live tests at the top of this guide used the project's previous signing identity. A new team build needs the activation and live-client checks above on its target Mac.
 
 **Producer authentication is NOT enforced** — the extension accepts any client that
 starts the sink. This is a deliberate, documented limitation: CMIO exposes no

@@ -70,6 +70,10 @@ def versions(path):
     return result
 
 root, tested = map(versions, sys.argv[1:])
+# Matching prereleases in both locks would otherwise pass the comparison.
+for version in root["rsa"]:
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version) or tuple(map(int, version.split("."))) < (0, 10, 0):
+        raise SystemExit(f"root lock selected an unpatched or prerelease RSA version: {version}")
 for name in critical:
     if not root[name] or not tested[name] or not tested[name] <= root[name]:
         raise SystemExit("crypto lock mismatch for {}: root={}, tested={}".format(

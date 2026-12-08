@@ -16,9 +16,8 @@
   camera device entitlement is not needed (matches Apple's ldenoue/SinkCam sample,
   which omits it on the extension).
 
-  The App Group id (__APP_GROUP__, substituted by the packaging script, e.g.
-  QGLA89KHM7.com.clintcan.macrdp) MUST be registered in the Apple Developer portal
-  and assigned to THIS extension's App ID (com.clintcan.macrdp.controller.camera).
+  The macOS App Group id (__APP_GROUP__, substituted by the packaging script)
+  begins with the signing Team ID. macOS authorizes this form using the signature.
   The container controller app does NOT need the group (it only activates the
   extension; the decoded-frame feed comes from macrdp.app via the CoreMediaIO
   client API, not an App-Group channel).

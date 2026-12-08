@@ -1,9 +1,9 @@
-**macrdp {tag}** — Apple Silicon development build.
-macrdp 开发构建，适用于 Apple Silicon Mac。
+**macrdp {tag}** · Apple Silicon · Developer ID signed and notarized by Apple
 
-[Changes / 更新记录]({changelog_url})
+Install both apps from the archive in `/Applications`. Open **macrdpController** and check Screen Recording and Accessibility for **macrdp**. The **Media** section includes camera and microphone setup and device names.
 
-Source / 源提交：`{source_sha}`
+本 fork 的两个应用均使用 Developer ID 签名并经过 Apple 公证。请一起安装到 `/Applications`，打开 **macrdpController**，确认 **macrdp** 已获录屏和辅助功能权限。在 **Media** 中可设置摄像头和麦克风并改名。
 
-Ad-hoc signed, not notarized. Update both apps together; macOS permissions may need renewal.
-临时签名，未公证。请同时更新两个应用，必要时重新授予系统权限。
+[Changes and upgrade notes / 更新及升级说明]({changelog_url})
+
+Source / 源提交 `{source_sha}`

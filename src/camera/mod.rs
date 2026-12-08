@@ -41,6 +41,35 @@ mod decode;
 #[cfg(target_os = "macos")]
 mod feed;
 
+/// CMIO invalidates cached devices and stream queues on the main run loop.
+/// Without this, reopening a renamed camera can succeed but fill a stale
+/// sink queue after ten frames. Pumping a worker's run loop doesn't help.
+#[cfg(target_os = "macos")]
+pub(crate) async fn with_device_events<F: std::future::Future>(
+    enabled: bool,
+    server: F,
+) -> F::Output {
+    use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoop};
+    use std::time::Duration;
+
+    if !enabled {
+        return server.await;
+    }
+    tokio::pin!(server);
+    let mut timer = tokio::time::interval(Duration::from_millis(100));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            result = &mut server => return result,
+            _ = timer.tick() => {
+                // SAFETY: Core Foundation owns the process-lifetime mode constant.
+                // A zero timeout processes pending events without waiting for input.
+                CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, Duration::ZERO, false);
+            }
+        }
+    }
+}
+
 /// MS-RDPECAM `CAM_MEDIA_FORMAT` for H.264.
 const FORMAT_H264: u8 = 0x01;
 

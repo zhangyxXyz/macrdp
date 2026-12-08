@@ -4,12 +4,12 @@
 
 mod macros;
 
-// (macrdp) macrdp's own channel and transport modules, kept alongside upstream's
-// equivalents (which stay inert: macrdp never sets their factories). See CLAUDE.md.
-mod audin;
+// (macrdp) macrdp's own channel modules, kept alongside upstream's
+// equivalents (which stay inert: macrdp never sets their factories).
+mod audin; // (macrdp 25)
 #[cfg(feature = "multitransport")]
 mod mt;
-mod rdcamera;
+mod rdcamera; // (macrdp 19)
 mod rdpdr_drive;
 mod rdpeusb;
 
@@ -33,39 +33,46 @@ mod rdpeai;
 mod rdpei;
 mod server;
 mod sound;
+#[cfg(feature = "text-input")]
+mod text_input;
 #[cfg(feature = "usb")]
 mod urbdrc;
 
+// (macrdp 25)
 pub use audin::{
     AUDIO_INPUT_CHANNEL_NAME, AudinSampleSink, AudinServer, AudinServerFactory, choose_capture_format,
     is_acceptable_capture_format, server_input_formats,
 };
 pub use clipboard::CliprdrServerFactory;
 pub use display::{
-    BitmapUpdate, ColorPointer, DesktopSize, DisplayUpdate, Framebuffer, LargePointer, PixelFormat, RGBAPointer,
-    RdpServerDisplay, RdpServerDisplayUpdates,
+    BitmapUpdate, ColorPointer, DesktopSize, DisplayContext, DisplayUpdate, Framebuffer, LargePointer, PixelFormat,
+    RGBAPointer, RdpServerDisplay, RdpServerDisplayUpdates,
 };
 pub use echo::{EchoDvcBridge, EchoRoundTripMeasurement, EchoServerHandle, EchoServerMessage};
+#[cfg(all(feature = "__test", feature = "qoiz"))]
+pub use encoder::qoiz::Compressor as QoizCompressor;
+#[cfg(feature = "__test")]
+pub use encoder::{MAX_FASTPATH_UPDATE_SIZE, RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs};
 pub use error::{ServerError, ServerErrorExt, ServerErrorKind, ServerResult, ServerResultExt};
 #[cfg(feature = "egfx")]
-pub use gfx::{EgfxServerMessage, GfxDvcBridge, GfxServerFactory, GfxServerHandle};
+pub use gfx::{EgfxServerMessage, GfxContext, GfxDvcBridge, GfxServerFactory, GfxServerHandle};
 pub use handler::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler};
 #[cfg(feature = "helper")]
 pub use helper::TlsIdentityCtx;
-pub use ironrdp_acceptor::Acceptor;
+pub use ironrdp_acceptor::{Acceptor, CredentialOrigin, CredsspAuthIdentity, CredsspBackend, ReceivedCredentials};
 pub use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
 pub use ironrdp_pdu::rdp::session_info::ServerAutoReconnect;
 #[cfg(feature = "usb")]
-pub use ironrdp_rdpeusb::io::{CompletionData, DeviceAnnounce, DeviceText, InternalIoControlPacket};
+pub use ironrdp_rdpeusb::io::{CompletionData, DeviceText, InternalIoControlPacket};
 #[cfg(feature = "multitransport")]
 pub use mt::dtls::DtlsServerContext;
 #[cfg(feature = "multitransport")]
 pub use mt::listener::{ListenerConfig, UdpMultitransportListener};
 #[cfg(feature = "multitransport")]
 pub use mt::{CookieRegistry, MultitransportProvider, TunnelSender, encode_initiate_request, tunnel_channel};
+// (macrdp 19)
 pub use rdcamera::{
-    CameraSampleSink, CameraServerMessage, RDCAMERA_CHANNEL_NAME, RdCameraDeviceProcessor, RdCameraServer,
-    RdCameraServerFactory,
+    CameraSampleSink, RDCAMERA_CHANNEL_NAME, RdCameraDeviceProcessor, RdCameraServer, RdCameraServerFactory,
 };
 pub use rdpdr::{NoopRdpdrServerBackend, RdpdrServerBackend, RdpdrServerFactory, RdpdrServerMessage};
 pub use rdpdr_drive::{
@@ -84,17 +91,35 @@ pub use rdpeusb::{
     DeviceDescriptor, URBDRC_CHANNEL_NAME, UrbdrcServer, UrbdrcServerFactory, UrbdrcServerMessage, UsbDeviceCallback,
     UsbHandle, UsbPipe,
 };
+#[cfg(feature = "__test")]
+pub use server::audio_redirection_wanted;
+#[cfg(feature = "__test")]
+pub use server::autodetect_response_from_sub_header;
+#[cfg(all(feature = "__test", feature = "egfx"))]
+pub use server::autodetect_sub_header;
+#[cfg(feature = "__test")]
+pub use server::captured_credssp_identity;
 pub use server::{
-    AutoReconnectCookieHandle, ConnectionHandler, ConnectionInfo, ConnectionPolicy, CredentialDecision,
-    CredentialValidationError, CredentialValidator, Credentials, ErrorInfoDisconnectHandle,
-    ExactMatchCredentialValidator, PostConnectionAction, RdpServer, RdpServerOptions, RdpServerSecurity, ServerEvent,
-    ServerEventSender, StaticChannelFactory, TransportTls, pick_remotefx_entropy_coder,
+    AuthenticatedConnection, AutoReconnectCookieHandle, BoundConnection, ConnectionBinder, ConnectionHandler,
+    ConnectionInfo, ConnectionPolicy, ConnectionSource, CredentialDecision, CredentialValidationError,
+    CredentialValidator, Credentials, DynamicChannelFactory, ErrorInfoDisconnectHandle, ExactMatchCredentialValidator,
+    IncomingConnection, NextConnection, PendingSession, PostConnectionAction, RdpServer, RdpServerHandle,
+    RdpServerOptions, RdpServerSecurity, ServerEvent, ServerEventSender, ServerRedirectionHandle, SessionOutcome,
+    StaticChannelFactory, TransportTls, WindowingOrders, WindowingOrdersStatus, pick_remotefx_entropy_coder,
 };
-pub use sound::{AudioWave, RdpsndServerHandler, RdpsndServerMessage, SoundServerFactory};
+#[cfg(feature = "__test")]
+pub use server::{
+    ConnectionOutput, ConnectionState, FINAL_FLUSH_TIMEOUT, MAX_QUEUED_REPLY_BYTES, OutboundQueue, PduContext,
+    QueuedWriter, client_max_request_size, dispatch_static_channel_events, drive_static_channel_events,
+    pick_remotefx_codec,
+};
+pub use sound::{AudioWave, RdpsndServerHandler, RdpsndServerMessage, RdpsndTransport, SoundServerFactory};
+#[cfg(feature = "text-input")]
+pub use text_input::TextInputServerHandle;
 #[cfg(feature = "usb")]
 pub use urbdrc::{
-    CompletionFut, DeviceFactory, PendingHandle, PendingRequest, RdpUsbDeviceAnnounceInfo, UsbDeviceHandle,
-    UsbRedirDevice, UsbRequestCompletion,
+    CompletionFut, DeviceFactory, PendingHandle, PendingRequest, RdpUsbDeviceAnnounceInfo, UsbDeviceAnnounce,
+    UsbDeviceHandle, UsbRedirDevice, UsbRequestCompletion,
 };
 #[cfg(feature = "__bench")]
 pub mod bench {
@@ -103,6 +128,6 @@ pub mod bench {
             pub use crate::encoder::rfx::bench::{rfx_enc, rfx_enc_tile};
         }
 
-        pub use crate::encoder::{UpdateEncoder, UpdateEncoderCodecs};
+        pub use crate::encoder::{RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs};
     }
 }

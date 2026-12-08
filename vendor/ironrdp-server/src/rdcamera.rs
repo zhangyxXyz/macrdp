@@ -20,8 +20,8 @@
 //!
 //! **Two DVCs.** The enumerator ([`RdCameraServer`]) handles version negotiation
 //! and device add/remove; on a device add it can't open a DVC itself (only the
-//! event loop reaches `DrdynvcServer`), so it signals
-//! [`ServerEvent::Camera`](crate::ServerEvent)`(`[`CameraServerMessage::OpenDeviceChannel`]`)`.
+//! event loop reaches `DrdynvcServer`), so it sends upstream's
+//! [`ServerEvent::CreateDynamicChannel`] (macrdp 19).
 //! The event loop opens the client-named per-device channel with an
 //! [`RdCameraDeviceProcessor`], which drives Activate → StreamList → MediaTypeList
 //! → StartStreams → the SampleRequest↔SampleResponse pull loop — entirely through
@@ -33,15 +33,16 @@
 //! TOLERANT (log + `Ok(vec![])` on any decode issue) so a malformed PDU never
 //! tears down the whole RDP session for an opt-in feature.
 
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::sync::mpsc;
 
 use ironrdp_core::{Encode, EncodeResult, WriteCursor, impl_as_any};
-use ironrdp_dvc::{DvcEncode, DvcMessage, DvcProcessor, DvcServerProcessor};
+use ironrdp_dvc::{DrdynvcServer, DvcEncode, DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_pdu::PduResult;
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::{ServerEvent, ServerEventSender};
+use crate::{DynamicChannelFactory, ServerEvent, ServerEventSender};
 
 /// The MS-RDPECAM enumeration dynamic virtual channel name (MS-RDPECAM 1.5).
 pub const RDCAMERA_CHANNEL_NAME: &str = "RDCamera_Device_Enumerator";
@@ -50,33 +51,33 @@ pub const RDCAMERA_CHANNEL_NAME: &str = "RDCamera_Device_Enumerator";
 /// messages (0x14–0x18, v2-only) are intentionally unused — Phase 1 needs only
 /// video.
 mod msg_id {
-    pub const SUCCESS_RESPONSE: u8 = 0x01;
-    pub const ERROR_RESPONSE: u8 = 0x02;
-    pub const SELECT_VERSION_REQUEST: u8 = 0x03;
-    pub const SELECT_VERSION_RESPONSE: u8 = 0x04;
-    pub const DEVICE_ADDED_NOTIFICATION: u8 = 0x05;
-    pub const DEVICE_REMOVED_NOTIFICATION: u8 = 0x06;
-    pub const ACTIVATE_DEVICE_REQUEST: u8 = 0x07;
-    #[allow(dead_code)] // teardown — sent in Phase 4 lifecycle, defined now
-    pub const DEACTIVATE_DEVICE_REQUEST: u8 = 0x08;
-    pub const STREAM_LIST_REQUEST: u8 = 0x09;
-    pub const STREAM_LIST_RESPONSE: u8 = 0x0A;
-    pub const MEDIA_TYPE_LIST_REQUEST: u8 = 0x0B;
-    pub const MEDIA_TYPE_LIST_RESPONSE: u8 = 0x0C;
-    pub const START_STREAMS_REQUEST: u8 = 0x0F;
-    #[allow(dead_code)] // teardown — Phase 4
-    pub const STOP_STREAMS_REQUEST: u8 = 0x10;
-    pub const SAMPLE_REQUEST: u8 = 0x11;
-    pub const SAMPLE_RESPONSE: u8 = 0x12;
-    pub const SAMPLE_ERROR_RESPONSE: u8 = 0x13;
+    pub(super) const SUCCESS_RESPONSE: u8 = 0x01;
+    pub(super) const ERROR_RESPONSE: u8 = 0x02;
+    pub(super) const SELECT_VERSION_REQUEST: u8 = 0x03;
+    pub(super) const SELECT_VERSION_RESPONSE: u8 = 0x04;
+    pub(super) const DEVICE_ADDED_NOTIFICATION: u8 = 0x05;
+    pub(super) const DEVICE_REMOVED_NOTIFICATION: u8 = 0x06;
+    pub(super) const ACTIVATE_DEVICE_REQUEST: u8 = 0x07;
+    #[expect(dead_code, reason = "teardown, sent in the Phase 4 lifecycle, defined now")]
+    pub(super) const DEACTIVATE_DEVICE_REQUEST: u8 = 0x08;
+    pub(super) const STREAM_LIST_REQUEST: u8 = 0x09;
+    pub(super) const STREAM_LIST_RESPONSE: u8 = 0x0A;
+    pub(super) const MEDIA_TYPE_LIST_REQUEST: u8 = 0x0B;
+    pub(super) const MEDIA_TYPE_LIST_RESPONSE: u8 = 0x0C;
+    pub(super) const START_STREAMS_REQUEST: u8 = 0x0F;
+    #[expect(dead_code, reason = "teardown, Phase 4")]
+    pub(super) const STOP_STREAMS_REQUEST: u8 = 0x10;
+    pub(super) const SAMPLE_REQUEST: u8 = 0x11;
+    pub(super) const SAMPLE_RESPONSE: u8 = 0x12;
+    pub(super) const SAMPLE_ERROR_RESPONSE: u8 = 0x13;
 }
 
 /// MS-RDPECAM `CAM_MEDIA_FORMAT` (the `Format` byte of MEDIA_TYPE_DESCRIPTION).
 mod format {
-    pub const H264: u8 = 0x01;
-    pub const MJPG: u8 = 0x02;
-    pub const NV12: u8 = 0x04;
-    pub const I420: u8 = 0x05;
+    pub(super) const H264: u8 = 0x01;
+    pub(super) const MJPG: u8 = 0x02;
+    pub(super) const NV12: u8 = 0x04;
+    pub(super) const I420: u8 = 0x05;
 }
 
 /// `CAM_MEDIA_TYPE_DESCRIPTION_FLAGS::DecodingRequired` — set for compressed
@@ -95,7 +96,7 @@ const MEDIA_TYPE_DESC_LEN: usize = 26;
 /// How many `SampleRequest`s to keep outstanding. MS-RDPECAM is a PULL model —
 /// one SampleResponse per SampleRequest — so throughput is round-trip-bound
 /// unless several requests are in flight. See §2.2.3.13/§2.2.3.14.
-const SAMPLE_PIPELINE_DEPTH: u32 = 4;
+const SAMPLE_PIPELINE_DEPTH: usize = 4;
 
 // ---------------------------------------------------------------------------
 // Outbound message encoder (server → client)
@@ -112,7 +113,7 @@ struct CameraMsg {
 impl CameraMsg {
     // Returns the boxed DvcMessage wire form, not Self — an intentional
     // message-constructor shape (mirrors rdpeusb.rs's dvc_msg helpers).
-    #[allow(clippy::new_ret_no_self)]
+    #[expect(clippy::new_ret_no_self, reason = "returns the boxed wire form")]
     fn new(version: u8, msg_id: u8, body: Vec<u8>) -> DvcMessage {
         Box::new(Self { version, msg_id, body })
     }
@@ -142,40 +143,21 @@ impl DvcEncode for CameraMsg {}
 // Enumerator channel processor (RDCamera_Device_Enumerator)
 // ---------------------------------------------------------------------------
 
-/// Server-loop action the enumerator processor can't perform itself (opening a
-/// DVC needs `&mut DrdynvcServer`, which only the event loop holds). Delivered via
-/// [`ServerEvent::Camera`](crate::ServerEvent).
-pub enum CameraServerMessage {
-    /// The client announced a camera; open a per-device DVC named `channel_name`
-    /// with an [`RdCameraDeviceProcessor`] negotiating at `version`.
-    OpenDeviceChannel { channel_name: String, version: u8 },
-}
-
-impl core::fmt::Debug for CameraServerMessage {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::OpenDeviceChannel { channel_name, version } => f
-                .debug_struct("OpenDeviceChannel")
-                .field("channel_name", channel_name)
-                .field("version", version)
-                .finish(),
-        }
-    }
-}
+/// Builds the sample sink of one per-device channel, when the event loop opens it.
+type SampleSinkSource = Arc<dyn Fn() -> Option<Box<dyn CameraSampleSink>> + Send + Sync>;
 
 /// MS-RDPECAM enumeration-channel processor: answers version negotiation and, on a
 /// `DEVICE_ADDED_NOTIFICATION`, asks the event loop to open the per-device channel.
 pub struct RdCameraServer {
     sender: Option<mpsc::UnboundedSender<ServerEvent>>,
     negotiated_version: u8,
+    /// (macrdp 19) The factory's `build_sample_sink`, set by [`RdCameraChannelFactory`].
+    sink_source: Option<SampleSinkSource>,
 }
 
 impl RdCameraServer {
     pub fn new() -> Self {
-        Self {
-            sender: None,
-            negotiated_version: 1,
-        }
+        Self::with_sender(None)
     }
 
     /// Build a processor wired to the connection's server-event sender so it can
@@ -184,7 +166,13 @@ impl RdCameraServer {
         Self {
             sender,
             negotiated_version: 1,
+            sink_source: None,
         }
+    }
+
+    fn with_sink_source(mut self, sink_source: SampleSinkSource) -> Self {
+        self.sink_source = Some(sink_source);
+        self
     }
 }
 
@@ -203,7 +191,7 @@ impl DvcProcessor for RdCameraServer {
 
     fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {
         // The client speaks first (SelectVersionRequest); nothing to send on open.
-        info!("MS-RDPECAM enumeration channel opened — waiting for the client's SelectVersionRequest");
+        info!("MS-RDPECAM enumeration channel opened \u{2014} waiting for the client's SelectVersionRequest");
         Ok(Vec::new())
     }
 
@@ -213,7 +201,7 @@ impl DvcProcessor for RdCameraServer {
         let Some((version, message_id, body)) = split_header(payload) else {
             warn!(
                 len = payload.len(),
-                "MS-RDPECAM enumerator message too short — ignoring"
+                "MS-RDPECAM enumerator message too short \u{2014} ignoring"
             );
             return Ok(Vec::new());
         };
@@ -225,7 +213,7 @@ impl DvcProcessor for RdCameraServer {
                 info!(
                     client_version = version,
                     selected_version = selected,
-                    "MS-RDPECAM SelectVersionRequest — replying SelectVersionResponse"
+                    "MS-RDPECAM SelectVersionRequest \u{2014} replying SelectVersionResponse"
                 );
                 Ok(vec![CameraMsg::new(
                     selected,
@@ -243,19 +231,29 @@ impl DvcProcessor for RdCameraServer {
                     version,
                     device_name = %device_name,
                     virtual_channel = %channel_name,
-                    "MS-RDPECAM DEVICE_ADDED — opening the per-device channel"
+                    "MS-RDPECAM DEVICE_ADDED \u{2014} opening the per-device channel"
                 );
                 if channel_name.is_empty() {
-                    warn!("MS-RDPECAM DEVICE_ADDED with empty VirtualChannelName — cannot open a per-device channel");
+                    warn!(
+                        "MS-RDPECAM DEVICE_ADDED with empty VirtualChannelName \u{2014} cannot open a per-device channel"
+                    );
                     return Ok(Vec::new());
                 }
                 if let Some(sender) = self.sender.as_ref() {
-                    let _ = sender.send(ServerEvent::Camera(CameraServerMessage::OpenDeviceChannel {
-                        channel_name,
-                        version: self.negotiated_version,
-                    }));
+                    // The event loop calls `build` when it opens the channel, so the
+                    // sink is built then, once per device.
+                    let version = self.negotiated_version;
+                    let sink_source = self.sink_source.clone();
+                    let build: Box<dyn FnOnce(u32) -> Box<dyn DvcServerProcessor> + Send> =
+                        Box::new(move |_channel_id| {
+                            let sink = sink_source.and_then(|source| source());
+                            Box::new(RdCameraDeviceProcessor::new(channel_name, version, sink))
+                        });
+                    let _ = sender.send(ServerEvent::CreateDynamicChannel(build));
                 } else {
-                    warn!("MS-RDPECAM DEVICE_ADDED but no server-event sender — cannot open the per-device channel");
+                    warn!(
+                        "MS-RDPECAM DEVICE_ADDED but no server-event sender \u{2014} cannot open the per-device channel"
+                    );
                 }
                 Ok(Vec::new())
             }
@@ -268,7 +266,7 @@ impl DvcProcessor for RdCameraServer {
                 debug!(
                     version,
                     message_id = format_args!("0x{other:02x}"),
-                    "MS-RDPECAM enumerator message not handled — ignoring"
+                    "MS-RDPECAM enumerator message not handled \u{2014} ignoring"
                 );
                 Ok(Vec::new())
             }
@@ -308,6 +306,39 @@ pub trait RdCameraServerFactory: ServerEventSender + Send {
     /// keeps Phase-1 behavior — negotiate + log samples, drop them.
     fn build_sample_sink(&self) -> Option<Box<dyn CameraSampleSink>> {
         None
+    }
+}
+
+/// (macrdp 19) Attaches the enumerator to each connection through upstream's
+/// [`DynamicChannelFactory`], and lets its device channels build their sinks
+/// from the same factory.
+pub(crate) struct RdCameraChannelFactory {
+    factory: Arc<Mutex<Box<dyn RdCameraServerFactory>>>,
+}
+
+impl RdCameraChannelFactory {
+    pub(crate) fn new(factory: Box<dyn RdCameraServerFactory>) -> Self {
+        Self {
+            factory: Arc::new(Mutex::new(factory)),
+        }
+    }
+}
+
+impl DynamicChannelFactory for RdCameraChannelFactory {
+    fn attach(&self, channels: DrdynvcServer) -> DrdynvcServer {
+        let processor = self
+            .factory
+            .lock()
+            .expect("camera factory lock poisoned")
+            .build_processor();
+        let factory = Arc::clone(&self.factory);
+        let sink_source: SampleSinkSource = Arc::new(move || {
+            factory
+                .lock()
+                .expect("camera factory lock poisoned")
+                .build_sample_sink()
+        });
+        channels.with_dynamic_channel(processor.with_sink_source(sink_source))
     }
 }
 
@@ -368,9 +399,9 @@ impl RdCameraDeviceProcessor {
     }
 
     /// `n` SampleRequests to fill the pipeline (or one, to keep it full).
-    fn sample_requests(&self, n: u32) -> Vec<DvcMessage> {
-        (0..n)
-            .map(|_| self.msg(msg_id::SAMPLE_REQUEST, vec![self.stream_index]))
+    fn sample_requests(&self, n: usize) -> Vec<DvcMessage> {
+        core::iter::repeat_with(|| self.msg(msg_id::SAMPLE_REQUEST, vec![self.stream_index]))
+            .take(n)
             .collect()
     }
 }
@@ -387,7 +418,7 @@ impl DvcProcessor for RdCameraDeviceProcessor {
         info!(
             channel_id,
             channel = %self.channel_name,
-            "MS-RDPECAM per-device channel opened — sending ActivateDeviceRequest"
+            "MS-RDPECAM per-device channel opened \u{2014} sending ActivateDeviceRequest"
         );
         self.state = DeviceState::Activating;
         Ok(vec![self.msg(msg_id::ACTIVATE_DEVICE_REQUEST, Vec::new())])
@@ -396,14 +427,17 @@ impl DvcProcessor for RdCameraDeviceProcessor {
     fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
         // TOLERANT: log + Ok(vec![]) on any problem; never tear down the session.
         let Some((_version, message_id, body)) = split_header(payload) else {
-            warn!(len = payload.len(), "MS-RDPECAM device message too short — ignoring");
+            warn!(
+                len = payload.len(),
+                "MS-RDPECAM device message too short \u{2014} ignoring"
+            );
             return Ok(Vec::new());
         };
 
         match message_id {
             msg_id::SUCCESS_RESPONSE => match self.state {
                 DeviceState::Activating => {
-                    debug!("MS-RDPECAM device activated — requesting stream list");
+                    debug!("MS-RDPECAM device activated \u{2014} requesting stream list");
                     self.state = DeviceState::ListingStreams;
                     Ok(vec![self.msg(msg_id::STREAM_LIST_REQUEST, Vec::new())])
                 }
@@ -411,13 +445,13 @@ impl DvcProcessor for RdCameraDeviceProcessor {
                     info!(
                         channel = %self.channel_name,
                         pipeline = SAMPLE_PIPELINE_DEPTH,
-                        "MS-RDPECAM StartStreams acked — beginning the sample pull loop"
+                        "MS-RDPECAM StartStreams acked \u{2014} beginning the sample pull loop"
                     );
                     self.state = DeviceState::Streaming;
                     Ok(self.sample_requests(SAMPLE_PIPELINE_DEPTH))
                 }
                 _ => {
-                    debug!(state = ?self.state, "MS-RDPECAM unexpected SuccessResponse — ignoring");
+                    debug!(state = ?self.state, "MS-RDPECAM unexpected SuccessResponse \u{2014} ignoring");
                     Ok(Vec::new())
                 }
             },
@@ -427,7 +461,7 @@ impl DvcProcessor for RdCameraDeviceProcessor {
                     state = ?self.state,
                     error_code = format_args!("0x{code:08x}"),
                     error = error_name(code),
-                    "MS-RDPECAM ErrorResponse — stopping this device"
+                    "MS-RDPECAM ErrorResponse \u{2014} stopping this device"
                 );
                 self.state = DeviceState::Done;
                 Ok(Vec::new())
@@ -437,7 +471,7 @@ impl DvcProcessor for RdCameraDeviceProcessor {
                 // the first stream (index 0), the camera's main video stream.
                 info!(
                     len = body.len(),
-                    "MS-RDPECAM StreamListResponse — requesting media types for stream 0"
+                    "MS-RDPECAM StreamListResponse \u{2014} requesting media types for stream 0"
                 );
                 self.stream_index = 0;
                 self.state = DeviceState::ListingMediaTypes;
@@ -450,7 +484,7 @@ impl DvcProcessor for RdCameraDeviceProcessor {
                 let Some(chosen) = pick_media_type(body) else {
                     warn!(
                         len = body.len(),
-                        "MS-RDPECAM MediaTypeListResponse had no usable media type — stopping"
+                        "MS-RDPECAM MediaTypeListResponse had no usable media type \u{2014} stopping"
                     );
                     self.state = DeviceState::Done;
                     return Ok(Vec::new());
@@ -459,7 +493,7 @@ impl DvcProcessor for RdCameraDeviceProcessor {
                 info!(
                     channel = %self.channel_name,
                     media = %d,
-                    "MS-RDPECAM chose a media type — sending StartStreamsRequest"
+                    "MS-RDPECAM chose a media type \u{2014} sending StartStreamsRequest"
                 );
                 // Tell the sink the negotiated format + dimensions so it can
                 // configure its decoder before the first sample.
@@ -488,7 +522,7 @@ impl DvcProcessor for RdCameraDeviceProcessor {
                 let frame = body.get(1..).unwrap_or(&[]);
                 let frame_len = frame.len();
                 self.samples += 1;
-                self.sample_bytes += frame_len as u64;
+                self.sample_bytes += u64::try_from(frame_len).unwrap_or(u64::MAX);
                 // Hand the frame to the decode/present sink (Phase 2+).
                 if let Some(sink) = self.sink.as_mut() {
                     sink.on_sample(frame);
@@ -503,27 +537,28 @@ impl DvcProcessor for RdCameraDeviceProcessor {
                 {
                     self.last_log_at = Some(now);
                     let secs = now.saturating_duration_since(first).as_secs_f64().max(0.001);
+                    #[expect(clippy::as_conversions, clippy::cast_precision_loss, reason = "a logged estimate")]
                     let fps = self.samples as f64 / secs;
                     info!(
                         channel = %self.channel_name,
                         samples = self.samples,
                         last_frame_bytes = frame_len,
                         avg_fps = format_args!("{fps:.1}"),
-                        "MS-RDPECAM sample received (Phase-1 GREEN — frames are flowing)"
+                        "MS-RDPECAM sample received (Phase-1 GREEN \u{2014} frames are flowing)"
                     );
                 }
                 // Keep the pipeline full: one request in, one out.
                 Ok(self.sample_requests(1))
             }
             msg_id::SAMPLE_ERROR_RESPONSE => {
-                debug!("MS-RDPECAM SampleErrorResponse — re-requesting");
+                debug!("MS-RDPECAM SampleErrorResponse \u{2014} re-requesting");
                 Ok(self.sample_requests(1))
             }
             other => {
                 debug!(
                     message_id = format_args!("0x{other:02x}"),
                     state = ?self.state,
-                    "MS-RDPECAM device message not handled — ignoring"
+                    "MS-RDPECAM device message not handled \u{2014} ignoring"
                 );
                 Ok(Vec::new())
             }
@@ -565,7 +600,7 @@ fn error_name(code: u32) -> &'static str {
         0x08 => "ItemNotFound",
         0x09 => "SetNotFound",
         0x0A => "OperationNotSupported",
-        _ => "client/device-internal (not a protocol code — likely the client couldn't open its camera)",
+        _ => "client/device-internal (not a protocol code \u{2014} likely the client couldn't open its camera)",
     }
 }
 
@@ -624,7 +659,7 @@ fn describe_media_type(d: &[u8; MEDIA_TYPE_DESC_LEN]) -> String {
     let u32_at = |o: usize| u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]);
     let (w, h) = (u32_at(1), u32_at(5));
     let (num, den) = (u32_at(9), u32_at(13));
-    let fps = if den != 0 { num as f64 / den as f64 } else { 0.0 };
+    let fps = if den != 0 { f64::from(num) / f64::from(den) } else { 0.0 };
     format!("{fmt} {w}x{h} @{fps:.0}fps")
 }
 
@@ -648,4 +683,162 @@ fn read_utf16_z(buf: &[u8]) -> (String, &[u8]) {
 fn read_ascii_z(buf: &[u8]) -> String {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded(messages: &[DvcMessage]) -> Vec<Vec<u8>> {
+        messages
+            .iter()
+            .map(|m| ironrdp_core::encode_vec(m.as_ref()).unwrap())
+            .collect()
+    }
+
+    /// A 26-byte MEDIA_TYPE_DESCRIPTION with only the format and size set.
+    fn media_type(format: u8, width: u32, height: u32) -> [u8; MEDIA_TYPE_DESC_LEN] {
+        let mut d = [0u8; MEDIA_TYPE_DESC_LEN];
+        d[0] = format;
+        d[1..5].copy_from_slice(&width.to_le_bytes());
+        d[5..9].copy_from_slice(&height.to_le_bytes());
+        d
+    }
+
+    fn device_added(version: u8, device: &str, channel: &str) -> Vec<u8> {
+        let mut payload = vec![version, msg_id::DEVICE_ADDED_NOTIFICATION];
+        for unit in device.encode_utf16().chain([0]) {
+            payload.extend_from_slice(&unit.to_le_bytes());
+        }
+        payload.extend_from_slice(channel.as_bytes());
+        payload.push(0);
+        payload
+    }
+
+    #[derive(Default)]
+    struct Seen {
+        media_types: Vec<(u8, u32, u32)>,
+        samples: Vec<Vec<u8>>,
+    }
+
+    struct Sink(Arc<Mutex<Seen>>);
+
+    impl CameraSampleSink for Sink {
+        fn on_media_type(&mut self, format: u8, width: u32, height: u32) {
+            self.0.lock().unwrap().media_types.push((format, width, height));
+        }
+
+        fn on_sample(&mut self, data: &[u8]) {
+            self.0.lock().unwrap().samples.push(data.to_vec());
+        }
+    }
+
+    #[test]
+    fn a_device_announcement_asks_upstream_for_its_channel() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let sinks_built = Arc::new(core::sync::atomic::AtomicU32::new(0));
+        let counter = Arc::clone(&sinks_built);
+        let mut server = RdCameraServer::with_sender(Some(sender)).with_sink_source(Arc::new(move || {
+            counter.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            None
+        }));
+
+        // The version the client asks for, clamped to ours, is the device's version.
+        let replies = server.process(1, &[2, msg_id::SELECT_VERSION_REQUEST]).unwrap();
+        assert_eq!(encoded(&replies), vec![vec![2, msg_id::SELECT_VERSION_RESPONSE]]);
+
+        assert!(
+            server
+                .process(1, &device_added(2, "Cam", "RDCamera_Device_0"))
+                .unwrap()
+                .is_empty()
+        );
+        let Ok(ServerEvent::CreateDynamicChannel(build)) = receiver.try_recv() else {
+            panic!("expected a CreateDynamicChannel event");
+        };
+        assert!(receiver.try_recv().is_err());
+        // The sink is built when the event loop opens the channel, not before.
+        assert_eq!(sinks_built.load(core::sync::atomic::Ordering::Relaxed), 0);
+        let mut device = build(9);
+        assert_eq!(sinks_built.load(core::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(device.channel_name(), "RDCamera_Device_0");
+        assert_eq!(
+            encoded(&device.start(9).unwrap()),
+            vec![vec![2, msg_id::ACTIVATE_DEVICE_REQUEST]]
+        );
+    }
+
+    #[test]
+    fn an_announcement_without_a_channel_name_or_a_sender_opens_nothing() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let mut server = RdCameraServer::with_sender(Some(sender));
+        server.process(1, &device_added(1, "Cam", "")).unwrap();
+        assert!(receiver.try_recv().is_err());
+
+        let mut observer = RdCameraServer::new();
+        assert!(
+            observer
+                .process(1, &device_added(1, "Cam", "RDCamera_Device_0"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_device_keeps_four_sample_requests_in_flight() {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let mut device = RdCameraDeviceProcessor::new(
+            "RDCamera_Device_0".to_owned(),
+            1,
+            Some(Box::new(Sink(Arc::clone(&seen)))),
+        );
+        let request = |id: u8, body: &[u8]| -> Vec<u8> { [&[1, id][..], body].concat() };
+
+        device.start(9).unwrap();
+        let out = device.process(9, &[1, msg_id::SUCCESS_RESPONSE]).unwrap();
+        assert_eq!(encoded(&out), vec![request(msg_id::STREAM_LIST_REQUEST, &[])]);
+        let out = device.process(9, &[1, msg_id::STREAM_LIST_RESPONSE]).unwrap();
+        assert_eq!(encoded(&out), vec![request(msg_id::MEDIA_TYPE_LIST_REQUEST, &[0])]);
+
+        let list = [media_type(format::NV12, 640, 480), media_type(format::H264, 1920, 1080)].concat();
+        let out = device
+            .process(9, &[&[1, msg_id::MEDIA_TYPE_LIST_RESPONSE][..], &list].concat())
+            .unwrap();
+        let mut chosen = media_type(format::H264, 1920, 1080);
+        chosen[25] |= FLAG_DECODING_REQUIRED;
+        assert_eq!(
+            encoded(&out),
+            vec![request(msg_id::START_STREAMS_REQUEST, &[&[0][..], &chosen].concat())]
+        );
+        assert_eq!(seen.lock().unwrap().media_types, vec![(format::H264, 1920, 1080)]);
+
+        let out = device.process(9, &[1, msg_id::SUCCESS_RESPONSE]).unwrap();
+        assert_eq!(
+            encoded(&out),
+            vec![request(msg_id::SAMPLE_REQUEST, &[0]); SAMPLE_PIPELINE_DEPTH]
+        );
+        assert_eq!(SAMPLE_PIPELINE_DEPTH, 4);
+
+        // One response in, one request out.
+        let out = device.process(9, &[1, msg_id::SAMPLE_RESPONSE, 0, 0xAA, 0xBB]).unwrap();
+        assert_eq!(encoded(&out), vec![request(msg_id::SAMPLE_REQUEST, &[0])]);
+        let out = device.process(9, &[1, msg_id::SAMPLE_ERROR_RESPONSE, 0]).unwrap();
+        assert_eq!(encoded(&out), vec![request(msg_id::SAMPLE_REQUEST, &[0])]);
+        assert_eq!(seen.lock().unwrap().samples, vec![vec![0xAA, 0xBB]]);
+    }
+
+    #[test]
+    fn h264_wins_whatever_the_list_order() {
+        let list = [
+            media_type(format::NV12, 1920, 1080),
+            media_type(format::MJPG, 1280, 720),
+            media_type(format::H264, 640, 480),
+        ]
+        .concat();
+        let chosen = pick_media_type(&list).unwrap();
+        assert_eq!(chosen[0], format::H264);
+        assert_eq!(chosen[25] & FLAG_DECODING_REQUIRED, FLAG_DECODING_REQUIRED);
+        assert_eq!(pick_media_type(&list[..MEDIA_TYPE_DESC_LEN]).unwrap()[25], 0);
+        assert!(pick_media_type(&list[..MEDIA_TYPE_DESC_LEN - 1]).is_none());
+    }
 }

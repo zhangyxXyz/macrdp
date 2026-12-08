@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage, verify, publish and retain owned fork releases without Actions artifacts."""
+"""Stage, verify, publish and retain owned fork releases after checking the downloaded assets."""
 import argparse
 import hashlib
 import io
@@ -13,6 +13,8 @@ from urllib.parse import quote
 
 MARKER = '<!-- macrdp-fork-release:v1 '
 TAG = re.compile(r'v\d+\.\d+\.\d+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?\Z')
+# Read legacy tags for verified cleanup, but publish only fork development builds.
+DEV_TAG = re.compile(r'v0\.[0-9]+\.[0-9]+-dev\Z')
 SHA = re.compile(r'[a-f0-9]{40}\Z')
 
 
@@ -100,6 +102,14 @@ def upload_assets(repo, release, paths):
         gh('api', '--method', 'POST', url, '-H', 'Content-Type: application/octet-stream', '--input', str(path))
 
 
+MEDIA_COMPONENTS = (
+    'macrdpController.app/Contents/embedded.provisionprofile',
+    'macrdpController.app/Contents/Library/SystemExtensions/io.github.zhangyxxyz.macrdp.controller.camera.systemextension/Contents/MacOS/macrdpcamera',
+    'macrdpController.app/Contents/Resources/macrdp-mic.driver/Contents/MacOS/macrdp-mic',
+    'macrdp.app/Contents/Resources/macrdp-mic.driver/Contents/MacOS/macrdp-mic',
+)
+
+
 def verify_files(archive, sums, expected_sha, expected_name):
     # Do not trust arbitrary filenames from a downloaded checksum manifest.
     expected = hashlib.sha256(archive).hexdigest() + '  ' + expected_name + '\n'
@@ -113,7 +123,11 @@ def verify_files(archive, sums, expected_sha, expected_name):
                     'macrdp.app/Contents/Helpers/macrdpFiles.app/Contents/MacOS/macrdpFiles',
                     'macrdp.app/Contents/Helpers/macrdpFiles.app/Contents/PlugIns/macrdpFiles.appex/Contents/MacOS/macrdpFilesProvider',
                     'CAPABILITIES.json', 'README.md', 'README_CN.md']
-        if any(name not in bundle.namelist() for name in required):
+        required.extend(MEDIA_COMPONENTS)
+        if any(name.lower().endswith(('.p8', '.p12', '.pfx', '.key', '.keychain-db'))
+               for name in bundle.namelist()):
+            raise ValueError('unexpected private credential file in release')
+        if any(bundle.namelist().count(name) != 1 for name in required):
             raise ValueError('release bundle incomplete')
 
 
@@ -156,7 +170,7 @@ def notes(tag, sha, repo):
 
 
 def stage(repo, tag, sha, directory):
-    if not isinstance(tag, str) or not TAG.fullmatch(tag):
+    if not isinstance(tag, str) or not DEV_TAG.fullmatch(tag):
         raise ValueError('unsupported version tag')
     if not isinstance(sha, str) or not SHA.fullmatch(sha):
         raise ValueError('source commit must be a full lowercase SHA')
@@ -181,7 +195,7 @@ def stage(repo, tag, sha, directory):
     body = notes(tag, sha, repo)
     require_tag_source(repo, tag, sha)
     data = {'tag_name': staged_tag, 'target_commitish': sha, 'name': 'macrdp ' + tag,
-            'body': body, 'draft': True, 'prerelease': '-' in tag}
+            'body': body, 'draft': True, 'prerelease': True}
     if release:
         fresh_draft = api(f"repos/{repo}/releases/{release['id']}")
         if not owned_draft(fresh_draft, tag, sha) or release_identity(fresh_draft) != release_identity(release):
@@ -216,8 +230,9 @@ def stage(repo, tag, sha, directory):
     # Always restore the real version tag when publishing (asset names use it).
     published = api(f"repos/{repo}/releases/{release['id']}", 'PATCH',
         {'tag_name': tag, 'target_commitish': sha, 'name': 'macrdp ' + tag,
-         'draft': False, 'prerelease': '-' in tag, 'make_latest': 'false' if '-' in tag else 'true'})
-    if published['draft'] or published['tag_name'] != tag or owner_sha(published) != sha:
+         'draft': False, 'prerelease': True, 'make_latest': 'false'})
+    if (published['draft'] or published.get('prerelease') is not True
+            or published['tag_name'] != tag or owner_sha(published) != sha):
         raise ValueError('publication metadata did not match the verified draft')
 
     print(f'Published and verified {tag}')

@@ -1,5 +1,10 @@
 # Architecture
 
+This fork creates the virtual display for authenticated capture. It keeps upstream
+`deferred_setup` disabled. Client resolution can seed the initial mode from the
+last session, but fixed resolution always uses the configured size. See
+[display lifecycle](../README.md#virtual-display-lifetime) for disconnect ordering.
+
 ```
 src/main.rs       CLI, TCC preflight, TLS cert mgmt, RdpServer assembly
 src/auth.rs       Startup PAM auth against the macOS account (libpam FFI)
@@ -9,14 +14,17 @@ src/auth_guard.rs Connection-level auth hardening (Tier 1.2): per-source-IP
                   platform-independent AuthGuardCore (decide/record_outcome, time
                   passed in for deterministic tests) + the ConnectionHandler
                   adapter (AuthGuardHandler) for the single-process serve path.
-                  On by default, loopback-exempt, env-tunable (MACRDP_CONN_GUARD /
-                  MACRDP_GUARD_* / MACRDP_AUDIT_LOG), zero vendored divergence
-                  (reuses ironrdp-server's existing ConnectionHandler seam).
-                  Lockout is heuristic (errored/short ⇒ failure, clean long
-                  session resets) so a benign disconnect never locks anyone out.
+                  On by default, loopback-exempt for loopback binds, env-tunable (MACRDP_CONN_GUARD /
+                  MACRDP_GUARD_* / MACRDP_AUDIT_LOG), through ironrdp-server's
+                  ConnectionHandler seam. The lockout counts refused NLA logons
+                  (on_authenticated_from, fork divergence 38, which carries the
+                  client's address), takeover attempts included; only an
+                  accepted logon resets it.
 src/session_lock.rs  Display sleep observation, bounded wake before virtual
                   display preparation, opt-in auto-unlock, post-unlock SCK
                   readiness, and immediate locking with state confirmation.
+src/display_power.rs  Detach idle-display assertions for the served RDP
+                  connection and for display restoration.
 src/capture.rs    ScreenCaptureKit → BgrA32 BitmapUpdate, dirty-rect driven
 src/cursor.rs     NSCursor → RGBAPointer, hashed for change detection
 src/input.rs      RDP scancodes/mouse PDUs → CGEvent synthesis (US ANSI by
@@ -69,6 +77,13 @@ gui/Sources/macrdpcamera  The "macrdp Camera" CoreMediaIO Camera SYSTEM EXTENSIO
                   gui/Sources/macrdptray/CameraExtension.swift). Runs under a role
                   account, so its os_log is invisible without sudo. Setup + the four
                   SILENT CMIO failure modes: docs/camera-extension-setup.md.
+gui/Sources/DeviceNameSupport
+                  Default display names, stable device UIDs and name validation.
+                  The controller writes the custom mrnm property on the device
+                  and confirms the standard display name. The microphone driver
+                  persists its name in HAL host storage. The camera extension
+                  republishes an idle device with the same device and stream IDs
+                  because CMIO makes the localized name immutable.
 src/keyboard_layout.rs  Optional non-US layout translation
                   (--keyboard-layout). Resolves a name/KLID/input-source-id
                   to a macOS UCKeyboardLayout via TIS and translates
@@ -100,7 +115,8 @@ src/rdpdr/        RDPDR drive redirection — the macrdp side of the server-side
                   mount (MacRdpdrHandler keeps a HashMap<device_id, Surface>).
                   Surface::Drop unmounts on disconnect. smartcard.rs: the
                   smart-card bridge (--enable-smartcard-redirection). When a
-                  Smartcard device is announced, binds 127.0.0.1:40242 and serves
+                  Smartcard device is announced, binds the Unix socket
+                  ~/Library/Application Support/macrdp/scard.sock and serves
                   macrdp's own PC/SC IFD handler (ifd-handler/ cdylib, loaded by
                   com.apple.ifdreader), mapping its POWER_ON/OFF/TRANSMIT/PRESENCE
                   protocol to RdpdrHandle::scard_* (MS-RDPESC) calls on the
@@ -114,6 +130,8 @@ ifd-handler/      Standalone cdylib (NOT in the macrdp cargo package) — macrdp
 src/display_session.rs  Authenticated capture leases own the virtual display;
                         serialized creation/restoration and generation-checked
                         cleanup protect reconnects, with dynamic input/audio IDs.
+src/virtual_display/physical.rs  Verify hardware modes and detect virtual copies
+                                 after releasing the last virtual display.
 src/clipboard_io.rs  Process-wide bounded blocking reads, timeout completion,
                      and session-scoped events; no file I/O on the RDP loop.
 src/clipboard.rs  CLIPRDR ↔ NSPasteboard (CF_UNICODETEXT + CF_DIB
@@ -171,7 +189,7 @@ src/virtual_display/    Opt-in headless display via undocumented
                         private_api.rs (the maintenance boundary —
                         when Apple changes the API in a future macOS,
                         update only that file).
-src/h264.rs       EGFX/H.264 video pipeline (opt-in via --enable-h264).
+src/h264.rs       EGFX/H.264 video pipeline (default; off with --no-h264).
                   Bridges the VideoToolbox encoder (src/videotoolbox.rs) to
                   upstream's GraphicsPipelineServer: per SCK frame, encode →
                   non-blocking drain → AVC420 (Annex-B framing) → DRDYNVC →
@@ -293,6 +311,10 @@ src/camera/       Camera redirection (MS-RDPECAM) — presents the CLIENT's webc
                   SampleResponse pull loop) lives in the vendored ironrdp-server
                   (src/rdcamera.rs, divergence 19). The virtual camera itself is a
                   separate process: gui/Sources/macrdpcamera (see the gui note above).
+                  With camera redirection enabled, the top-level Tokio future
+                  processes pending main CFRunLoop events every 100 ms. This
+                  lets CMIO refresh its queues across a rename. A worker-only
+                  loop can leave the next session feeding a stale, full queue.
 src/audin/        Microphone redirection (MS-RDPEAI) — presents the CLIENT's mic as a
   mod.rs          real macOS input device (--enable-microphone-redirection,
   shm_sink.rs     EXPERIMENTAL, opt-in, default OFF). mod.rs is the MacAudin factory
@@ -320,42 +342,14 @@ audioplugin/      "macrdp Microphone" — a CoreAudio AudioServerPlugIn (C, no X
                   docs/macos-gotchas.md (5).
 build.rs          Bakes Xcode Swift-runtime rpath into the final binary
 
-vendor/ironrdp-server/    Local fork of ironrdp-server 0.10.0, pulled in via
-                          [patch.crates-io] in Cargo.toml. The live
-                          divergences (audio-lag tracker, resize-stall
-                          resync, per-batch dispatch priority, SuppressOutput
-                          handling, NSCodec encoder, opt-in QOI Rgb
-                          workaround, honor-client-desktop-size plumbing)
-                          are documented in
-                          vendor/ironrdp-server/CLAUDE.md — that nested
-                          memory loads when you work in the fork. Keep the
-                          vendor dir until all of those are upstreamed AND
-                          released.
-
-vendor/ironrdp-acceptor/  Local fork of ironrdp-acceptor 0.8.0 (added
-                          2026-06-12, same upstream rev as the git pins).
-                          Two divergences: (1) honor_client_desktop_size —
-                          adopt the client's requested desktop size from its
-                          GCC Client Core Data BEFORE Demand Active, which
-                          is what powers the default client-resolution
-                          auto-adopt (--no-client-resolution opts out); and
-                          (2) expose the client's keyboard-layout id (KLID)
-                          from the same core data on AcceptorResult, which
-                          powers default non-US keyboard auto-detect (the
-                          vendor server publishes it; input.rs auto-selects
-                          the layout). See vendor/ironrdp-acceptor/CLAUDE.md
-                          and the client-resolution / keyboard-layout quirk
-                          notes for why these can't be done from server code.
-
-vendor/ironrdp-rdpdr/     Local fork of ironrdp-rdpdr 0.5.0 (added 2026-06-16,
-                          same upstream rev). Upstream is client-only
-                          (SvcClientProcessor); the fork adds the
-                          server-direction decode halves the PDUs lack
-                          (ClientName/DeviceListAnnounce/DeviceAnnounceHeader)
-                          so a server can read what the client sends. The
-                          server-side RdpdrServer processor itself lives in
-                          vendor/ironrdp-server/src/rdpdr.rs. See
-                          vendor/ironrdp-rdpdr/CLAUDE.md.
+(vendor/ironrdp-{server,acceptor,rdpdr,dvc}/
+                          DE-VENDORED 2026-11-20 (#225). The four forks are now
+                          clintcan/IronRDP, branch `macrdp-fc998f1c`: upstream
+                          fc998f1c plus one commit per divergence (earlier pins:
+                          `macrdp-79e763a0`, and before it `macrdp` on e258f6a0).
+                          Cargo.toml takes every
+                          ironrdp-* crate from that branch at one rev. The
+                          divergence logs are in docs/ironrdp-divergences.md.
 
 (vendor/ironrdp-rdpeusb/  DE-VENDORED at the a5d1c682 pin bump (v0.9.5, 2026-08-06).
                           The lenient UsbDeviceCaps decode (USB 3.x SupportedUsbVer +
@@ -379,16 +373,6 @@ vendor/macrdp-rdpeudp/   NEW sans-I/O crate (added 2026-06-25) for RDP UDP
                           the e258f6a0 bump (upstream now ships its own crate of
                           that name, unused here). See
                           vendor/macrdp-rdpeudp/CLAUDE.md.
-
-vendor/ironrdp-dvc/       Local fork of ironrdp-dvc 0.5.0 (added 2026-06-26, 4th
-                          fork). Adds the server-direction MS-RDPEDYC **Soft-Sync**
-                          codec (SoftSyncRequest/Response PDUs + the client
-                          Soft-Sync-Response decode arm) so the server can move a
-                          DVC (EGFX) onto the UDP tunnel and not tear down on the
-                          client's reply. Patch wiring is TWO-SIDED (it's a path dep
-                          of the git-pinned ironrdp crates) — see its CLAUDE.md.
-                          Soft-Sync rides drdynvc on the MAIN TCP connection; only
-                          channel data after the switch rides the UDP tunnel.
 
 (vendor/ironrdp-egfx/     DELETED 2026-05-25. The CapabilitySet::decode
                           tolerance fix was merged upstream as PR #1298
@@ -420,9 +404,18 @@ Cross-cutting:
 
 When adding a feature, locate it in one of those modules first; if it spans them (e.g., a new virtual channel), it belongs in a dedicated module alongside `clipboard.rs`, driven by `ironrdp_server`'s factory traits.
 
-Monitor-free lifecycle: an authenticated caller may acquire its display lease
-before auto-unlock, using CG active/bounds readiness rather than locked SCK
-visibility. CapturePreparation retains that lease inside its blocking worker.
+When virtual displays are enabled, authenticated capture acquires its display
+lease on the display coordinator before automatic unlock. This serializes new
+acquisitions with the previous session's final hardware check. On a Mac without
+a monitor, CoreGraphics verifies the login surface is awake and has usable
+bounds. CapturePreparation retains the lease inside its blocking worker.
+
+A served Detach connection holds a macOS idle-display assertion. Acquire it
+after authentication at initial connection setup and release it at transport
+disconnect, so a capture rebuild or unserved candidate cannot change it.
+The disconnect watcher holds a separate assertion through lock confirmation
+and native display restoration. The watcher releases it when the operation
+finishes, fails or is superseded.
 An explicit ScreenCaptureKit stop starts a three-second recovery window. A
 missing source with both a password-required lock and display sleep confirmed
 ends capture early. Another stop within that window or a restart without a usable
@@ -447,12 +440,30 @@ in two subsequent live disconnect cycles. Restart must not be described as a
 guaranteed substitute for restoring targets.
 
 With disconnect locking enabled, Detach confirms the lock before taking and
-dropping its overlay guard. A blocking worker retains SESSION_LOCK_SERIAL and
-the virtual-display lease throughout the coordinated native restore. This keeps
+dropping its overlay guard. If the virtual display is asleep and authentication
+is still unconfirmed, the lock worker requests a wake. It waits up to two
+seconds and rechecks reconnect activity before locking. A blocking worker
+retains SESSION_LOCK_SERIAL and the virtual-display lease throughout the
+coordinated native restore. This keeps
 a slow physical enable/layout transaction from exposing an unlocked desktop.
 Lock failure retains the overlay and surface; successful restoration does not
 queue another lock. Recovery reuses the original disconnect identity and deadline
 and may only verify the existing lock, never re-lock a user who has returned.
-Capture/Shield retain restore-before-lock because display capture can prevent
-macOS from locking. A sole-virtual-display lock was verified live; the complete
-reordered disconnect cycle remains to be verified.
+Capture and Shield restore before locking because display capture can prevent
+macOS from locking.
+
+Removing the overlay and releasing the primary virtual display are separate
+operations. The coordinator removes extra displays first, takes the primary
+out of the shared state, then releases it outside the display mutex. The
+server records physical panels before and after registration and again before
+release. After release, each panel must be active, awake and have a current
+mode and a nonempty mode list. Virtual devices cannot satisfy the check, even
+when WindowServer copies the physical serial numbers. All targets must stay
+ready for 600 ms. A failed enumeration restarts the interval.
+
+If outputs fail to return, macrdp requests a wake and display detection.
+Persistent virtual copies trigger one temporary display registration and
+another check after its removal. After success, a 12-second IOKit assertion
+gives the display links time to settle. A failed check is logged. With no
+physical targets, the virtual display can be removed without probing.
+See the [dual-monitor test results](release-history.md#fork-v0180-dev--signed-release-and-upstream-security-updates).

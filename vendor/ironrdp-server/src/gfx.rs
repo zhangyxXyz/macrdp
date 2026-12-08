@@ -7,7 +7,6 @@
 //! so the display handler can call `send_avc420_frame()` proactively while the
 //! DVC infrastructure handles client messages (capability negotiation, frame acks).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironrdp_core::impl_as_any;
@@ -16,6 +15,7 @@ use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
 use ironrdp_pdu::PduResult;
 use ironrdp_svc::SvcMessage;
 
+use crate::autodetect::AutoDetectHandles;
 use crate::server::ServerEventSender;
 
 /// Shared handle to a `GraphicsPipelineServer`.
@@ -24,22 +24,57 @@ use crate::server::ServerEventSender;
 /// are synchronous and cannot hold async locks.
 pub type GfxServerHandle = Arc<Mutex<GraphicsPipelineServer>>;
 
+/// What a connection hands to its EGFX backend, passed to the build methods of
+/// [`GfxServerFactory`].
+///
+/// Each connection has its own handles, the same ones it hands to the display
+/// through [`DisplayContext`](crate::DisplayContext).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct GfxContext {
+    /// The connection's auto-detect measurements, for flow control.
+    pub autodetect: AutoDetectHandles,
+}
+
 /// Factory for creating EGFX graphics pipeline handlers.
 ///
 /// Implements `ServerEventSender` so the factory can signal the server event loop
 /// when EGFX frames are ready to be drained and sent.
+///
+/// The server builds a connection's handler before the client's MS-RDPBCGR [2.2.1.3.2] Client Core Data (TS_UD_CS_CORE)
+/// arrives.
+/// When the client didn't set RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL there, the channel is never offered and the server
+/// drops its references to what was built, without calling the handler.
+///
+/// [2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
 pub trait GfxServerFactory: ServerEventSender + Send {
     /// Create a handler for EGFX callbacks (caps negotiation, frame acks).
-    fn build_gfx_handler(&self) -> Box<dyn GraphicsPipelineHandler>;
+    fn build_gfx_handler(&self, ctx: GfxContext) -> Box<dyn GraphicsPipelineHandler>;
 
     /// Create a bridge and shared server handle for proactive frame sending.
     ///
     /// When returning `Some`, the bridge is registered with DrdynvcServer for
-    /// client messages, and the handle is available for direct frame submission.
-    /// Returns `None` by default, falling back to `build_gfx_handler()`.
-    fn build_server_with_handle(&self) -> Option<(GfxDvcBridge, GfxServerHandle)> {
+    /// client messages, and the handle reaches the display through
+    /// [`DisplayContext::gfx_handle`](crate::DisplayContext::gfx_handle) for
+    /// direct frame submission. Returns `None` by default, falling back to
+    /// `build_gfx_handler()`.
+    fn build_server_with_handle(&self, _ctx: GfxContext) -> Option<(GfxDvcBridge, GfxServerHandle)> {
         None
     }
+}
+
+/// Build an EGFX bridge while always retaining a shared server handle.
+pub(crate) fn build_server_and_handle(
+    factory: &dyn GfxServerFactory,
+    ctx: GfxContext,
+) -> (GfxDvcBridge, GfxServerHandle) {
+    if let Some((bridge, handle)) = factory.build_server_with_handle(ctx.clone()) {
+        return (bridge, handle);
+    }
+
+    let handler = factory.build_gfx_handler(ctx);
+    let server = Arc::new(Mutex::new(GraphicsPipelineServer::new(handler)));
+    (GfxDvcBridge::new(Arc::clone(&server)), server)
 }
 
 /// DVC bridge wrapping a shared `GraphicsPipelineServer`.
@@ -48,33 +83,11 @@ pub trait GfxServerFactory: ServerEventSender + Send {
 /// enabling shared access from both the DVC layer and the display handler.
 pub struct GfxDvcBridge {
     inner: GfxServerHandle,
-    /// (macrdp divergence 14) Optional "decline the graphics pipeline" flag, set by the application's
-    /// `GraphicsPipelineHandler` (synchronously during `process` — the inner
-    /// server invokes the handler before returning). When true, `process`
-    /// discards the inner server's output instead of shipping it — most
-    /// importantly the `CapabilitiesConfirm`, so a client whose advertised
-    /// capabilities the application can't serve (e.g. EGFX offered but AVC
-    /// disabled on every capset) is never told the pipeline is active and
-    /// keeps rendering legacy updates. Confirming caps and then sending legacy
-    /// updates anyway is a protocol violation some clients (Windows App for
-    /// Android) hard-disconnect on. `None` = never decline (default).
-    decline_output: Option<Arc<AtomicBool>>,
 }
 
 impl GfxDvcBridge {
     pub fn new(server: GfxServerHandle) -> Self {
-        Self {
-            inner: server,
-            decline_output: None,
-        }
-    }
-
-    /// Like [`Self::new`] but with a shared decline flag (see the field note).
-    pub fn with_decline_flag(server: GfxServerHandle, decline: Arc<AtomicBool>) -> Self {
-        Self {
-            inner: server,
-            decline_output: Some(decline),
-        }
+        Self { inner: server }
     }
 
     pub fn server(&self) -> &GfxServerHandle {
@@ -89,6 +102,13 @@ impl DvcProcessor for GfxDvcBridge {
         ironrdp_egfx::CHANNEL_NAME
     }
 
+    fn max_message_size(&self) -> Option<usize> {
+        self.inner
+            .lock()
+            .expect("GfxServerHandle mutex poisoned")
+            .max_message_size()
+    }
+
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
         self.inner
             .lock()
@@ -97,21 +117,10 @@ impl DvcProcessor for GfxDvcBridge {
     }
 
     fn process(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
-        let out = self
-            .inner
+        self.inner
             .lock()
             .expect("GfxServerHandle mutex poisoned")
-            .process(channel_id, payload)?;
-        // The handler ran synchronously inside `process` above, so the decline
-        // flag is current for the PDU just handled. Discarding the output here
-        // (rather than not processing) keeps the inner server's state machine
-        // consistent while the client is never told the pipeline came up.
-        if let Some(declined) = &self.decline_output
-            && declined.load(Ordering::Relaxed)
-        {
-            return Ok(Vec::new());
-        }
-        Ok(out)
+            .process(channel_id, payload)
     }
 
     fn close(&mut self, channel_id: u32) {
@@ -162,6 +171,34 @@ mod tests {
         fn capabilities_advertise(&mut self, _pdu: &CapabilitiesAdvertisePdu) {}
 
         fn on_ready(&mut self, _negotiated: &CapabilitySet) {}
+    }
+
+    struct LegacyFactory;
+
+    impl ServerEventSender for LegacyFactory {
+        fn set_sender(&mut self, _sender: tokio::sync::mpsc::UnboundedSender<crate::server::ServerEvent>) {}
+    }
+
+    impl GfxServerFactory for LegacyFactory {
+        fn build_gfx_handler(&self, _: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
+            Box::new(Handler)
+        }
+    }
+
+    #[test]
+    fn legacy_factory_path_retains_clampable_handle() {
+        let (_bridge, handle) = build_server_and_handle(
+            &LegacyFactory,
+            GfxContext {
+                autodetect: AutoDetectHandles::default(),
+            },
+        );
+        let mut server = handle.lock().expect("GfxServerHandle mutex poisoned");
+        server.set_max_frames_in_flight(3);
+        assert_eq!(
+            server.set_client_frame_ack_limit(Some(core::num::NonZeroU32::new(1).expect("one is non-zero"))),
+            1
+        );
     }
 
     #[test]

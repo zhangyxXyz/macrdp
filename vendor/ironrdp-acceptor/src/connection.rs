@@ -1,6 +1,7 @@
 use core::any::TypeId;
 use core::mem;
 
+use ironrdp_connector::sspi::{AuthIdentity, UsernameParts};
 use ironrdp_connector::{
     ConnectorError, ConnectorErrorExt as _, ConnectorResult, DesktopSize, MonotonicInstant, Sequence, State, Written,
     encode_x224_packet, general_err, reason_err,
@@ -8,10 +9,11 @@ use ironrdp_connector::{
 use ironrdp_core::{ReadCursor, WriteBuf, decode, decode_cursor};
 use ironrdp_pdu as pdu;
 use ironrdp_pdu::nego::SecurityProtocol;
+use ironrdp_pdu::rdp::client_info::PasswordCookie;
 use ironrdp_pdu::x224::X224;
 use ironrdp_svc::{MAX_STATIC_CHANNELS, StaticChannelKey, StaticChannelSet, SvcServerProcessor};
-use pdu::rdp::capability_sets::CapabilitySet;
-use pdu::rdp::client_info::{ClientAutoReconnect, Credentials};
+use pdu::rdp::capability_sets::{CapabilitySet, Rail, RailSupportLevel, WindowList, WindowSupportLevel};
+use pdu::rdp::client_info::{ClientAutoReconnect, ClientInfoFlags, Credentials, PerformanceFlags};
 use pdu::rdp::headers::ShareControlPdu;
 use pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode, ServerSetErrorInfoPdu};
 use pdu::rdp::server_license::{LicensePdu, LicensingErrorMessage};
@@ -20,7 +22,7 @@ use rand::RngCore as _;
 use tracing::{debug, warn};
 
 use super::channel_connection::ChannelConnectionSequence;
-use super::finalization::FinalizationSequence;
+use super::finalization::{FinalizationSequence, InputEventBuffer};
 use crate::util::{self, wrap_share_data};
 
 const IO_CHANNEL_ID: u16 = 1003;
@@ -30,6 +32,91 @@ const IO_CHANNEL_ID: u16 = 1003;
 // per 3.3.5.15.1) rather than the user's own MCS channel ID.
 const USER_CHANNEL_ID: u16 = 1002;
 
+#[derive(Clone, Copy, Debug)]
+struct CredentialIdentity<'a> {
+    username: &'a str,
+    domain: Option<&'a str>,
+}
+
+fn split_down_level_logon_name(s: &str) -> Option<(&str, &str)> {
+    let (domain, username) = s.split_once('\\')?;
+    if domain.is_empty() || username.is_empty() {
+        return None;
+    }
+    Some((username, domain))
+}
+
+fn split_upn(s: &str) -> Option<(&str, &str)> {
+    let (username, domain) = s.rsplit_once('@')?;
+    if username.is_empty() || domain.is_empty() {
+        return None;
+    }
+    Some((username, domain))
+}
+
+fn credential_identities(creds: &Credentials) -> [Option<CredentialIdentity<'_>>; 3] {
+    let mut out = [None, None, None];
+    out[0] = Some(CredentialIdentity {
+        username: creds.username.as_str(),
+        domain: creds.domain.as_deref(),
+    });
+
+    if creds.domain.is_none() {
+        if let Some((username, domain)) = split_down_level_logon_name(&creds.username) {
+            out[1] = Some(CredentialIdentity {
+                username,
+                domain: Some(domain),
+            });
+        }
+
+        if let Some((username, domain)) = split_upn(&creds.username) {
+            out[2] = Some(CredentialIdentity {
+                username,
+                domain: Some(domain),
+            });
+        }
+    }
+
+    out
+}
+
+fn credential_identity_equal(a: CredentialIdentity<'_>, b: CredentialIdentity<'_>) -> bool {
+    if !a.username.eq_ignore_ascii_case(b.username) {
+        return false;
+    }
+
+    match (a.domain, b.domain) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+fn credentials_match(expected: &Credentials, actual: &Credentials) -> bool {
+    if expected.password != actual.password {
+        return false;
+    }
+
+    let expected_ids = credential_identities(expected);
+    let actual_ids = credential_identities(actual);
+
+    for expected_id in expected_ids.into_iter().flatten() {
+        for actual_id in actual_ids.into_iter().flatten() {
+            if credential_identity_equal(expected_id, actual_id) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Server side of the [1.3.1.1] Connection Sequence.
+///
+/// Once a step fails, or once the connection is accepted, further steps return an error.
+/// An accepted acceptor keeps its result for [`Acceptor::get_result`].
+///
+/// [1.3.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/023f1e69-cfe8-4ee6-9ee0-7e759fb4e4ee
 pub struct Acceptor {
     pub(crate) state: AcceptorState,
     security: SecurityProtocol,
@@ -40,15 +127,16 @@ pub struct Acceptor {
     network_detection_started: bool,
     previous_frame_markers: bool,
     desktop_size: DesktopSize,
+    client_name: String,
+    client_version: gcc::RdpVersion,
+    client_build: u32,
     keyboard_layout: u32,
     keyboard_type: gcc::KeyboardType,
+    keyboard_subtype: u32,
+    keyboard_functional_keys_count: u32,
     ime_file_name: String,
     desktop_scale_factor: Option<u32>,
     device_scale_factor: Option<u32>,
-    // (macrdp divergence 4) Client-fingerprint identity from the GCC Client Core Data.
-    client_name: String,
-    client_version: u32,
-    client_build: u32,
     /// The client's MultiTransportChannelData block flags (MS-RDPBCGR
     /// 2.2.1.3.8), when it sent one. `None` when the client did not send the
     /// block at all, distinct from `Some(empty())` (block present, no flags
@@ -56,14 +144,41 @@ pub struct Acceptor {
     /// not the latter (2.2.1.4).
     multitransport_flags: Option<gcc::MultiTransportFlags>,
     early_capability_flags: gcc::ClientEarlyCapabilityFlags,
+    client_monitors: Vec<gcc::Monitor>,
+    routing_token: Option<String>,
+    client_cluster_data: Option<gcc::ClientClusterData>,
+    password_cookie: Option<PasswordCookie>,
+    client_info_flags: Option<ClientInfoFlags>,
+    alternate_shell: String,
+    work_dir: String,
+    performance_flags: PerformanceFlags,
+    timezone_info: Option<rdp::client_info::TimezoneInfo>,
+    remote_app_capabilities: Option<RemoteAppCapabilities>,
     server_capabilities: Vec<CapabilitySet>,
     static_channels: StaticChannelSet,
+    pending_input_events: InputEventBuffer,
     saved_for_reactivation: AcceptorState,
-    pub(crate) creds: Option<Credentials>,
-    received_credentials: Option<Credentials>,
+    /// Accepted credentials.
+    /// `None` (nothing configured) leaves ClientInfo credentials unchecked; a list, even an empty one, requires a
+    /// match.
+    /// CredSSP fails without an entry.
+    pub(crate) creds: Option<Vec<Credentials>>,
+    pub(crate) credssp_backend: crate::CredsspBackend,
+    received_credentials: Option<ReceivedCredentials>,
+    credentials_handled: bool,
     received_auto_reconnect: Option<ClientAutoReconnect>,
+    allow_unverified_credentials: bool,
     reactivation: bool,
     honor_client_desktop_size: Option<DesktopSize>,
+    /// Whether the RDP Negotiation Response advertises the Graphics Pipeline Extension.
+    /// See `set_graphics_pipeline_offer()`.
+    offer_graphics_pipeline: bool,
+    /// (macrdp) Adopt a multi-monitor client's layout; see
+    /// `set_honor_client_monitor_layout()`.
+    honor_client_monitor_layout: bool,
+    /// (macrdp) The client's monitors, as it sent them, when the session
+    /// adopted its layout. `None` serves one monitor spanning the desktop.
+    monitor_layout: Option<Vec<gcc::Monitor>>,
     /// UDP multitransport flags to advertise to the client and, if it
     /// reciprocates, to offer. `None` disables the feature entirely: no
     /// Server MultiTransportChannelData block is sent, and no Initiate
@@ -87,8 +202,8 @@ pub struct Acceptor {
     /// success. `None` until a matching response arrives. See
     /// [`AcceptorResult::multitransport_response_success`].
     received_multitransport_response: Option<bool>,
-    // (macrdp divergence 5) Which UDP transport the Initiate Multitransport Request
-    // asks for. See `set_multitransport_requested_protocol()`.
+    /// Which UDP transport the Initiate Multitransport Request asks for. See
+    /// [`Acceptor::set_multitransport_requested_protocol`].
     requested_multitransport_protocol: rdp::multitransport::RequestedProtocol,
 }
 
@@ -140,6 +255,74 @@ fn validate_desktop_size(width: u16, height: u16) -> Option<DesktopSize> {
     }
 }
 
+/// (macrdp) Most monitors a layout may have (MS-RDPBCGR 2.2.1.3.6).
+const MAX_MONITORS: usize = 16;
+
+/// (macrdp) A monitor's `(width, height)`; `right`/`bottom` are inclusive.
+fn monitor_size(m: &gcc::Monitor) -> Option<(u16, u16)> {
+    let width = m.right.checked_sub(m.left)?.checked_add(1)?;
+    let height = m.bottom.checked_sub(m.top)?.checked_add(1)?;
+    Some((u16::try_from(width).ok()?, u16::try_from(height).ok()?))
+}
+
+/// (macrdp) The monitors' bounding box: its top-left in the monitors'
+/// coordinates, and its size. `None` if it isn't a valid desktop size.
+fn monitor_bounds(monitors: &[gcc::Monitor]) -> Option<((i32, i32), DesktopSize)> {
+    let left = monitors.iter().map(|m| m.left).min()?;
+    let top = monitors.iter().map(|m| m.top).min()?;
+    let right = monitors.iter().map(|m| m.right).max()?;
+    let bottom = monitors.iter().map(|m| m.bottom).max()?;
+    let width = u16::try_from(right.checked_sub(left)?.checked_add(1)?).ok()?;
+    let height = u16::try_from(bottom.checked_sub(top)?.checked_add(1)?).ok()?;
+    Some(((left, top), validate_desktop_size(width, height)?))
+}
+
+/// (macrdp) The desktop size and monitors to adopt from a client's monitor
+/// layout, or `None` to keep the single-monitor behaviour: fewer than two or
+/// more than [`MAX_MONITORS`] monitors, not exactly one primary at (0,0), a
+/// monitor outside 200 pixels to `max`, or a bounding box outside the desktop
+/// size range. Overlapping monitors are rejected too, since a desktop pixel
+/// must belong to one monitor.
+fn adopt_monitor_layout(monitors: &[gcc::Monitor], max: DesktopSize) -> Option<(DesktopSize, Vec<gcc::Monitor>)> {
+    if !(2..=MAX_MONITORS).contains(&monitors.len()) {
+        return None;
+    }
+    let mut primaries = monitors.iter().filter(|m| m.flags.contains(gcc::MonitorFlags::PRIMARY));
+    match (primaries.next(), primaries.next()) {
+        (Some(p), None) if p.left == 0 && p.top == 0 => {}
+        _ => return None,
+    }
+    for m in monitors {
+        let (w, h) = monitor_size(m)?;
+        if w < MIN_DESKTOP_DIM || h < MIN_DESKTOP_DIM || w > max.width || h > max.height {
+            return None;
+        }
+    }
+    let overlaps = |a: &gcc::Monitor, b: &gcc::Monitor| {
+        a.left <= b.right && b.left <= a.right && a.top <= b.bottom && b.top <= a.bottom
+    };
+    for (i, a) in monitors.iter().enumerate() {
+        if monitors.iter().skip(i + 1).any(|b| overlaps(a, b)) {
+            return None;
+        }
+    }
+    let (_, desktop) = monitor_bounds(monitors)?;
+    Some((desktop, monitors.to_vec()))
+}
+
+/// (macrdp) The layout [`Acceptor::set_monitor_layout`] keeps: `monitors` if
+/// the layout options are on and it passes the connect-time checks.
+fn reactivation_monitor_layout(
+    monitors: Option<&[gcc::Monitor]>,
+    honor_layout: bool,
+    max: Option<DesktopSize>,
+) -> Option<Vec<gcc::Monitor>> {
+    if !honor_layout {
+        return None;
+    }
+    adopt_monitor_layout(monitors?, max?).map(|(_, monitors)| monitors)
+}
+
 /// The client's `(desktopScaleFactor, deviceScaleFactor)`, or `(None, None)`
 /// when the specification says to ignore them. Each field MUST be ignored if
 /// it is out of range, if the other field is out of range, or if the other
@@ -167,6 +350,76 @@ fn set_bitmap_desktop_size(capabilities: &mut [CapabilitySet], size: DesktopSize
     }
 }
 
+/// Protocol source and handshake-authentication status of received credentials.
+///
+/// Servers must not infer this from their configured security mode: the origin
+/// records what the acceptor actually received during negotiation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialOrigin {
+    /// Received in the ClientInfoPdu (MS-RDPBCGR 2.2.1.11).
+    ///
+    /// These credentials are client-supplied and have not been authenticated by
+    /// the protocol handshake. A server should validate them before using them
+    /// to select identity-bound resources.
+    ClientInfo,
+    /// Delegated TSPasswordCreds decrypted by CredSSP (MS-CSSP).
+    ///
+    /// CredSSP authenticated the principal during the exchange. A server may
+    /// still run authorization policy before starting or selecting a session.
+    CredSspDelegated,
+}
+
+/// Credentials received by the acceptor together with their protocol origin.
+///
+/// Keeping both values in one type makes it impossible to expose credentials
+/// without the provenance required to interpret their authentication status.
+#[derive(Clone, Debug)]
+pub struct ReceivedCredentials {
+    /// CredSSP UPNs remain intact in `username`, with no `domain`.
+    /// Down-level names separate the account name and optional NetBIOS domain.
+    pub credentials: Credentials,
+    pub origin: CredentialOrigin,
+}
+
+/// Remote Programs and Window List capabilities negotiated together for RemoteApp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAppCapabilities {
+    pub rail: Rail,
+    pub window_list: WindowList,
+}
+
+impl RemoteAppCapabilities {
+    fn from_capabilities(capabilities: &[CapabilitySet]) -> Option<Self> {
+        let rail = capabilities.iter().find_map(|capability| match capability {
+            CapabilitySet::Rail(rail) => Some(rail),
+            _ => None,
+        })?;
+        let window_list = capabilities.iter().find_map(|capability| match capability {
+            CapabilitySet::WindowList(window) => Some(window),
+            _ => None,
+        })?;
+        if !rail.support_level.contains(RailSupportLevel::SUPPORTED)
+            || window_list.support_level == WindowSupportLevel::NotSupported
+        {
+            return None;
+        }
+        Some(Self {
+            rail: rail.clone(),
+            window_list: window_list.clone(),
+        })
+    }
+}
+
+/// (macrdp divergence 7) Where the server can run Optional Connect-Time
+/// Auto-Detection; see [`Acceptor::connect_time_autodetect_window`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectTimeAutoDetectWindow {
+    /// MCS message channel the auto-detect PDUs travel on.
+    pub message_channel_id: u16,
+    /// MCS user channel, the initiator for server-to-client PDUs.
+    pub user_channel_id: u16,
+}
+
 #[derive(Debug)]
 pub struct AcceptorResult {
     pub static_channels: StaticChannelSet,
@@ -182,6 +435,21 @@ pub struct AcceptorResult {
     /// channel. `None` when the client did not request it.
     pub message_channel_id: Option<u16>,
     pub reactivation: bool,
+    /// Computer name announced by the client in its GCC Client Core Data
+    /// (section 2.2.1.3.2, `clientName`, at most 15 characters).
+    ///
+    /// Empty when the client did not announce one. Informational: a client
+    /// can send any name.
+    pub client_name: String,
+    /// RDP version announced by the client in its GCC Client Core Data
+    /// (section 2.2.1.3.2, `version`).
+    pub client_version: gcc::RdpVersion,
+    /// Build number announced by the client in its GCC Client Core Data
+    /// (section 2.2.1.3.2, `clientBuild`).
+    ///
+    /// mstsc sends the Windows build it runs on; other clients send their own
+    /// number or a fixed one. Informational: a client can send any value.
+    pub client_build: u32,
     /// Keyboard layout identifier (KLID) announced by the client in its GCC
     /// Client Core Data (section 2.2.1.3.2, `keyboardLayout`).
     ///
@@ -197,11 +465,21 @@ pub struct AcceptorResult {
     /// documented values, so it doubles as "unset" the same way `keyboard_layout`'s
     /// `0` does).
     pub keyboard_type: gcc::KeyboardType,
+    /// Keyboard subtype announced by the client in its GCC Client Core Data (`keyboardSubType`).
+    pub keyboard_subtype: u32,
+    /// Number of function keys announced by the client in its GCC Client Core Data (`keyboardFunctionKey`).
+    pub keyboard_functional_keys_count: u32,
     /// Input method editor file name announced by the client in its GCC Client Core
     /// Data (section 2.2.1.3.2, `imeFileName`).
     ///
     /// Populated for East Asian IME-based input locales; empty otherwise.
     pub ime_file_name: String,
+    /// Desktop shell performance flags requested by the client in its Extended Client Info PDU (`performanceFlags`).
+    pub performance_flags: PerformanceFlags,
+    /// Client time zone reported in Extended Client Info ([2.2.1.11.1.1.1.1] "Time Zone Information (TS_TIME_ZONE_INFORMATION)"), when present.
+    ///
+    /// [2.2.1.11.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/526ed635-d7a9-4d3c-bbe1-4e3fb17585f4
+    pub timezone_info: Option<rdp::client_info::TimezoneInfo>,
     /// Desktop scale factor announced by the client in its GCC Client Core Data
     /// ([2.2.1.3.2] Client Core Data (TS_UD_CS_CORE), `desktopScaleFactor`): the scale, as a percentage,
     /// the client wants applied to the session's UI, e.g. 200 for a client on a
@@ -229,13 +507,6 @@ pub struct AcceptorResult {
     ///
     /// [2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
     pub device_scale_factor: Option<u32>,
-    /// (macrdp divergence 4) Client computer name from its GCC Client Core Data
-    /// (section 2.2.1.3.2, `clientName`). Informational — a client can claim anything.
-    pub client_name: String,
-    /// (macrdp divergence 4) Raw RDP version from the GCC Client Core Data (`version`).
-    pub client_version: u32,
-    /// (macrdp divergence 4) Client build number from the GCC Client Core Data (`clientBuild`).
-    pub client_build: u32,
     /// Early capability flags announced by the client in its GCC Client Core
     /// Data (section 2.2.1.3.2, `earlyCapabilityFlags`).
     ///
@@ -243,6 +514,26 @@ pub struct AcceptorResult {
     /// to gate optional features the client has to opt into, e.g. Server
     /// Heartbeat PDUs (`RNS_UD_CS_SUPPORT_HEARTBEAT_PDU`, section 2.2.16.1).
     pub client_early_capability_flags: gcc::ClientEarlyCapabilityFlags,
+    /// The monitors the client announced in its GCC Client Monitor Data
+    /// (section 2.2.1.3.6), in the order it sent them, with their positions on
+    /// the client's virtual desktop.
+    ///
+    /// Empty when the client did not send the block, which a client with a
+    /// single monitor commonly does not. Servers that can present a variable
+    /// number of outputs use it to present as many as the client has.
+    ///
+    /// This is the client's layout, in the client's coordinates. It does not
+    /// change what the acceptor announces back: the Monitor Layout PDU
+    /// (section 2.2.12.1, sent when the client supports it) describes the
+    /// server's session and still lists one monitor spanning the desktop size,
+    /// whatever the server presents.
+    pub client_monitors: Vec<gcc::Monitor>,
+    /// (macrdp) The monitor layout the session adopted from the client, in the
+    /// client's coordinates (primary at (0,0), others possibly negative), when
+    /// `set_honor_client_monitor_layout()` is on and the client sent a usable
+    /// multi-monitor layout. The desktop is then the monitors' bounding box,
+    /// and the Monitor Layout PDU lists these monitors. `None` otherwise.
+    pub monitor_layout: Option<Vec<gcc::Monitor>>,
     /// Multitransport (MS-RDPEMT) capability flags announced by the client in
     /// its GCC `MultiTransportChannelData` block (section 2.2.1.3.8).
     ///
@@ -258,11 +549,11 @@ pub struct AcceptorResult {
     /// Credentials received from the client during SecureSettingsExchange.
     ///
     /// Present for TLS-mode connections where the client sends credentials
-    /// in the ClientInfoPdu. `None` for CredSSP/Hybrid connections (where
-    /// authentication happens during the CredSSP exchange instead).
+    /// in the ClientInfoPdu. For CredSSP/Hybrid connections, credentials are
+    /// handled before capability exchange and are not exposed here.
     ///
     /// Servers that need to validate credentials (e.g., via PAM or LDAP)
-    /// can use this field for post-handshake validation.
+    /// should use a [`ConnectionSetupHandler`](crate::ConnectionSetupHandler).
     pub credentials: Option<Credentials>,
     /// Client Auto-Reconnect Packet received in the Client Info PDU.
     ///
@@ -271,6 +562,45 @@ pub struct AcceptorResult {
     /// validation, but the server must still verify its security verifier
     /// against the reconnect random for the target session.
     pub auto_reconnect: Option<ClientAutoReconnect>,
+    /// Routing token the client sent in its X.224 Connection Request (MS-RDPBCGR 2.2.1.1), after the
+    /// `Cookie: msts=` prefix.
+    ///
+    /// A client redirected by a Server Redirection PDU sends the load-balancing information of that PDU here.
+    pub routing_token: Option<String>,
+    /// GCC Client Cluster Data (MS-RDPBCGR 2.2.1.3.5), when the client sent it.
+    ///
+    /// It carries the session a redirected client asks to reconnect to.
+    pub client_cluster_data: Option<gcc::ClientClusterData>,
+    /// Password cookie the client sent in its Client Info PDU instead of a password.
+    ///
+    /// A client redirected by a Server Redirection PDU passes the cookie of that PDU to the target server.
+    pub password_cookie: Option<PasswordCookie>,
+    /// Flags the client sent in the `flags` field of its Info Packet, MS-RDPBCGR [2.2.1.11.1.1] Info Packet
+    /// (TS_INFO_PACKET).
+    ///
+    /// Servers read the client's wishes from them, e.g. whether to redirect audio (`INFO_NOAUDIOPLAYBACK`,
+    /// `INFO_REMOTECONSOLEAUDIO`) and whether the client can send its microphone (`INFO_AUDIOCAPTURE`).
+    /// Unknown bits are kept as sent.
+    /// After a reactivation they are still the flags of the connection's Client Info PDU, since the client doesn't
+    /// send it again.
+    ///
+    /// [2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+    pub client_info_flags: ClientInfoFlags,
+    /// The program the client asked the session to run instead of the shell, from the `alternateShell` field of its
+    /// Info Packet, MS-RDPBCGR [2.2.1.11.1.1] Info Packet (TS_INFO_PACKET).
+    ///
+    /// Empty when the client asked for none.
+    /// A server that runs no such programs may read it as a client preference.
+    /// After a reactivation it is still the value of the connection's Client Info PDU.
+    ///
+    /// [2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+    pub alternate_shell: String,
+    /// The working directory for [`Self::alternate_shell`], from the `workingDir` field of the client's Info Packet,
+    /// MS-RDPBCGR [2.2.1.11.1.1].
+    /// Empty when the client sent none.
+    ///
+    /// [2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+    pub work_dir: String,
 }
 
 impl Acceptor {
@@ -289,24 +619,43 @@ impl Acceptor {
             network_detection_started: false,
             previous_frame_markers: false,
             desktop_size,
+            client_name: String::new(),
+            client_version: gcc::RdpVersion(0),
+            client_build: 0,
             keyboard_layout: 0,
             keyboard_type: gcc::KeyboardType(0),
+            keyboard_subtype: 0,
+            keyboard_functional_keys_count: 0,
             ime_file_name: String::new(),
             desktop_scale_factor: None,
             device_scale_factor: None,
-            client_name: String::new(),
-            client_version: 0,
-            client_build: 0,
             multitransport_flags: None,
             early_capability_flags: gcc::ClientEarlyCapabilityFlags::empty(),
+            client_monitors: Vec::new(),
+            routing_token: None,
+            client_cluster_data: None,
+            password_cookie: None,
+            client_info_flags: None,
+            alternate_shell: String::new(),
+            work_dir: String::new(),
+            performance_flags: PerformanceFlags::empty(),
+            timezone_info: None,
+            remote_app_capabilities: None,
             server_capabilities: capabilities,
             static_channels: StaticChannelSet::new(),
+            pending_input_events: InputEventBuffer::default(),
             saved_for_reactivation: Default::default(),
-            creds,
+            creds: creds.map(|creds| vec![creds]),
+            credssp_backend: crate::CredsspBackend::default(),
             received_credentials: None,
+            credentials_handled: false,
             received_auto_reconnect: None,
+            allow_unverified_credentials: false,
             reactivation: false,
             honor_client_desktop_size: None,
+            offer_graphics_pipeline: false,
+            honor_client_monitor_layout: false,
+            monitor_layout: None,
             offer_multitransport: None,
             advertised_multitransport: None,
             sent_multitransport_request: None,
@@ -367,6 +716,75 @@ impl Acceptor {
         self.honor_client_desktop_size = max;
     }
 
+    /// Accept any of `creds`, replacing the credentials given to [`Self::new`].
+    ///
+    /// CredSSP checks the client's password against the entry with its user name.
+    /// ClientInfo credentials must match one of the entries.
+    /// Give each user name one entry: with several, CredSSP checks only the first, while a ClientInfo logon matches
+    /// any of them.
+    /// An empty list accepts no one: CredSSP fails and ClientInfo logons are refused, unless
+    /// [`Self::set_allow_unverified_credentials`] hands them to an external validator.
+    ///
+    /// With `CredsspBackend::Windows`, the operating system checks CredSSP logons and the list applies to
+    /// ClientInfo logons only.
+    pub fn set_credential_list(&mut self, creds: Vec<Credentials>) {
+        self.creds = Some(creds);
+    }
+
+    /// (macrdp) Adopt a multi-monitor client's layout.
+    ///
+    /// With this on and [`set_honor_client_desktop_size()`](Self::set_honor_client_desktop_size)
+    /// enabled, a client that sends a usable layout of two or more monitors in
+    /// its Client Monitor Data gets a session whose desktop is the monitors'
+    /// bounding box, and a Monitor Layout PDU listing its monitors as it sent
+    /// them. The operator maximum applies to each monitor rather than to the
+    /// whole desktop. Otherwise, and for a single monitor, nothing changes.
+    /// Off by default.
+    pub fn set_honor_client_monitor_layout(&mut self, on: bool) {
+        self.honor_client_monitor_layout = on;
+    }
+
+    /// (macrdp) The monitor layout for a deactivation-reactivation acceptor,
+    /// when the session's layout changed mid-session (MS-RDPEDISP): the
+    /// Monitor Layout PDU of the reactivation lists these monitors instead
+    /// of the layout adopted at connect. `None`, or a layout that fails the
+    /// connect-time checks, serves one monitor spanning the desktop. Ignored
+    /// unless [`set_honor_client_monitor_layout()`](Self::set_honor_client_monitor_layout)
+    /// and [`set_honor_client_desktop_size()`](Self::set_honor_client_desktop_size)
+    /// are on.
+    pub fn set_monitor_layout(&mut self, monitors: Option<Vec<gcc::Monitor>>) {
+        self.monitor_layout = reactivation_monitor_layout(
+            monitors.as_deref(),
+            self.honor_client_monitor_layout,
+            self.honor_client_desktop_size,
+        );
+    }
+
+    /// Selects the CredSSP authentication provider before negotiation begins.
+    pub fn set_credssp_backend(&mut self, backend: crate::CredsspBackend) {
+        self.credssp_backend = backend;
+    }
+
+    /// Allows ClientInfo credentials to be validated by an external logon provider.
+    pub fn set_allow_unverified_credentials(&mut self, allow: bool) {
+        self.allow_unverified_credentials = allow;
+    }
+
+    /// Advertise the [MS-RDPEGFX] Graphics Pipeline Extension by setting `DYNVC_GFX_PROTOCOL_SUPPORTED` in the
+    /// [\[MS-RDPBCGR\] 2.2.1.2.1] RDP Negotiation Response (RDP_NEG_RSP).
+    ///
+    /// This only advertises the extension.
+    /// The caller still has to register the graphics pipeline's dynamic virtual channel.
+    /// Only a call made before the response is sent takes effect.
+    ///
+    /// `false` is the default.
+    ///
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+    /// [\[MS-RDPBCGR\] 2.2.1.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/b2975bdc-6d56-49ee-9c57-f2ff3a0b6817
+    pub fn set_graphics_pipeline_offer(&mut self, offered: bool) {
+        self.offer_graphics_pipeline = offered;
+    }
+
     /// Advertise UDP multitransport support (MS-RDPBCGR 2.2.1.4.6) and offer
     /// it to clients that reciprocate.
     ///
@@ -404,8 +822,8 @@ impl Acceptor {
         self.offer_multitransport = flags;
     }
 
-    /// (macrdp divergence 5) Choose which UDP transport the Initiate Multitransport
-    /// Request asks for: reliable (`UdpFecR`, the default) or lossy (`UdpFecL`).
+    /// Chooses which UDP transport the Initiate Multitransport Request (MS-RDPBCGR
+    /// 2.2.15.1) asks for: reliable (`UdpFecR`, the default) or lossy (`UdpFecL`).
     ///
     /// The request is sent only when [`set_multitransport_offer()`](Self::set_multitransport_offer)
     /// advertised the matching transport flag (`TRANSPORT_TYPE_UDP_FECR` /
@@ -512,17 +930,12 @@ impl Acceptor {
         true
     }
 
-    pub(crate) fn begin_network_detection(&mut self) -> Option<(u16, u16)> {
-        let channel = self.message_channel_id?;
-        if self.reactivation
-            || !self
+    /// Enable late probe handling only when the session actually runs network detection.
+    pub fn enable_network_detection_replies(&mut self) {
+        self.network_detection_started = self.message_channel_id.is_some()
+            && self
                 .early_capability_flags
-                .contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT)
-        {
-            return None;
-        }
-        self.network_detection_started = true;
-        Some((self.user_channel_id, channel))
+                .contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT);
     }
 
     fn is_late_autodetect_response(&self, data: &mcs::SendDataRequest<'_>) -> bool {
@@ -585,24 +998,43 @@ impl Acceptor {
             network_detection_started: consumed.network_detection_started,
             previous_frame_markers: false,
             desktop_size,
-            keyboard_layout: consumed.keyboard_layout,
-            keyboard_type: consumed.keyboard_type,
-            ime_file_name: consumed.ime_file_name,
-            desktop_scale_factor: consumed.desktop_scale_factor,
-            device_scale_factor: consumed.device_scale_factor,
             client_name: consumed.client_name,
             client_version: consumed.client_version,
             client_build: consumed.client_build,
+            keyboard_layout: consumed.keyboard_layout,
+            keyboard_type: consumed.keyboard_type,
+            keyboard_subtype: consumed.keyboard_subtype,
+            keyboard_functional_keys_count: consumed.keyboard_functional_keys_count,
+            ime_file_name: consumed.ime_file_name,
+            desktop_scale_factor: consumed.desktop_scale_factor,
+            device_scale_factor: consumed.device_scale_factor,
             multitransport_flags: consumed.multitransport_flags,
             early_capability_flags: consumed.early_capability_flags,
+            client_monitors: consumed.client_monitors,
+            routing_token: consumed.routing_token,
+            client_cluster_data: consumed.client_cluster_data,
+            password_cookie: consumed.password_cookie,
+            client_info_flags: consumed.client_info_flags,
+            alternate_shell: consumed.alternate_shell,
+            work_dir: consumed.work_dir,
+            performance_flags: consumed.performance_flags,
+            timezone_info: consumed.timezone_info,
+            remote_app_capabilities: None,
             server_capabilities: consumed.server_capabilities,
             static_channels,
+            pending_input_events: InputEventBuffer::default(),
             saved_for_reactivation,
             creds: consumed.creds,
+            credssp_backend: consumed.credssp_backend,
             received_credentials: consumed.received_credentials,
+            credentials_handled: consumed.credentials_handled,
             received_auto_reconnect: consumed.received_auto_reconnect,
+            allow_unverified_credentials: consumed.allow_unverified_credentials,
             reactivation: true,
             honor_client_desktop_size: consumed.honor_client_desktop_size,
+            offer_graphics_pipeline: consumed.offer_graphics_pipeline,
+            honor_client_monitor_layout: consumed.honor_client_monitor_layout,
+            monitor_layout: consumed.monitor_layout,
             offer_multitransport: consumed.offer_multitransport,
             advertised_multitransport: consumed.advertised_multitransport,
             sent_multitransport_request: consumed.sent_multitransport_request,
@@ -610,6 +1042,12 @@ impl Acceptor {
             received_multitransport_response: consumed.received_multitransport_response,
             requested_multitransport_protocol: consumed.requested_multitransport_protocol,
         })
+    }
+
+    /// Bounds the messages of each static channel whose processor sets no limit of its own, in the channels attached so
+    /// far and those attached later; see [`StaticChannelSet::set_max_message_size`].
+    pub fn set_max_static_message_size(&mut self, max_message_size: usize) {
+        self.static_channels.set_max_message_size(max_message_size);
     }
 
     pub fn attach_static_channel<T>(&mut self, channel: T)
@@ -671,6 +1109,169 @@ impl Acceptor {
         matches!(self.state, AcceptorState::Credssp { .. })
     }
 
+    pub(crate) fn desktop_size(&self) -> DesktopSize {
+        self.desktop_size
+    }
+
+    pub(crate) fn is_reactivation(&self) -> bool {
+        self.reactivation
+    }
+
+    /// Whether the client supplied a well-formed Client Auto-Reconnect Packet.
+    ///
+    /// The server still has to verify its security verifier before accepting
+    /// the connection.
+    pub(crate) fn is_auto_reconnect_attempt(&self) -> bool {
+        self.received_auto_reconnect.is_some()
+    }
+
+    pub(crate) fn is_ready_for_capability_exchange(&self) -> bool {
+        matches!(self.state, AcceptorState::CapabilitiesSendServer { .. })
+    }
+
+    /// Returns credentials received during the current handshake, if any.
+    ///
+    /// For a client that presented an auto-reconnect cookie they stay available after the result is taken, until
+    /// [`take_received_credentials`](Self::take_received_credentials), because the server checks them only if the
+    /// cookie fails to verify, as MS-RDPBCGR [3.3.5.3.11] Processing Client Info PDU asks.
+    ///
+    /// [3.3.5.3.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/ef9db6a5-36f4-4613-84b3-97501679d210
+    pub fn received_credentials(&self) -> Option<&ReceivedCredentials> {
+        self.received_credentials.as_ref()
+    }
+
+    /// Takes the credentials [`received_credentials`](Self::received_credentials) returns, leaving none.
+    ///
+    /// A server takes them when it checks an auto-reconnect cookie, so the acceptor doesn't keep them for the rest of
+    /// the connection.
+    pub fn take_received_credentials(&mut self) -> Option<ReceivedCredentials> {
+        self.received_credentials.take()
+    }
+
+    /// Returns the received Client Info flags, preserving them across reactivation.
+    pub fn client_info_flags(&self) -> Option<ClientInfoFlags> {
+        self.client_info_flags
+    }
+
+    /// Returns the received Extended Client Info performance flags.
+    pub fn performance_flags(&self) -> PerformanceFlags {
+        self.performance_flags
+    }
+
+    /// Returns the computer name from the client's GCC Client Core Data.
+    pub fn client_name(&self) -> &str {
+        &self.client_name
+    }
+
+    /// Returns the RDP version from the client's GCC Client Core Data.
+    pub fn client_version(&self) -> gcc::RdpVersion {
+        self.client_version
+    }
+
+    /// Returns the build number from the client's GCC Client Core Data.
+    pub fn client_build(&self) -> u32 {
+        self.client_build
+    }
+
+    /// Returns the client's GCC Client Core Data keyboard layout ID (KLID).
+    pub fn keyboard_layout(&self) -> u32 {
+        self.keyboard_layout
+    }
+
+    /// Returns the client's GCC Client Core Data keyboard type.
+    pub fn keyboard_type(&self) -> gcc::KeyboardType {
+        self.keyboard_type
+    }
+
+    /// Returns the client's GCC Client Core Data keyboard subtype.
+    pub fn keyboard_subtype(&self) -> u32 {
+        self.keyboard_subtype
+    }
+
+    /// Returns the client's GCC Client Core Data function-key count.
+    pub fn keyboard_functional_keys_count(&self) -> u32 {
+        self.keyboard_functional_keys_count
+    }
+
+    /// Returns the client's GCC Client Core Data IME file name.
+    pub fn ime_file_name(&self) -> &str {
+        &self.ime_file_name
+    }
+
+    /// Returns the effective RemoteApp capabilities after Confirm Active.
+    pub fn remote_app_capabilities(&self) -> Option<&RemoteAppCapabilities> {
+        self.remote_app_capabilities.as_ref()
+    }
+
+    /// Whether credentials need handling after channel joins and ClientInfo.
+    pub(crate) fn credentials_need_handling(&self) -> bool {
+        matches!(self.state, AcceptorState::LicensingExchange { .. })
+            && !self.is_auto_reconnect_attempt()
+            && self.received_credentials.is_some()
+            && !self.credentials_handled
+    }
+
+    pub(crate) fn mark_credentials_handled(&mut self) {
+        self.credentials_handled = true;
+    }
+
+    fn credentials_for_result(&mut self) -> Option<Credentials> {
+        // An auto-reconnect attempt leaves its credentials to the server, which checks them only if the cookie fails.
+        // They stay readable through `received_credentials` until the server takes them.
+        let received = if self.is_auto_reconnect_attempt() {
+            self.received_credentials.clone()
+        } else {
+            self.received_credentials.take()
+        };
+        received
+            .filter(|received| received.origin == CredentialOrigin::ClientInfo)
+            .map(|received| received.credentials)
+    }
+
+    /// Encodes a Set Error Info PDU for a user authorization failure ([MS-RDPBCGR] section 2.2.5.1.1).
+    ///
+    /// Returns zero without writing if the client did not advertise error-info support.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    pub fn encode_access_denied(&self, output: &mut WriteBuf) -> ConnectorResult<usize> {
+        if !self
+            .early_capability_flags
+            .contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU)
+        {
+            debug!("Omitting access-denied PDU because the client did not advertise error-info support");
+            return Ok(0);
+        }
+
+        let info = wrap_share_data(
+            rdp::headers::ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(ErrorInfo::ProtocolIndependentCode(
+                ProtocolIndependentCode::ServerInsufficientPrivileges,
+            ))),
+            0,
+        );
+        debug!(message = ?info, "Send");
+        util::encode_send_data_indication(self.user_channel_id, self.io_channel_id, &info, output)
+    }
+
+    /// Stores CredSSP/NLA credentials for the same validation and binding path as TLS ClientInfo credentials.
+    pub(crate) fn set_received_credssp_credentials(&mut self, identity: AuthIdentity) {
+        let (username, domain) = match identity.username.parts() {
+            UsernameParts::UserPrincipalName(parts) => (parts.upn().to_owned(), None),
+            UsernameParts::DownLevelLogonName(parts) => (
+                parts.account_name().to_owned(),
+                parts.netbios_domain().map(str::to_owned),
+            ),
+        };
+        self.received_credentials = Some(ReceivedCredentials {
+            credentials: Credentials {
+                username,
+                password: identity.password.as_ref().clone(),
+                domain,
+            },
+            origin: CredentialOrigin::CredSspDelegated,
+        });
+        self.credentials_handled = false;
+    }
+
     /// # Panics
     ///
     /// Panics if state is not [AcceptorState::Credssp].
@@ -681,6 +1282,32 @@ impl Acceptor {
             .expect("transition to next state");
         debug_assert!(!self.should_perform_credssp());
         assert_eq!(res, Written::Nothing);
+    }
+
+    /// (macrdp divergence 7) The window for Optional Connect-Time Auto-Detection
+    /// ([MS-RDPBCGR] 1.3.8): the Client Info PDU has been received and licensing
+    /// has not started yet. `Some` only when the client advertised
+    /// `SUPPORT_NET_CHAR_AUTODETECT` in its early capability flags and joined the
+    /// MCS message channel the auto-detect PDUs travel on, and never during a
+    /// deactivation-reactivation, which does not repeat this phase.
+    ///
+    /// A client in this phase reads the message channel until the first licensing
+    /// PDU arrives on the I/O channel, so the server may exchange auto-detect PDUs
+    /// with it before stepping the acceptor on.
+    pub fn connect_time_autodetect_window(&self) -> Option<ConnectTimeAutoDetectWindow> {
+        if self.reactivation || !matches!(self.state, AcceptorState::LicensingExchange { .. }) {
+            return None;
+        }
+        if !self
+            .early_capability_flags
+            .contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT)
+        {
+            return None;
+        }
+        Some(ConnectTimeAutoDetectWindow {
+            message_channel_id: self.message_channel_id?,
+            user_channel_id: self.user_channel_id,
+        })
     }
 
     pub fn get_result(&mut self) -> Option<AcceptorResult> {
@@ -696,22 +1323,34 @@ impl Acceptor {
                 user_channel_id: self.user_channel_id,
                 io_channel_id: self.io_channel_id,
                 message_channel_id: self.message_channel_id,
-                keyboard_layout: self.keyboard_layout,
-                keyboard_type: self.keyboard_type,
-                ime_file_name: self.ime_file_name.clone(),
-                desktop_scale_factor: self.desktop_scale_factor,
-                device_scale_factor: self.device_scale_factor,
                 client_name: self.client_name.clone(),
                 client_version: self.client_version,
                 client_build: self.client_build,
+                keyboard_layout: self.keyboard_layout,
+                keyboard_type: self.keyboard_type,
+                keyboard_subtype: self.keyboard_subtype,
+                keyboard_functional_keys_count: self.keyboard_functional_keys_count,
+                ime_file_name: self.ime_file_name.clone(),
+                performance_flags: self.performance_flags,
+                timezone_info: self.timezone_info.clone(),
+                desktop_scale_factor: self.desktop_scale_factor,
+                device_scale_factor: self.device_scale_factor,
                 multitransport_flags: self
                     .multitransport_flags
                     .unwrap_or_else(gcc::MultiTransportFlags::empty),
                 multitransport_response_success: self.received_multitransport_response,
                 client_early_capability_flags: self.early_capability_flags,
+                client_monitors: self.client_monitors.clone(),
+                monitor_layout: self.monitor_layout.clone(),
                 reactivation: self.reactivation,
-                credentials: self.received_credentials.take(),
+                credentials: self.credentials_for_result(),
                 auto_reconnect: self.received_auto_reconnect.take(),
+                routing_token: self.routing_token.clone(),
+                client_cluster_data: self.client_cluster_data.clone(),
+                password_cookie: self.password_cookie.clone(),
+                client_info_flags: self.client_info_flags.unwrap_or_else(ClientInfoFlags::empty),
+                alternate_shell: self.alternate_shell.clone(),
+                work_dir: self.work_dir.clone(),
             }),
             previous_state => {
                 self.state = previous_state;
@@ -876,6 +1515,7 @@ impl Sequence for Acceptor {
             AcceptorState::MultitransportBootstrapping { .. } => None,
             AcceptorState::CapabilitiesSendServer { .. } => None,
             AcceptorState::MonitorLayoutSend { .. } => None,
+            AcceptorState::CapabilitiesWaitConfirm { .. } if self.reactivation => Some(&pdu::RDP_HINT),
             AcceptorState::CapabilitiesWaitConfirm { .. } => Some(&pdu::X224_HINT),
             AcceptorState::ConnectionFinalization { finalization, .. } => finalization.next_pdu_hint(),
             AcceptorState::Accepted { .. } => None,
@@ -901,6 +1541,11 @@ impl Sequence for Acceptor {
                     .map(|p| p.0)?;
 
                 debug!(message = ?connection_request, "Received");
+
+                self.routing_token = match &connection_request.nego_data {
+                    Some(nego::NegoRequestData::RoutingToken(token)) => Some(token.0.clone()),
+                    _ => None,
+                };
 
                 (
                     Written::Nothing,
@@ -947,10 +1592,11 @@ impl Sequence for Acceptor {
                         requested_protocol,
                     ));
                 };
-                let connection_confirm = nego::ConnectionConfirm::Response {
-                    flags: nego::ResponseFlags::EXTENDED_CLIENT_DATA_SUPPORTED,
-                    protocol,
-                };
+                let mut flags = nego::ResponseFlags::EXTENDED_CLIENT_DATA_SUPPORTED;
+                if self.offer_graphics_pipeline {
+                    flags |= nego::ResponseFlags::DYNVC_GFX_PROTOCOL_SUPPORTED;
+                }
+                let connection_confirm = nego::ConnectionConfirm::Response { flags, protocol };
 
                 debug!(message = ?connection_confirm, "Send");
 
@@ -1012,17 +1658,20 @@ impl Sequence for Acceptor {
                 let early_capability = gcc_blocks.core.optional_data.early_capability_flags;
                 self.early_capability_flags = early_capability.unwrap_or(gcc::ClientEarlyCapabilityFlags::empty());
                 let client_wants_message_channel = gcc_blocks.message_channel.is_some();
+                self.client_monitors = gcc_blocks.monitor.map_or_else(Vec::new, |data| data.monitors);
+                self.client_cluster_data.clone_from(&gcc_blocks.cluster);
+                self.client_name.clone_from(&gcc_blocks.core.client_name);
+                self.client_version = gcc_blocks.core.version;
+                self.client_build = gcc_blocks.core.client_build;
                 self.keyboard_layout = gcc_blocks.core.keyboard_layout;
                 self.keyboard_type = gcc_blocks.core.keyboard_type;
+                self.keyboard_subtype = gcc_blocks.core.keyboard_subtype;
+                self.keyboard_functional_keys_count = gcc_blocks.core.keyboard_functional_keys_count;
                 self.ime_file_name.clone_from(&gcc_blocks.core.ime_file_name);
                 (self.desktop_scale_factor, self.device_scale_factor) = validate_scale_factors(
                     gcc_blocks.core.optional_data.desktop_scale_factor,
                     gcc_blocks.core.optional_data.device_scale_factor,
                 );
-                // (macrdp divergence 4) Client-fingerprint identity.
-                self.client_name.clone_from(&gcc_blocks.core.client_name);
-                self.client_version = gcc_blocks.core.version.0;
-                self.client_build = gcc_blocks.core.client_build;
                 self.multitransport_flags = gcc_blocks.multi_transport_channel.as_ref().map(|m| m.flags);
 
                 // Adopt the client's requested desktop size (from its Client
@@ -1032,7 +1681,18 @@ impl Sequence for Acceptor {
                 // maximum first, so an untrusted client can't drive the
                 // framebuffer/encoder allocation past that ceiling. See
                 // `set_honor_client_desktop_size`.
-                if let Some(max) = self.honor_client_desktop_size {
+                // (macrdp) A usable multi-monitor layout replaces the single
+                // requested size below.
+                self.monitor_layout = None;
+                if let (true, Some(max)) = (self.honor_client_monitor_layout, self.honor_client_desktop_size) {
+                    if let Some((desktop, monitors)) = adopt_monitor_layout(&self.client_monitors, max) {
+                        debug!(?desktop, count = monitors.len(), "Adopting the client's monitor layout");
+                        self.desktop_size = desktop;
+                        set_bitmap_desktop_size(&mut self.server_capabilities, desktop);
+                        self.monitor_layout = Some(monitors);
+                    }
+                }
+                if let (None, Some(max)) = (&self.monitor_layout, self.honor_client_desktop_size) {
                     let requested_width = gcc_blocks.core.desktop_width;
                     let requested_height = gcc_blocks.core.desktop_height;
                     let clamped_width = requested_width.min(max.width);
@@ -1212,6 +1872,16 @@ impl Sequence for Acceptor {
                 let data = data.0;
                 let client_info: rdp::ClientInfoPdu =
                     decode(data.user_data.as_ref()).map_err(ConnectorError::decode)?;
+                self.client_info_flags = Some(client_info.client_info.flags);
+                self.alternate_shell = client_info.client_info.alternate_shell;
+                self.work_dir = client_info.client_info.work_dir;
+                self.performance_flags = client_info
+                    .client_info
+                    .extra_info
+                    .optional_data
+                    .performance_flags()
+                    .unwrap_or_else(PerformanceFlags::empty);
+                self.timezone_info = client_info.client_info.extra_info.optional_data.timezone().cloned();
 
                 let auto_reconnect = client_info
                     .client_info
@@ -1224,28 +1894,26 @@ impl Sequence for Acceptor {
                     "Received Client Info PDU"
                 );
                 self.received_auto_reconnect = auto_reconnect;
+                self.password_cookie
+                    .clone_from(&client_info.client_info.password_cookie);
 
                 if !protocol.intersects(SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX) {
                     let creds = client_info.client_info.credentials;
 
-                    if let Some(expected) = &self.creds {
-                        if expected != &creds {
-                            // FIXME: How authorization should be denied with standard RDP security?
-                            // Since standard RDP security is not a priority, we just send a ServerDeniedConnection ServerSetErrorInfo PDU.
-                            let info = ServerSetErrorInfoPdu(ErrorInfo::ProtocolIndependentCode(
-                                ProtocolIndependentCode::ServerDeniedConnection,
-                            ));
-
-                            debug!(message = ?info, "Send");
-
-                            util::encode_send_data_indication(self.user_channel_id, self.io_channel_id, &info, output)?;
-
-                            return Err(ConnectorError::general("invalid credentials"));
-                        }
+                    if !self.allow_unverified_credentials
+                        && let Some(accepted) = &self.creds
+                        && !accepted.iter().any(|expected| credentials_match(expected, &creds))
+                    {
+                        self.encode_access_denied(output)?;
+                        return Err(ConnectorError::general("invalid credentials"));
                     }
 
                     // Store credentials for later retrieval via AcceptorResult.
-                    self.received_credentials = Some(creds);
+                    self.received_credentials = Some(ReceivedCredentials {
+                        credentials: creds,
+                        origin: CredentialOrigin::ClientInfo,
+                    });
+                    self.credentials_handled = false;
                 }
 
                 (
@@ -1297,7 +1965,7 @@ impl Sequence for Acceptor {
                     channels,
                 };
 
-                // (macrdp divergence 5) Gate on the transport actually requested.
+                // Gate on the transport actually requested.
                 let requested_protocol = self.requested_multitransport_protocol;
                 let transport_flag = match requested_protocol {
                     rdp::multitransport::RequestedProtocol::UdpFecR => {
@@ -1364,8 +2032,18 @@ impl Sequence for Acceptor {
                     pdu_source: self.io_channel_id,
                     share_control_pdu: ShareControlPdu::ServerDemandActive(rdp::capability_sets::ServerDemandActive {
                         pdu: rdp::capability_sets::DemandActive {
-                            source_descriptor: "".into(),
-                            capability_sets: self.server_capabilities.clone(),
+                            source_descriptor: "RDP".into(),
+                            capability_sets: self
+                                .server_capabilities
+                                .iter()
+                                .filter(|capability| {
+                                    !matches!(capability, CapabilitySet::Rail(_) | CapabilitySet::WindowList(_))
+                                        || self
+                                            .client_info_flags
+                                            .is_some_and(|flags| flags.contains(ClientInfoFlags::RAIL))
+                                })
+                                .cloned()
+                                .collect(),
                         },
                     }),
                 };
@@ -1390,20 +2068,29 @@ impl Sequence for Acceptor {
             }
 
             AcceptorState::MonitorLayoutSend { channels } => {
+                // (macrdp) The adopted layout, unless the desktop has since been
+                // resized away from its bounding box.
+                let monitors = match &self.monitor_layout {
+                    Some(layout) if monitor_bounds(layout).map(|(_, size)| size) == Some(self.desktop_size) => {
+                        layout.clone()
+                    }
+                    _ => vec![gcc::Monitor {
+                        left: 0,
+                        top: 0,
+                        right: i32::from(self.desktop_size.width) - 1,
+                        bottom: i32::from(self.desktop_size.height) - 1,
+                        flags: gcc::MonitorFlags::PRIMARY,
+                    }],
+                };
                 let monitor_layout =
                     rdp::headers::ShareDataPdu::MonitorLayout(rdp::finalization_messages::MonitorLayoutPdu {
-                        monitors: vec![gcc::Monitor {
-                            left: 0,
-                            top: 0,
-                            right: i32::from(self.desktop_size.width) - 1,
-                            bottom: i32::from(self.desktop_size.height) - 1,
-                            flags: gcc::MonitorFlags::PRIMARY,
-                        }],
+                        monitors,
                     });
 
                 debug!(message = ?monitor_layout, "Send");
 
-                let share_data = wrap_share_data(monitor_layout, self.io_channel_id);
+                // MS-RDPBCGR 2.2.12.1: the pduSource field of the Monitor Layout PDU MUST be zero.
+                let share_data = wrap_share_data(monitor_layout, 0);
 
                 let written =
                     util::encode_send_data_indication(self.user_channel_id, self.io_channel_id, &share_data, output)?;
@@ -1415,6 +2102,16 @@ impl Sequence for Acceptor {
             }
 
             AcceptorState::CapabilitiesWaitConfirm { ref channels } => {
+                if self.reactivation
+                    && input.first().is_some_and(|header| {
+                        matches!(pdu::Action::from_fp_output_header(*header), Ok(pdu::Action::FastPath))
+                    })
+                {
+                    self.pending_input_events.push(input)?;
+                    self.state = prev_state;
+                    return Ok(Written::Nothing);
+                }
+
                 let message = decode::<X224<mcs::McsMessage<'_>>>(input)
                     .map_err(ConnectorError::decode)
                     .map(|p| p.0);
@@ -1432,6 +2129,12 @@ impl Sequence for Acceptor {
                 };
                 match message {
                     mcs::McsMessage::SendDataRequest(data) => {
+                        if self.reactivation && self.static_channels.get_by_channel_id(data.channel_id).is_some() {
+                            self.pending_input_events.push(input)?;
+                            self.state = prev_state;
+                            return Ok(Written::Nothing);
+                        }
+
                         // An Initiate Multitransport Response can legitimately land
                         // here: it travels on the message channel, and the client
                         // sends it (when it sends one at all) while resolving its
@@ -1466,6 +2169,21 @@ impl Sequence for Acceptor {
                             }
                         };
 
+                        if self.reactivation
+                            && data.channel_id == self.io_channel_id
+                            && matches!(
+                                &capabilities_confirm.share_control_pdu,
+                                ShareControlPdu::Data(rdp::headers::ShareDataHeader {
+                                    share_data_pdu: rdp::headers::ShareDataPdu::Input(_),
+                                    ..
+                                })
+                            )
+                        {
+                            self.pending_input_events.push(input)?;
+                            self.state = prev_state;
+                            return Ok(Written::Nothing);
+                        }
+
                         debug!(message = ?capabilities_confirm, "Received");
 
                         let ShareControlPdu::ClientConfirmActive(confirm) = capabilities_confirm.share_control_pdu
@@ -1473,11 +2191,39 @@ impl Sequence for Acceptor {
                             return Err(ConnectorError::general("expected client confirm active"));
                         };
 
+                        if self
+                            .client_info_flags
+                            .is_some_and(|flags| flags.contains(ClientInfoFlags::RAIL))
+                            && self.server_capabilities.iter().any(|capability| {
+                                matches!(capability, CapabilitySet::Rail(rail)
+                                    if rail.support_level.contains(RailSupportLevel::SUPPORTED))
+                            })
+                        {
+                            let server = RemoteAppCapabilities::from_capabilities(&self.server_capabilities)
+                                .ok_or_else(|| general_err!("server RemoteApp capabilities are incomplete"))?;
+                            let mut client = RemoteAppCapabilities::from_capabilities(&confirm.pdu.capability_sets)
+                                .ok_or_else(|| general_err!("client did not confirm RemoteApp capabilities"))?;
+                            if !(client.window_list.num_icon_caches <= server.window_list.num_icon_caches
+                                && client.window_list.num_icon_cache_entries
+                                    <= server.window_list.num_icon_cache_entries)
+                            {
+                                warn!(
+                                    client_caches = client.window_list.num_icon_caches,
+                                    client_entries = client.window_list.num_icon_cache_entries,
+                                    "Client exceeded RemoteApp icon-cache limits, disabling caching"
+                                );
+                                client.window_list.num_icon_caches = 0;
+                                client.window_list.num_icon_cache_entries = 0;
+                            }
+                            self.remote_app_capabilities = Some(client);
+                        }
+
                         (
                             Written::Nothing,
                             AcceptorState::ConnectionFinalization {
                                 channels: channels.clone(),
-                                finalization: FinalizationSequence::new(self.user_channel_id, self.io_channel_id),
+                                finalization: FinalizationSequence::new(self.user_channel_id, self.io_channel_id)
+                                    .with_input_events(mem::take(&mut self.pending_input_events)),
                                 client_capabilities: confirm.pdu.capability_sets,
                             },
                         )
@@ -1544,7 +2290,18 @@ impl Sequence for Acceptor {
                 }
             }
 
-            _ => unreachable!(),
+            AcceptorState::Consumed => {
+                return Err(general_err!(
+                    "acceptor state consumed by a failed step or by taking the result"
+                ));
+            }
+
+            state @ AcceptorState::Accepted { .. } => {
+                // The accepted state is put back so that `get_result` still returns the result after a stray step;
+                // leaving it consumed would lose a connection the server already accepted.
+                self.state = state;
+                return Err(general_err!("connection already accepted"));
+            }
         };
 
         self.state = next_state;
@@ -1667,5 +2424,195 @@ mod late_frame_ack_tests {
                 .step(&unrelated, None, &mut WriteBuf::new())
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // (macrdp) Multi-monitor layout adoption.
+    fn mon(left: i32, top: i32, width: i32, height: i32, primary: bool) -> gcc::Monitor {
+        gcc::Monitor {
+            left,
+            top,
+            right: left + width - 1,
+            bottom: top + height - 1,
+            flags: if primary {
+                gcc::MonitorFlags::PRIMARY
+            } else {
+                gcc::MonitorFlags::empty()
+            },
+        }
+    }
+
+    const MAX: DesktopSize = DesktopSize {
+        width: 4096,
+        height: 2304,
+    };
+
+    #[test]
+    fn a_side_by_side_layout_is_adopted_with_its_bounding_box() {
+        let layout = [mon(0, 0, 3440, 1440, true), mon(3440, 0, 1920, 1080, false)];
+        let (desktop, monitors) = adopt_monitor_layout(&layout, MAX).expect("adopted");
+        assert_eq!(
+            desktop,
+            DesktopSize {
+                width: 5360,
+                height: 1440
+            }
+        );
+        assert_eq!(monitors, layout.to_vec());
+    }
+
+    #[test]
+    fn a_monitor_left_of_the_primary_keeps_its_negative_coordinates() {
+        let layout = [mon(0, 0, 1920, 1080, true), mon(-2560, -360, 2560, 1440, false)];
+        let (desktop, monitors) = adopt_monitor_layout(&layout, MAX).expect("adopted");
+        assert_eq!(
+            desktop,
+            DesktopSize {
+                width: 4480,
+                height: 1440
+            }
+        );
+        assert_eq!(monitors, layout.to_vec());
+        assert_eq!(
+            monitor_bounds(&layout),
+            Some((
+                (-2560, -360),
+                DesktopSize {
+                    width: 4480,
+                    height: 1440
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn a_reactivation_keeps_a_new_layout_only_when_it_can_be_served() {
+        let layout = [mon(0, 0, 1920, 1080, true), mon(1920, 0, 1280, 720, false)];
+        assert_eq!(
+            reactivation_monitor_layout(Some(&layout), true, Some(MAX)),
+            Some(layout.to_vec())
+        );
+        // A single-monitor session, the options off, a layout that fails the checks.
+        assert_eq!(reactivation_monitor_layout(None, true, Some(MAX)), None);
+        assert_eq!(reactivation_monitor_layout(Some(&layout), false, Some(MAX)), None);
+        assert_eq!(reactivation_monitor_layout(Some(&layout), true, None), None);
+        let overlapping = [mon(0, 0, 1920, 1080, true), mon(1000, 0, 1280, 720, false)];
+        assert_eq!(reactivation_monitor_layout(Some(&overlapping), true, Some(MAX)), None);
+    }
+
+    #[test]
+    fn layouts_that_cannot_be_served_keep_one_monitor() {
+        let side = mon(1920, 0, 1920, 1080, false);
+        // One monitor: today's behaviour.
+        assert_eq!(adopt_monitor_layout(&[mon(0, 0, 1920, 1080, true)], MAX), None);
+        // No primary, two primaries, a primary away from (0,0).
+        assert_eq!(adopt_monitor_layout(&[mon(0, 0, 1920, 1080, false), side], MAX), None);
+        assert_eq!(
+            adopt_monitor_layout(&[mon(0, 0, 1920, 1080, true), mon(1920, 0, 1920, 1080, true)], MAX),
+            None
+        );
+        assert_eq!(
+            adopt_monitor_layout(&[mon(10, 0, 1920, 1080, true), mon(1930, 0, 1920, 1080, false)], MAX),
+            None
+        );
+        // A monitor over the operator maximum, or under 200 pixels.
+        assert_eq!(
+            adopt_monitor_layout(&[mon(0, 0, 1920, 1080, true), mon(1920, 0, 5120, 1440, false)], MAX),
+            None
+        );
+        assert_eq!(
+            adopt_monitor_layout(&[mon(0, 0, 1920, 1080, true), mon(1920, 0, 150, 1080, false)], MAX),
+            None
+        );
+        // Overlapping monitors.
+        assert_eq!(
+            adopt_monitor_layout(&[mon(0, 0, 1920, 1080, true), mon(1000, 0, 1920, 1080, false)], MAX),
+            None
+        );
+        // A bounding box past 8192 pixels.
+        let wide: Vec<_> = (0..3).map(|i| mon(i * 3840, 0, 3840, 2160, i == 0)).collect();
+        assert_eq!(adopt_monitor_layout(&wide, MAX), None);
+        // More than 16 monitors.
+        let many: Vec<_> = (0..17).map(|i| mon(i * 400, 0, 400, 300, i == 0)).collect();
+        assert_eq!(adopt_monitor_layout(&many, MAX), None);
+        // Inverted rectangles.
+        let inverted = gcc::Monitor {
+            left: 1920,
+            top: 0,
+            right: 0,
+            bottom: 1079,
+            flags: gcc::MonitorFlags::empty(),
+        };
+        assert_eq!(
+            adopt_monitor_layout(&[mon(0, 0, 1920, 1080, true), inverted], MAX),
+            None
+        );
+    }
+
+    fn credentials(username: &str) -> Credentials {
+        Credentials {
+            username: username.to_owned(),
+            password: "secret".to_owned(),
+            domain: None,
+        }
+    }
+
+    #[test]
+    fn acceptor_result_exposes_only_client_info_credentials() {
+        let mut acceptor = Acceptor::new(
+            SecurityProtocol::SSL,
+            DesktopSize {
+                width: 1024,
+                height: 768,
+            },
+            Vec::new(),
+            None,
+        );
+
+        acceptor.received_credentials = Some(ReceivedCredentials {
+            credentials: credentials("nla-user"),
+            origin: CredentialOrigin::CredSspDelegated,
+        });
+        assert!(acceptor.credentials_for_result().is_none());
+
+        acceptor.received_credentials = Some(ReceivedCredentials {
+            credentials: credentials("tls-user"),
+            origin: CredentialOrigin::ClientInfo,
+        });
+        assert_eq!(
+            acceptor
+                .credentials_for_result()
+                .expect("ClientInfo credentials should remain available")
+                .username,
+            "tls-user"
+        );
+    }
+
+    #[test]
+    fn auto_reconnect_defers_client_info_credentials() {
+        let mut acceptor = Acceptor::new(
+            SecurityProtocol::SSL,
+            DesktopSize {
+                width: 1024,
+                height: 768,
+            },
+            Vec::new(),
+            None,
+        );
+        acceptor.received_credentials = Some(ReceivedCredentials {
+            credentials: credentials("reconnect-user"),
+            origin: CredentialOrigin::ClientInfo,
+        });
+        acceptor.received_auto_reconnect = Some(ClientAutoReconnect {
+            logon_id: 7,
+            security_verifier: [0x5A; 16],
+        });
+
+        assert!(acceptor.is_auto_reconnect_attempt());
+        assert!(!acceptor.credentials_need_handling());
     }
 }

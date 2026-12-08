@@ -2,6 +2,7 @@
 //! last lease waits for serialized physical restoration before destroying it.
 use crate::{
     display_transition::Coordinator,
+    multi_monitor::{ActiveMonitors, ExtraDisplays},
     virtual_display::{PrimaryOverride, VirtualDisplay},
 };
 use anyhow::{Context, Result};
@@ -92,16 +93,55 @@ impl Lifecycle {
         self.users == 0 && self.generation == generation
     }
 }
-#[derive(Clone, Copy)]
 pub struct Options {
     pub width: u32,
     pub height: u32,
     pub hidpi: bool,
     pub scale: u32,
+    /// Cache file and operator cap for client-sized sessions only.
+    pub last_size: Option<(std::path::PathBuf, (u16, u16))>,
 }
+
+impl Options {
+    /// The display is released between sessions. Re-read the most recent
+    /// successful mode at each creation, after authentication, on the
+    /// coordinator's blocking thread.
+    fn create_with<T>(&self, mut create: impl FnMut(u32, u32) -> Result<T>) -> Result<T> {
+        if let Some((path, cap)) = &self.last_size {
+            if let Some((w, h)) = crate::last_size::load(path, *cap) {
+                let size = (u32::from(w), u32::from(h));
+                if size != (self.width, self.height) {
+                    match create(size.0, size.1) {
+                        Ok(display) => return Ok(display),
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %format!("{error:#}"), width = w, height = h,
+                                configured_width = self.width, configured_height = self.height,
+                                "creating the remembered display mode failed; retrying the configured size"
+                            );
+                            // Avoid deleting a newer mode saved while the
+                            // WindowServer was processing the failed request.
+                            if crate::last_size::load(path, *cap) == Some((w, h)) {
+                                let _ = std::fs::remove_file(path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        create(self.width, self.height)
+    }
+}
+
 pub type SharedDisplay = Arc<Mutex<ManagedDisplay>>;
 pub type WeakDisplay = std::sync::Weak<Mutex<ManagedDisplay>>;
+struct SessionMonitors {
+    extras: std::sync::Weak<Mutex<ExtraDisplays>>,
+    input: ActiveMonitors,
+}
+
 pub struct ManagedDisplay {
+    monitors: Option<SessionMonitors>,
     active: Option<VirtualDisplay>,
     lifecycle: Lifecycle,
     recreate_unlisted: bool,
@@ -119,6 +159,7 @@ impl ManagedDisplay {
     ) -> SharedDisplay {
         Arc::new(Mutex::new(Self {
             active: None,
+            monitors: None,
             lifecycle: Lifecycle::default(),
             recreate_unlisted: false,
             options,
@@ -127,6 +168,48 @@ impl ManagedDisplay {
             primary,
         }))
     }
+    /// Register before setup so a failed capture also releases partial layouts.
+    pub fn attach_monitors(&mut self, extras: &Arc<Mutex<ExtraDisplays>>, input: &ActiveMonitors) {
+        self.monitors = Some(SessionMonitors {
+            extras: Arc::downgrade(extras),
+            input: input.clone(),
+        });
+    }
+
+    fn release_monitors(&mut self) {
+        // Lock order matches capture setup: managed display, then extras.
+        // The input map lock is released before any display is destroyed.
+        if let Some(monitors) = self.monitors.take() {
+            *monitors.input.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if let Some(extras) = monitors.extras.upgrade() {
+                extras
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .release_all();
+            }
+        }
+    }
+
+    /// Err means the overlay still owns the display. Extract the surface
+    /// under the mutex, then finish on the coordinator without that mutex.
+    fn release_if_idle(&mut self, generation: u64) -> Result<Option<VirtualDisplay>, ()> {
+        if !self.lifecycle.may_release(generation) {
+            return Ok(None);
+        }
+        if !(self.idle_safe)() {
+            return Err(());
+        }
+        self.release_monitors();
+        if let Some(primary) = &self.primary {
+            drop(primary.lock().unwrap().take());
+        }
+        if self.active.is_some() {
+            crate::switcher_hud::hide();
+            *IDS.lock().unwrap() = ActiveDisplayIds::default();
+        }
+        Ok(self.active.take())
+    }
+
     pub fn scale_if_active(&self) -> Option<u32> {
         self.active
             .as_ref()
@@ -188,6 +271,7 @@ impl ManagedDisplay {
                     let force = s.recreate_unlisted && can_replace;
                     if force || !s.active.as_mut().unwrap().refresh_online()? {
                         anyhow::ensure!(can_replace, "virtual display unavailable while capture or physical restoration still owns it");
+                        s.release_monitors();
                         if let Some(primary) = &s.primary {
                             drop(primary.lock().unwrap().take());
                         }
@@ -210,8 +294,8 @@ impl ManagedDisplay {
                     }
                     publish(s.active.as_ref().unwrap().display_id());
                 } else {
-                    let o = s.options;
-                    let vd = VirtualDisplay::new(o.width, o.height, 60, o.hidpi, o.scale)
+                    let o = &s.options;
+                    let vd = o.create_with(|w, h| VirtualDisplay::new(w, h, 60, o.hidpi, o.scale))
                         .context("creating session virtual display")?;
                     if let Some(primary) = &s.primary {
                         *primary.lock().unwrap() = PrimaryOverride::install(vd.display_id())?;
@@ -274,6 +358,10 @@ impl Drop for Lease {
         let Some((generation, deadline)) = pending else {
             return;
         };
+        // Bridge the reactivation grace and the interval between the overlay
+        // watcher dropping its assertion and the last surface being removed.
+        #[cfg(target_os = "macos")]
+        let power = crate::display_power::DisplaySleepAssertion::during_virtual_transition();
         let shared = self.shared.clone();
         let coordinator = shared.lock().unwrap().coordinator.clone();
         let Some(runtime) = self
@@ -284,38 +372,48 @@ impl Drop for Lease {
             return;
         };
         runtime.spawn(async move {
+            #[cfg(target_os = "macos")]
+            let mut power = power;
             // Resize/reactivation briefly drops capture; preserve the display
             // through the latest capture's grace, regardless of which lease
             // happened to be released last. A completed lock adds no extra grace.
             tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+            let mut first_check = true;
             loop {
                 let state = shared.clone();
                 let result = coordinator
                     .run(move |_| {
-                        let mut s = state.lock().unwrap();
-                        if !s.lifecycle.may_release(generation) {
-                            return true;
+                        let retire = state.lock().unwrap().release_if_idle(generation);
+                        match retire {
+                            Err(()) => {
+                                // A display already asleep before we acquired the
+                                // assertion is online but inactive. Without a wake
+                                // the idle gate would wait for local input forever.
+                                if first_check && crate::virtual_display::any_display_asleep() {
+                                    crate::virtual_display::wake_display();
+                                }
+                                false
+                            }
+                            Ok(None) => true,
+                            Ok(Some(display)) => {
+                                let restored = display.finish();
+                                tracing::info!(
+                                    restored,
+                                    "virtual displays released after last capture"
+                                );
+                                true
+                            }
                         }
-                        // Same coordinator as overlay install/restore: a guard may
-                        // not be absent merely because its install is still running.
-                        if !(s.idle_safe)() {
-                            return false;
-                        }
-                        if let Some(primary) = &s.primary {
-                            drop(primary.lock().unwrap().take());
-                        }
-                        crate::switcher_hud::hide();
-                        *IDS.lock().unwrap() = ActiveDisplayIds::default();
-                        drop(s.active.take());
-                        tracing::info!(
-                            "virtual display released after last capture and physical restoration"
-                        );
-                        true
                     })
                     .await;
                 if !matches!(result, Ok(Some(false))) {
                     break;
                 }
+                first_check = false;
+                // A failed lock may retain the overlay indefinitely. Never
+                // keep a power assertion alive for that retry loop.
+                #[cfg(target_os = "macos")]
+                drop(power.take());
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         });
@@ -383,6 +481,51 @@ mod tests {
         assert!(!ids.ready);
     }
     #[test]
+    fn remembered_mode_is_reloaded_and_falls_back_only_on_creation_failure() {
+        let dir = std::env::temp_dir().join(format!("macrdp-mode-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = crate::last_size::path_in(&dir);
+        let options = Options {
+            width: 1920,
+            height: 1080,
+            hidpi: true,
+            scale: 2,
+            last_size: Some((path.clone(), (4096, 2304))),
+        };
+        let configured = (1920, 1080);
+        crate::last_size::save(&path, 3024, 1898);
+        assert_eq!(
+            options.create_with(|w, h| Ok((w, h))).unwrap(),
+            (3024, 1898)
+        );
+        crate::last_size::save(&path, 2048, 1536);
+        let mut tried = vec![];
+        let created = options
+            .create_with(|w, h| {
+                tried.push((w, h));
+                anyhow::ensure!((w, h) == configured, "mode rejected");
+                Ok((w, h))
+            })
+            .unwrap();
+        assert_eq!(tried, [(2048, 1536), configured]);
+        assert_eq!(created, configured);
+        assert!(!path.exists());
+        for (w, h) in [(1920, 1080), (5120, 1440)] {
+            crate::last_size::save(&path, w, h);
+            let mut calls = 0;
+            let result: Result<()> = options.create_with(|width, height| {
+                calls += 1;
+                assert_eq!((width, height), configured);
+                anyhow::bail!("configured mode rejected")
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, 1);
+            assert!(path.exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn startup_configuration_does_not_create_a_display() {
         let shared = ManagedDisplay::new(
             Options {
@@ -390,6 +533,7 @@ mod tests {
                 height: 2160,
                 hidpi: true,
                 scale: 2,
+                last_size: None,
             },
             Coordinator::default(),
             || true,
@@ -400,6 +544,55 @@ mod tests {
         assert_eq!(s.scale_if_active(), None);
         assert_eq!(s.lifecycle.users, 0);
     }
+    #[test]
+    fn extra_monitors_follow_the_last_lease_and_wait_for_physical_restoration() {
+        use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let safe = Arc::new(AtomicBool::new(false));
+        let restored = safe.clone();
+        let shared = ManagedDisplay::new(
+            Options {
+                width: 1920,
+                height: 1080,
+                hidpi: false,
+                scale: 1,
+                last_size: None,
+            },
+            Coordinator::default(),
+            move || restored.load(Ordering::SeqCst),
+            None,
+        );
+        let monitor = |left, flags| Monitor {
+            left,
+            top: 0,
+            right: left + 1919,
+            bottom: 1079,
+            flags,
+        };
+        let layout = crate::monitor_layout::Layout::from_client(&[
+            monitor(0, MonitorFlags::PRIMARY),
+            monitor(1920, MonitorFlags::empty()),
+        ])
+        .unwrap();
+        let input = Arc::new(Mutex::new(Some((layout, vec![101, 102]))));
+        let extras = Arc::new(Mutex::new(ExtraDisplays::default()));
+        let mut state = shared.lock().unwrap();
+        state.attach_monitors(&extras, &input);
+        assert_eq!(Arc::strong_count(&extras), 1);
+        state.lifecycle.enter();
+        let first = state.lifecycle.leave().unwrap();
+        assert!(state.release_if_idle(first).is_err());
+        assert!(input.lock().unwrap().is_some());
+        state.lifecycle.enter();
+        safe.store(true, Ordering::SeqCst);
+        assert!(matches!(state.release_if_idle(first), Ok(None)));
+        assert!(input.lock().unwrap().is_some());
+        let latest = state.lifecycle.leave().unwrap();
+        assert!(matches!(state.release_if_idle(latest), Ok(None)));
+        assert!(input.lock().unwrap().is_none());
+        assert!(state.monitors.is_none());
+    }
+
     #[test]
     fn reconnect_invalidates_old_cleanup_even_before_capture_enters_tracker() {
         let mut life = Lifecycle::default();

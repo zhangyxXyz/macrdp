@@ -19,6 +19,8 @@ mod auth_status;
 mod avc444;
 mod camera;
 mod capture;
+#[cfg(target_os = "macos")]
+mod capture_multi;
 mod clipboard;
 mod clipboard_image;
 mod clipboard_io;
@@ -30,6 +32,9 @@ mod conn_hooks;
 #[cfg(test)]
 mod conn_test;
 mod cursor;
+mod display_awake;
+#[cfg(target_os = "macos")]
+mod display_power;
 mod display_session;
 mod display_transition;
 #[cfg(target_os = "macos")]
@@ -44,11 +49,17 @@ mod h264_sps;
 mod health;
 mod input;
 mod keyboard_layout;
+mod last_size;
+mod local_socket;
 mod lock_activity;
 mod logging;
+mod main_display;
+mod monitor_layout;
+mod multi_monitor;
 mod multitransport;
 mod rdpdr;
 mod reaper;
+mod refine;
 #[cfg(target_os = "macos")]
 mod runloop_thread;
 mod session_lock;
@@ -56,6 +67,7 @@ mod shield;
 mod stats;
 mod switcher_hud;
 mod usb_redirect;
+mod version;
 mod videotoolbox;
 mod virtual_display;
 
@@ -69,6 +81,16 @@ mod virtual_display;
 pub(crate) static RESYNC_VIDEO: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 pub(crate) static RESYNC_AUDIO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Audio content-filter bindings so far (`audio.rs` bumps it each time it
+/// binds), and the request to bind again, set by `capture.rs` when a binding
+/// happened while a deferred display setup was running (fast connect): a
+/// stream bound before the display was re-moded or arranged can go on
+/// delivering only zeros (live on the mini 2026-11-30: no sound all session).
+pub(crate) static AUDIO_STREAM_BUILDS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static REBIND_AUDIO: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 use std::fs;
@@ -85,7 +107,7 @@ use ironrdp_pdu::rdp::capability_sets::{
     BitmapCodecs, Codec, CodecProperty, NsCodec, RemoteFxContainer,
 };
 use ironrdp_server::{Credentials, RdpServer};
-use rcgen::{generate_simple_self_signed, CertifiedKey};
+use rcgen::CertifiedKey;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
@@ -193,7 +215,11 @@ fn ensure_screen_recording_access() -> bool {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "macrdp", about = "Native RDP server for macOS")]
+#[command(
+    name = "macrdp",
+    about = "Native RDP server for macOS",
+    version = version::version()
+)]
 struct Args {
     /// Address to bind. Defaults to loopback only — pass `0.0.0.0:3390`
     /// explicitly to accept LAN connections. Port 3389 (the standard RDP
@@ -217,16 +243,16 @@ struct Args {
     /// instead of logical points — e.g. 3024×1964 instead of 1512×982 — so
     /// clients render crisp native pixels instead of upscaling a point-density
     /// frame. Off by default: it's ~4× the pixels (heavier on legacy/slow
-    /// links), and the win is biggest with --enable-h264 (compresses cleanly,
+    /// links), and the win is biggest with H.264 (compresses cleanly,
     /// the client downscales sharply). Ignored when --width/--height are set or
     /// with --virtual-display (already an explicit resolution). macOS-only.
     #[arg(long)]
     hidpi: bool,
 
-    /// Frame rate cap. Defaults to 15 for the legacy bitmap path, or 60 with
-    /// --enable-h264 (H.264 over mstsc holds a ~2-frame presentation buffer, so
-    /// 60fps keeps that buffer's wall-clock latency low enough that typing feels
-    /// immediate — at 30fps it lags ~2 keystrokes). Set explicitly to override.
+    /// Frame rate cap. Defaults to 60 with H.264 (H.264 over mstsc holds a
+    /// ~2-frame presentation buffer, so 60fps keeps that buffer's wall-clock
+    /// latency low enough that typing feels immediate — at 30fps it lags ~2
+    /// keystrokes), or 15 with --no-h264. Set explicitly to override.
     #[arg(long)]
     fps: Option<u32>,
 
@@ -238,6 +264,12 @@ struct Args {
     /// it for comfort. The hotspot stays accurate at any value.
     #[arg(long, default_value_t = 1.0)]
     cursor_scale: f64,
+
+    /// Send the Mac pointer position to the client when the pointer moves on
+    /// the Mac (a local mouse or trackpad, an app that warps it), not by the
+    /// client's input. Off by default: tested with mstsc only. macOS-only.
+    #[arg(long)]
+    enable_mac_pointer_moves: bool,
 
     /// Mac account the client authenticates as. Defaults to $USER. The
     /// password is validated against the local account via PAM (checkpw
@@ -319,8 +351,8 @@ struct Args {
     verbose: bool,
 
     /// Allow system sleep while macrdp is running. By default we keep the
-    /// Mac awake so idle sleep doesn't tear down the connection, while
-    /// display sleep and screen locking follow the normal macOS settings.
+    /// Mac awake and prevent idle display sleep during a Detach session
+    /// and its display restoration.
     #[arg(long)]
     allow_sleep: bool,
 
@@ -338,6 +370,18 @@ struct Args {
     /// future macOS releases.
     #[arg(long)]
     virtual_display: bool,
+
+    /// EXPERIMENTAL, IN PROGRESS: serve one remote monitor per client monitor
+    /// (mstsc "Use all my monitors"). The virtual display serves the client's
+    /// primary monitor and macrdp adds one virtual display per other monitor,
+    /// arranged like the client's. Requires --virtual-display; not yet with
+    /// --virtual-display-hidpi, the headless modes (--capture-primary,
+    /// --detach-primary, --shield-primary, --make-primary) or
+    /// --no-client-resolution. Each monitor gets its own capture and H.264
+    /// surface. Not yet: live layout changes, blank recovery. Config:
+    /// MULTI_MONITOR=1. See docs/multi-monitor-design.md.
+    #[arg(long)]
+    multi_monitor: bool,
 
     /// Make the virtual display a Retina-style HiDPI display: the session
     /// size (--width/--height, or the size the client requests) is its pixel
@@ -410,8 +454,8 @@ struct Args {
     shield_primary: bool,
 
     /// Make windows follow you between the local built-in screen and the
-    /// remote virtual display (opt-in; only meaningful with
-    /// --detach-primary/--capture-primary). By default the virtual display
+    /// remote virtual display (opt-in; needs --virtual-display, in plain mode
+    /// or a headless mode). By default the virtual display
     /// is process-lifetime, so on disconnect its windows stay stranded on
     /// the (now off-screen) virtual display — invisible on a laptop's
     /// built-in panel until you reconnect. With this flag, the last-client
@@ -421,6 +465,14 @@ struct Args {
     /// Reuses the same window-gather machinery as the Ctrl+Alt+G hotkey.
     #[arg(long)]
     restore_windows_on_disconnect: bool,
+
+    /// While a client is connected, make the session's primary display the
+    /// Mac's main display (Dock, menu bar, new windows), with the Mac's own
+    /// screen moved aside as a secondary display; give it back on the last
+    /// disconnect. Plain --virtual-display mode (multi-monitor included);
+    /// the headless modes already do this. Config: MAIN_DISPLAY_WHILE_CONNECTED.
+    #[arg(long)]
+    main_display_while_connected: bool,
 
     /// Lock the local macOS session when the last RDP client genuinely
     /// disconnects (opt-in; needs --detach-primary/--capture-primary/--shield-primary).
@@ -454,35 +506,53 @@ struct Args {
     #[arg(long)]
     auto_unlock: bool,
 
-    /// Expose a loopback (127.0.0.1) read-only live-telemetry endpoint for the
-    /// menu-bar controller's Status pane (bitrate/RTT/fps). Default off. No disk
-    /// writes. macOS-only concern but cross-platform code.
+    /// Serve read-only connection statistics to the menu-bar controller over
+    /// a private Unix socket (stats.sock) for this user. Disabled by default.
     #[arg(long)]
     stats_endpoint: bool,
 
-    /// Report network quality to compatible RDP clients. Estimate bandwidth
-    /// at login, refresh latency every five seconds, and mark legacy surface
-    /// frames when supported. Clients may use the estimate to adjust quality.
-    #[arg(long)]
-    network_autodetect: bool,
+    /// Don't report network characteristics to the client. By default macrdp
+    /// does (MS-RDPBCGR 2.2.14 auto-detect): a 256 KiB bandwidth burst and an
+    /// RTT probe while the client logs in, then RTT probes and bandwidth
+    /// measurements on the MCS message channel, and Network Characteristics
+    /// Result PDUs the client can show, for example in the Windows
+    /// connection-quality dialog. Without them mstsc and Windows App can warn
+    /// "Your network might be slow" on a fast LAN. IronRDP's own auto-detect
+    /// does the work; macrdp ticks it once a second. Only for clients that open
+    /// the message channel. Config: NETWORK_AUTODETECT=0.
+    #[arg(long = "no-network-autodetect", action = clap::ArgAction::SetTrue)]
+    no_network_autodetect: bool,
 
-    /// Serve the display as H.264 video over the EGFX virtual channel
-    /// (MS-RDPEGFX, AVC420) instead of legacy RemoteFx/QOI BitmapUpdates.
-    /// Hardware-encoded via VideoToolbox. Falls back to the legacy path
-    /// automatically for clients that don't negotiate EGFX. Experimental;
+    /// Deprecated/no-op: network auto-detect is now the default. Accepted so
+    /// existing command lines that pass --network-autodetect keep working; use
+    /// --no-network-autodetect to disable.
+    #[arg(long = "network-autodetect", action = clap::ArgAction::SetTrue, hide = true)]
+    #[allow(dead_code)]
+    network_autodetect_compat: bool,
+
+    /// Serve legacy RemoteFx/QOI BitmapUpdates only, not H.264. By default the
+    /// display is H.264 video over the EGFX virtual channel (MS-RDPEGFX,
+    /// AVC420), hardware-encoded via VideoToolbox, and a client that does not
+    /// advertise AVC420 gets the legacy path. Config key: ENABLE_H264=0.
     /// macOS-only.
-    #[arg(long)]
+    #[arg(long = "no-h264", action = clap::ArgAction::SetFalse)]
     enable_h264: bool,
 
-    /// Target H.264 bitrate in megabits/sec (only with --enable-h264).
+    /// No-op: H.264 is on by default. Accepted so existing command lines keep
+    /// working; --no-h264 turns H.264 off.
+    #[arg(long = "enable-h264", action = clap::ArgAction::SetTrue, hide = true)]
+    #[allow(dead_code)]
+    enable_h264_compat: bool,
+
+    /// Target H.264 bitrate in megabits/sec (H.264 only).
     /// Default 6. Raising it sharpens detail at the cost of bigger per-frame
     /// writes, which can fill the socket buffer and delay audio on a
     /// constrained link (e.g. Wi-Fi); try 8–12 if you have headroom.
     #[arg(long, default_value_t = 6)]
     bitrate: u32,
 
-    /// H.264 periodic keyframe (IDR) interval in seconds (only with
-    /// --enable-h264). Default 2. This is a safety net for transient decode
+    /// H.264 periodic keyframe (IDR) interval in seconds (H.264
+    /// only). Default 2. This is a safety net for transient decode
     /// glitches on small changes (e.g. mstsc's lingering garbled text while
     /// typing); large changes (window-to-front, scroll) can also force an
     /// immediate IDR if --keyframe-on-change is set (off by default). Lower self-heals
@@ -491,7 +561,7 @@ struct Args {
     #[arg(long, default_value_t = 2.0)]
     keyframe_interval: f32,
 
-    /// Force on-change H.264 keyframes (only with --enable-h264). OFF by
+    /// Force on-change H.264 keyframes (H.264 only). OFF by
     /// default. When enabled, a keyframe (IDR) is forced when a lot of the
     /// screen changes at once — a window raised to front, a scroll, an app
     /// launch — and briefly after a mouse click, so large updates render
@@ -512,7 +582,7 @@ struct Args {
     no_keyframe_on_change_compat: bool,
 
     /// Dirty-area threshold (percent of the frame) that triggers an on-change
-    /// keyframe (only with --enable-h264 + on-change keyframes). Lower catches
+    /// keyframe (H.264 with on-change keyframes only). Lower catches
     /// smaller updates (more IDRs); higher is more conservative. Default 20.
     #[arg(long, default_value_t = 20)]
     keyframe_change_pct: u64,
@@ -528,7 +598,7 @@ struct Args {
     keyframe_click_window_ms: u64,
 
     /// Max H.264 frames in the encode/ship pipeline before the capture loop
-    /// drops to the latest frame (only with --enable-h264). Bounds interactive
+    /// drops to the latest frame (H.264 only). Bounds interactive
     /// latency under sustained load: lower drops-to-latest sooner (snappier
     /// typing/window-switching during bursts) at the cost of more frame-skips;
     /// higher buffers more (smoother video) but lets a backlog build up. This
@@ -539,7 +609,7 @@ struct Args {
     h264_frames_in_flight: u32,
 
     /// Cap how far the server may run ahead of the client's frame
-    /// acknowledgements on the TCP path (only with --enable-h264): once more
+    /// acknowledgements on the TCP path (H.264 only): once more
     /// than N shipped frames are unacknowledged, captures are dropped (with a
     /// 10 fps trickle so the client keeps presenting) until it catches up.
     /// Without it, a client that decodes at roughly the rate we send builds a
@@ -553,7 +623,7 @@ struct Args {
     h264_max_unacked_frames: u32,
 
     /// Number of trailing "flush" frames re-sent after the last on-screen change
-    /// (only with --enable-h264). ScreenCaptureKit stops delivering frames on a
+    /// (H.264 only). ScreenCaptureKit stops delivering frames on a
     /// static screen, so the last change before a pause (e.g. the final
     /// keystroke) would otherwise sit in mstsc's ~2-frame AVC420 presentation
     /// buffer until the next change or periodic keyframe — the "typing follows
@@ -564,7 +634,7 @@ struct Args {
     #[arg(long, default_value_t = 4)]
     flush_frames: u32,
 
-    /// EXPERIMENTAL (only with --enable-h264): have ScreenCaptureKit deliver
+    /// EXPERIMENTAL (H.264 only): have ScreenCaptureKit deliver
     /// full-range BT.709 NV12 and hand those buffers straight to VideoToolbox,
     /// instead of BGRA that macrdp converts to NV12 on the CPU every frame.
     /// Measured at a 3456x2168 virtual display: 14.3 → 3.3 ms of CPU per
@@ -574,10 +644,24 @@ struct Args {
     #[arg(long)]
     capture_nv12: bool,
 
-    /// Download Windows→Mac file copies completely before publishing them.
-    /// By default a bundled macOS 15+ File Provider offers system dataless files
-    /// that also work with direct file readers. If the extension is unavailable,
-    /// older macOS is used, or folders are copied, complete-file download is used.
+    /// Do not send text losslessly (H.264 only). By default each
+    /// H.264 frame updates only the 32-px tiles that changed, and 200 ms after
+    /// the last frame the changed tiles with few colors (text, UI) are sent
+    /// again with ClearCodec, which is lossless: H.264 (4:2:0) blurs colored
+    /// text. Not done with --capture-nv12, with several monitors, or while
+    /// EGFX is on the lossy UDP tunnel. Config: LOSSLESS_TEXT=0.
+    #[arg(long = "no-lossless-text", action = clap::ArgAction::SetTrue)]
+    no_lossless_text: bool,
+
+    /// Disable lazy Windows→Mac file paste. Lazy paste is ON by default:
+    /// temp files are pre-sized but empty when the Windows copy lands,
+    /// and bytes stream only when the user actually pastes in Finder
+    /// (macOS shows its native "Preparing to paste" progress dialog).
+    /// Handles single files AND folder trees. Uses fewer parallel chunk
+    /// requests than the eager path so the RDP session stays responsive
+    /// during the on-paste download. Pass this to fall back to the eager
+    /// path (downloads every file the moment Windows announces the copy,
+    /// then auto-fires Cmd-V into Finder).
     #[cfg(target_os = "macos")]
     #[arg(long = "no-lazy-paste", action = clap::ArgAction::SetTrue)]
     no_lazy_paste: bool,
@@ -676,7 +760,7 @@ struct Args {
     enable_usb_redirection: bool,
 
     /// Opt-in (default OFF). Camera redirection (MS-RDPECAM) — the client redirects
-    /// its WEBCAM and macrdp presents it as a REAL macOS camera: "macrdp Camera"
+    /// its WEBCAM and macrdp presents it as a REAL macOS camera: "Remote Camera"
     /// becomes selectable in Photo Booth / Zoom / FaceTime / Teams, showing the
     /// client's live video. H.264 samples over the RDCamera DVC -> VideoToolbox
     /// decode -> CoreMediaIO sink (zero-copy) -> a CoreMediaIO Camera system
@@ -694,7 +778,7 @@ struct Args {
     /// EXPERIMENTAL, opt-in (default OFF). Microphone / audio-input redirection
     /// (MS-RDPEAI, the `AUDIO_INPUT` DVC) — the client redirects its MICROPHONE (a
     /// standalone mic, or a webcam's built-in one) and macrdp presents it as a REAL
-    /// macOS input device: "macrdp Microphone" appears in System Settings -> Sound
+    /// macOS input device: "Remote Microphone" appears in System Settings -> Sound
     /// -> Input and in QuickTime / Zoom / Teams, carrying the client's live audio.
     /// Received PCM is fed to a CoreAudio AudioServerPlugIn over a shared-memory
     /// ring; an idle device reads as digital silence and the feed is latency-bounded
@@ -739,7 +823,7 @@ struct Args {
     udp_migrate_egfx: bool,
 
     /// Opt-in (default OFF). Congestion-responsive H.264 bitrate, on BOTH the TCP
-    /// path and the UDP tunnel (only with --enable-h264): an AIMD controller reads
+    /// path and the UDP tunnel (H.264 only): an AIMD controller reads
     /// the standing queue delay (each frame's ship→ack round trip minus the
     /// windowed-minimum RTT, EWMA-smoothed) plus reliable-tunnel retransmits, and
     /// moves the VideoToolbox bitrate within [floor, --bitrate] — so --bitrate is a
@@ -755,7 +839,7 @@ struct Args {
     adaptive_bitrate: bool,
 
     /// Opt-in (default OFF; implies --enable-udp-multitransport,
-    /// requires --enable-aac and --enable-h264). Stream RDPSND audio over a LOSSY
+    /// requires --enable-aac and H.264). Stream RDPSND audio over a LOSSY
     /// UDP/DTLS tunnel with 1+1 redundancy instead of TCP — the loss-resilient audio
     /// path. The MS-RDPEA format handshake runs on a reliable DVC over TCP; AAC Wave2
     /// data is Soft-Synced onto a lossy (UdpFecL) RDPEUDP flow (deliver-on-arrival, no
@@ -774,7 +858,7 @@ struct Args {
     /// (e.g. mstsc full-screen on a 1920×1080 monitor) and serves the session
     /// at exactly that size, so the client presents the video 1:1 instead of
     /// rescaling it (client-side rescaling on mstsc costs typing latency and,
-    /// with --enable-h264, contributes to audio drift). Applies when mirroring
+    /// with H.264, contributes to audio drift). Applies when mirroring
     /// the primary display without --width/--height/--hidpi, and on
     /// --virtual-display (where the virtual display is re-moded to the
     /// client's size — --width/--height are its initial size, not a pin).
@@ -807,8 +891,9 @@ struct Args {
     /// Cap the resolution a client can request on the auto-adopt path
     /// (defense-in-depth resource bound; e.g. 2560x1440). A request above the
     /// cap is clamped per-dimension and the session is served at the clamped
-    /// size. Without it, an authenticated client can request up to the
-    /// protocol maximum 8192x8192 — a ~256 MB BGRA framebuffer per frame.
+    /// size. Default 4096x2304: a larger H.264 frame is above level 5.2 or
+    /// wider/taller than mstsc shows (and 8192x8192 is a ~256 MB BGRA
+    /// framebuffer).
     /// Each dimension must be in the RDP band [200, 8192]. No effect with
     /// --no-client-resolution, or with an explicit --width/--height/--hidpi
     /// on the mirror-primary path (those pin the size; --virtual-display
@@ -936,14 +1021,12 @@ struct Args {
     usb_spike: bool,
 }
 
-/// Keep the system and disks awake while allowing normal display sleep and
-/// screen locking. Don't use caffeinate's `-d` (prevent display sleep) or `-u`
-/// (declare user activity / wake the display). `-w PID` releases the assertions
-/// automatically when macrdp exits.
+/// Keep the system and disks awake for the server lifetime. Detach uses
+/// separate assertions during the served connection and display restoration.
 #[cfg(target_os = "macos")]
 fn prevent_sleep() {
     let pid = std::process::id().to_string();
-    let res = std::process::Command::new("caffeinate")
+    let res = std::process::Command::new("/usr/bin/caffeinate")
         .args(["-ims", "-w", &pid])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -952,63 +1035,98 @@ fn prevent_sleep() {
     match res {
         Ok(child) => info!(
             caffeinate_pid = child.id(),
-            "preventing system sleep; display sleep follows macOS settings"
+            "preventing system sleep while macrdp is running"
         ),
         Err(e) => warn!("could not spawn caffeinate to prevent sleep: {e}"),
     }
 }
 
-/// Locate the `macrdphud` app-switcher overlay helper: `MACRDP_HUD_HELPER` env
-/// override, else the bundled copy next to us (`../Resources/macrdphud` from
-/// `Contents/MacOS/macrdp`), else the dev build (`gui/.build/release/macrdphud`
-/// up the repo tree from `target/<profile>/macrdp`).
+/// The largest message a client may send on a static channel. Without it a
+/// message is bounded only by its declared length, up to 4 GiB. The largest
+/// legitimate ones are clipboard content, which arrives whole (an 8K
+/// screenshot as a DIB is about 127 MiB); drive reads (at most the 256 KiB NFS
+/// read size) and clipboard file chunks (at most 1 MiB) are far smaller. A
+/// larger message ends the session.
+const MAX_STATIC_CHANNEL_MESSAGE: usize = 256 * 1024 * 1024;
+
+/// The largest message a client may send on a dynamic channel. The largest
+/// legitimate ones are a raw camera frame (about 4 MB at 1080p), a USB
+/// transfer and an EGFX cache import offer (65,542 bytes). A larger message
+/// closes its channel; the session goes on.
+const MAX_DYNAMIC_CHANNEL_MESSAGE: usize = 64 * 1024 * 1024;
+
+// The caps must stay above the largest legitimate messages named above.
+const _: () = {
+    assert!(MAX_STATIC_CHANNEL_MESSAGE > 7680 * 4320 * 4 + 124); // an 8K DIB
+    assert!(MAX_STATIC_CHANNEL_MESSAGE > 1024 * 1024); // a clipboard file chunk
+    assert!(MAX_DYNAMIC_CHANNEL_MESSAGE > 1920 * 1080 * 2); // a raw 1080p frame
+    assert!(MAX_DYNAMIC_CHANNEL_MESSAGE > 65_542); // an EGFX cache import offer
+};
+
+/// Locate the `macrdphud` app-switcher overlay helper; see [`locate_helper`].
 #[cfg(target_os = "macos")]
 fn locate_hud_helper() -> Option<std::path::PathBuf> {
-    if let Some(p) = std::env::var_os("MACRDP_HUD_HELPER") {
-        let p = std::path::PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let exe = std::env::current_exe().ok()?;
-    // Bundled: .../macrdp.app/Contents/MacOS/macrdp -> .../Contents/Resources/macrdphud
-    if let Some(macos_dir) = exe.parent() {
-        let bundled = macos_dir.join("../Resources/macrdphud");
-        if bundled.is_file() {
-            return Some(bundled);
-        }
-    }
-    // Dev: .../<repo>/target/<profile>/macrdp -> .../<repo>/gui/.build/release/macrdphud
-    let dev = exe
-        .ancestors()
-        .nth(3)
-        .map(|root| root.join("gui/.build/release/macrdphud"));
-    dev.filter(|p| p.is_file())
+    locate_helper("macrdphud", "MACRDP_HUD_HELPER")
 }
 
-/// Locate the `macrdpshield` blanking helper. Same search order as
-/// [`locate_hud_helper`]: `MACRDP_SHIELD_HELPER` env override, else the bundled
-/// copy (`../Resources/macrdpshield`), else the dev build.
+/// Locate the `macrdpshield` blanking helper; see [`locate_helper`].
 #[cfg(target_os = "macos")]
 fn locate_shield_helper() -> Option<std::path::PathBuf> {
-    if let Some(p) = std::env::var_os("MACRDP_SHIELD_HELPER") {
-        let p = std::path::PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
+    locate_helper("macrdpshield", "MACRDP_SHIELD_HELPER")
+}
+
+/// Locate a helper binary `name`, which macrdp runs as its child, so it gets
+/// macrdp's Screen Recording and Accessibility permissions. The search is:
+/// the bundled copy next to us (`../Resources/<name>` from
+/// `Contents/MacOS/macrdp`), else, for a Cargo build in `target/<profile>/`,
+/// the dev build (`gui/.build/release/<name>` in the repo). The `env_override`
+/// variable names a path to use instead, honoured in debug builds only: in a
+/// release build anything that could set the server's environment (the
+/// LaunchAgent plist) could otherwise point it at any program.
+#[cfg(target_os = "macos")]
+fn locate_helper(name: &str, env_override: &str) -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os(env_override) {
+        if cfg!(debug_assertions) {
+            let p = std::path::PathBuf::from(p);
+            if p.is_file() {
+                return Some(p);
+            }
+        } else {
+            warn!(
+                var = env_override,
+                "ignoring the helper path override: release builds use the bundled helper"
+            );
         }
     }
     let exe = std::env::current_exe().ok()?;
-    if let Some(macos_dir) = exe.parent() {
-        let bundled = macos_dir.join("../Resources/macrdpshield");
-        if bundled.is_file() {
-            return Some(bundled);
+    helper_candidates(&exe, name)
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+/// Where [`locate_helper`] looks for `name`, given the server's own path: the
+/// bundle's `Contents/Resources`, and only when `exe` is a Cargo build
+/// (`<repo>/target/<profile>/<exe>`) the repo's `gui/.build/release`. The
+/// installed app is never a Cargo build, so a directory an admin could
+/// create next to it (`/Applications/gui/...`) is never consulted. Pure.
+#[cfg(target_os = "macos")]
+fn helper_candidates(exe: &std::path::Path, name: &str) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let Some(exe_dir) = exe.parent() else {
+        return out;
+    };
+    if exe_dir.file_name().is_some_and(|n| n == "MacOS") {
+        out.push(exe_dir.join("../Resources").join(name));
+    }
+    let profile_dir = exe_dir;
+    if let Some(target) = profile_dir.parent() {
+        if target.file_name().is_some_and(|n| n == "target") {
+            if let Some(repo) = target.parent() {
+                out.push(repo.join("gui/.build/release").join(name));
+            }
         }
     }
-    let dev = exe
-        .ancestors()
-        .nth(3)
-        .map(|root| root.join("gui/.build/release/macrdpshield"));
-    dev.filter(|p| p.is_file())
+    out
 }
 
 /// Spawn the shield helper. Unlike the HUD helper (cosmetic, so a miss is a
@@ -1026,22 +1144,26 @@ fn spawn_shield_helper() -> Result<std::process::Child> {
              fully visible while the session claims to be headless."
         )
     })?;
+    // The helper's only channel is its stdin: one end of a socket pair whose
+    // other end shield.rs keeps. Nothing listens on a port.
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair()
+        .context("creating the shield helper's socket pair")?;
     let mut cmd = std::process::Command::new(&path);
     cmd.env("MACRDP_SHIELD_PARENT", std::process::id().to_string());
-    if let Some(port) = std::env::var_os("MACRDP_SHIELD_PORT") {
-        cmd.env("MACRDP_SHIELD_PORT", port);
-    }
     // stderr is INHERITED, not nulled (the HUD helper nulls all three). Every
     // helper-side diagnostic — bind failure, a display it could not shield, the
     // achieved count — goes to stderr, and nulling it made macrdp structurally
     // blind to exactly the failures that leave the desktop visible. Inheriting
     // lands them in macrdp.err.log under the LaunchAgent.
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit());
+    cmd.stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+        theirs,
+    )))
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::inherit());
     let child = cmd
         .spawn()
         .with_context(|| format!("spawning the shield helper {}", path.display()))?;
+    shield::set_stream(ours);
     info!(
         shield_pid = child.id(),
         helper = %path.display(),
@@ -1050,8 +1172,9 @@ fn spawn_shield_helper() -> Result<std::process::Child> {
     Ok(child)
 }
 
-/// Spawn the app-switcher HUD helper. Passes the loopback port and our pid (so it
-/// self-exits if we die). Returns the child handle to hold for our lifetime.
+/// Spawn the app-switcher HUD helper, with one end of a socket pair as its
+/// stdin (its only channel; switcher_hud.rs keeps the other end) and our pid
+/// (so it self-exits if we die). Returns the child handle to hold for our lifetime.
 #[cfg(target_os = "macos")]
 fn spawn_hud_helper() -> Option<std::process::Child> {
     let Some(path) = locate_hud_helper() else {
@@ -1062,16 +1185,23 @@ fn spawn_hud_helper() -> Option<std::process::Child> {
         );
         return None;
     };
+    let (ours, theirs) = match std::os::unix::net::UnixStream::pair() {
+        Ok(pair) => pair,
+        Err(e) => {
+            warn!("could not create the app-switcher HUD helper's socket pair: {e}");
+            return None;
+        }
+    };
     let mut cmd = std::process::Command::new(&path);
     cmd.env("MACRDP_HUD_PARENT", std::process::id().to_string());
-    if let Some(port) = std::env::var_os("MACRDP_HUD_PORT") {
-        cmd.env("MACRDP_HUD_PORT", port);
-    }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+    cmd.stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+        theirs,
+    )))
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
     match cmd.spawn() {
         Ok(child) => {
+            switcher_hud::set_stream(ours);
             info!(hud_pid = child.id(), helper = %path.display(), "app-switcher HUD helper spawned");
             Some(child)
         }
@@ -1222,7 +1352,7 @@ fn check_password_file_access(mode: u32, owner: u32, euid: u32) -> Result<()> {
 /// which prints the password on stdout. The Keychain entry has to be
 /// created out-of-band; this never prompts the user interactively.
 fn read_password_from_keychain(username: &str) -> Result<Zeroizing<String>> {
-    let out = std::process::Command::new("security")
+    let out = std::process::Command::new("/usr/bin/security")
         .args([
             "find-generic-password",
             "-s",
@@ -1292,6 +1422,142 @@ fn load_pem_cert_and_key(
     Ok((certs, key))
 }
 
+/// What a generated self-signed certificate names (#310): the Mac's host
+/// name as the common name, and as subject alternative names that name with
+/// and without `.local`, `localhost`, the loopback addresses and `ips` (the
+/// Mac's other addresses when the certificate is made; one that changes
+/// later just stops matching). Self-signed, it can't be validated, but a
+/// client that checks or pins names now has the host's to check.
+fn cert_names(
+    hostname: Option<&str>,
+    ips: &[std::net::IpAddr],
+) -> (String, Vec<String>, Vec<std::net::IpAddr>) {
+    let host = hostname.map(str::trim).filter(|h| !h.is_empty());
+    let mut dns: Vec<String> = Vec::new();
+    let mut push = |name: String| {
+        if !dns.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
+            dns.push(name);
+        }
+    };
+    if let Some(h) = host {
+        push(h.to_string());
+        match h.strip_suffix(".local") {
+            Some(short) if !short.is_empty() => push(short.to_string()),
+            _ if !h.contains('.') => push(format!("{h}.local")),
+            _ => {}
+        }
+    }
+    push("localhost".to_string());
+    let mut addrs = vec![
+        std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST),
+        std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
+    ];
+    for ip in ips {
+        let usable = match ip {
+            std::net::IpAddr::V4(v4) => {
+                !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                !v6.is_loopback() && !v6.is_unspecified() && (v6.segments()[0] & 0xffc0) != 0xfe80
+            }
+        };
+        if usable && !addrs.contains(ip) {
+            addrs.push(*ip);
+        }
+    }
+    (host.unwrap_or("localhost").to_string(), dns, addrs)
+}
+
+/// How long a generated self-signed certificate is valid. When it expires,
+/// macrdp makes a new one on the next start (see `make_tls_acceptor`).
+const SELF_SIGNED_VALIDITY_DAYS: i64 = 3650;
+
+/// This Mac's host name, if the system will say.
+fn host_name() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer and its length are valid; gethostname writes at most
+    // that many bytes.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..end].to_vec()).ok()
+}
+
+/// This Mac's interface addresses (an empty list if the query fails).
+fn interface_addrs() -> Vec<std::net::IpAddr> {
+    let mut out = Vec::new();
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `head` with a list we free with freeifaddrs;
+    // each entry's ifa_addr is null or points at a sockaddr of the family it
+    // names.
+    unsafe {
+        if libc::getifaddrs(&mut head) != 0 {
+            return out;
+        }
+        let mut cur = head;
+        while !cur.is_null() {
+            let addr = (*cur).ifa_addr;
+            if !addr.is_null() {
+                match i32::from((*addr).sa_family) {
+                    libc::AF_INET => {
+                        let sin = &*(addr as *const libc::sockaddr_in);
+                        out.push(std::net::IpAddr::from(
+                            u32::from_be(sin.sin_addr.s_addr).to_be_bytes(),
+                        ));
+                    }
+                    libc::AF_INET6 => {
+                        let sin6 = &*(addr as *const libc::sockaddr_in6);
+                        out.push(std::net::IpAddr::from(sin6.sin6_addr.s6_addr));
+                    }
+                    _ => {}
+                }
+            }
+            cur = (*cur).ifa_next;
+        }
+        libc::freeifaddrs(head);
+    }
+    out
+}
+
+/// A self-signed certificate naming this Mac (see [`cert_names`]), valid for
+/// [`SELF_SIGNED_VALIDITY_DAYS`].
+fn generate_host_cert() -> Result<CertifiedKey> {
+    let (common_name, dns, ips) = cert_names(host_name().as_deref(), &interface_addrs());
+    let mut params = rcgen::CertificateParams::new(dns)?;
+    params
+        .subject_alt_names
+        .extend(ips.into_iter().map(rcgen::SanType::IpAddress));
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, common_name);
+    let now = time::OffsetDateTime::now_utc();
+    // A day back, for a client whose clock is a little behind.
+    params.not_before = now - time::Duration::days(1);
+    params.not_after = now + time::Duration::days(SELF_SIGNED_VALIDITY_DAYS);
+    let key_pair = rcgen::KeyPair::generate()?;
+    let cert = params.self_signed(&key_pair)?;
+    Ok(CertifiedKey { cert, key_pair })
+}
+
+/// Whether the persisted self-signed certificate at `cert_path` has expired
+/// (false if it can't be read: loading it reports that).
+fn self_signed_expired(cert_path: &Path) -> bool {
+    let Ok(pem) = fs::read(cert_path) else {
+        return false;
+    };
+    let Some(Ok(der)) = rustls_pemfile::certs(&mut BufReader::new(pem.as_slice())).next() else {
+        return false;
+    };
+    let Ok(parsed) = Certificate::from_der(der.as_ref()) else {
+        return false;
+    };
+    let not_after = parsed.tbs_certificate.validity.not_after.to_system_time();
+    classify_expiry(not_after, std::time::SystemTime::now(), 0) == CertExpiry::Expired
+}
+
 fn generate_and_persist(
     cert_dir: &Path,
     cert_path: &Path,
@@ -1301,8 +1567,7 @@ fn generate_and_persist(
         .with_context(|| format!("create cert dir {}", cert_dir.display()))?;
 
     let CertifiedKey { cert, key_pair } =
-        generate_simple_self_signed(vec!["localhost".to_string()])
-            .context("generate self-signed cert")?;
+        generate_host_cert().context("generate self-signed cert")?;
 
     let cert_pem = cert.pem();
     let key_pem = key_pair.serialize_pem();
@@ -1435,7 +1700,12 @@ fn make_tls_acceptor(
         (None, None) => {
             let cert_path = cert_dir.join("cert.pem");
             let key_path = cert_dir.join("key.pem");
-            if cert_path.exists() && key_path.exists() {
+            if cert_path.exists() && key_path.exists() && self_signed_expired(&cert_path) {
+                // Clients would show it as expired; a new one costs them one
+                // more "trust this certificate?" prompt.
+                warn!(dir = %cert_dir.display(), "the self-signed TLS cert has expired; generating a new one");
+                generate_and_persist(cert_dir, &cert_path, &key_path)?
+            } else if cert_path.exists() && key_path.exists() {
                 info!(dir = %cert_dir.display(), "loading persisted TLS cert");
                 load_pem_cert_and_key(&cert_path, &key_path)?
             } else {
@@ -2075,6 +2345,13 @@ impl DisconnectLock {
                             return None;
                         }
                         if decision() == lock_activity::LockDecision::Lock {
+                            #[cfg(target_os = "macos")]
+                            if label == "detach" && !verify_only {
+                                // An asleep virtual surface can prevent lock
+                                // confirmation. complete_disconnect rechecks
+                                // the epoch and reconnect activity after waking.
+                                session_lock::wake_for_disconnect_lock();
+                            }
                             return Some(guard);
                         }
                         drop(guard);
@@ -2136,6 +2413,7 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
     // poll above), holding it while a reconnect is still
     // handshaking (see lock_activity). None = feature off.
     lock_on_disconnect: Option<Arc<lock_activity::ConnectionActivity>>,
+    #[cfg(target_os = "macos")] hold_display_during_restore: bool,
 ) {
     tokio::spawn(async move {
         use std::sync::atomic::Ordering;
@@ -2232,6 +2510,9 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                             label,
                             "connection flapped during debounce — skipping install"
                         );
+                        if label == "main-display" {
+                            let _ = tokio::task::spawn_blocking(main_display::restore).await;
+                        }
                         (was_zero, reconcile) = (false, true);
                         continue;
                     }
@@ -2271,11 +2552,7 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                     match result {
                         Ok(Some(Ok(true))) => {
                             installed_at = Some(Instant::now());
-                            info!(
-                                label,
-                                "RDP client connected — Mac is now headless via the \
-                                 virtual display"
-                            );
+                            info!(label, "RDP client connected — display session is active");
                             // The client may have left while install was in
                             // flight. Reconcile the latest state before running
                             // connection-only effects; keep any new session's
@@ -2329,6 +2606,10 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                     }
                 }
                 (false, true) => {
+                    #[cfg(target_os = "macos")]
+                    let restore_power = hold_display_during_restore
+                        .then(display_power::DisplaySleepAssertion::during_detach_restore)
+                        .flatten();
                     // Include reconnect attempts that begin DURING the slow
                     // native restoration, not only those after it completes.
                     // Keep the sole virtual surface until the pending lock has
@@ -2391,6 +2672,10 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                         let started = Instant::now();
                         let result = restore_transitions
                             .run(move |_| {
+                                // Keep the assertion in the native worker
+                                // even if its waiting future is dropped.
+                                #[cfg(target_os = "macos")]
+                                let _restore_power = restore_power;
                                 use display_transition::RestoreOutcome;
                                 let mut current =
                                     worker_slot.lock().expect("overlay mutex poisoned");
@@ -2538,10 +2823,7 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                                 "physical screen restoration remains incomplete after disconnect"
                             );
                         } else {
-                            info!(
-                                label,
-                                "physical screen restoration completed after disconnect"
-                            );
+                            info!(label, "display overlay removed after disconnect");
                         }
                     }
                     // #168: on --detach-primary, macOS can reject restoration.
@@ -2734,9 +3016,19 @@ fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         let mut argv = std::env::args().skip(1);
-        if argv.next().as_deref() == Some(virtual_display::SELECT_MODE_ARG) {
-            let spec = argv.next().unwrap_or_default();
-            std::process::exit(virtual_display::run_select_mode_helper(&spec));
+        match argv.next().as_deref() {
+            Some(virtual_display::SELECT_MODE_ARG) => {
+                let spec = argv.next().unwrap_or_default();
+                std::process::exit(virtual_display::run_select_mode_helper(&spec));
+            }
+            // --multi-monitor's display arrangement (see
+            // `virtual_display::arrange_displays`).
+            Some(virtual_display::ARRANGE_ARG) => {
+                let spec = argv.next().unwrap_or_default();
+                let for_session = argv.next().as_deref() == Some(virtual_display::FOR_SESSION_ARG);
+                std::process::exit(virtual_display::run_arrange_helper(&spec, for_session));
+            }
+            _ => {}
         }
     }
     // Inspection commands must exit before creating a runtime, installing any
@@ -2781,7 +3073,13 @@ fn main() -> Result<()> {
             boost_thread_qos();
         })
         .build()?;
-    let result = rt.block_on(async_main(args, document));
+    #[cfg(target_os = "macos")]
+    let camera_enabled = args.enable_camera_redirection;
+    let server = async_main(args, document);
+    // Only the top-level block_on future is polled on the process main thread.
+    #[cfg(target_os = "macos")]
+    let server = camera::with_device_events(camera_enabled, server);
+    let result = rt.block_on(server);
     if result.is_err() {
         stats::set_startup("failed", None, None);
     }
@@ -2824,6 +3122,37 @@ fn validate_config_args(args: &Args) -> Result<()> {
     {
         return Err(anyhow!("RESOLUTION_POLICY=client conflicts with physical-display --hidpi/--width/--height; remove those pins, select fixed, or enable a virtual display"));
     }
+    if args.multi_monitor {
+        let conflict = if !args.virtual_display {
+            Some("needs --virtual-display")
+        } else if args.capture_primary
+            || args.detach_primary
+            || args.shield_primary
+            || args.make_primary
+        {
+            Some("doesn't work with the headless modes (--capture-primary, --detach-primary, --shield-primary, --make-primary) yet")
+        } else if !client_resolution_enabled(args) {
+            Some("needs the client's resolution (drop --no-client-resolution)")
+        } else {
+            None
+        };
+        if let Some(why) = conflict {
+            return Err(anyhow!("--multi-monitor {why}"));
+        }
+    }
+    if args.main_display_while_connected {
+        if !args.virtual_display {
+            return Err(anyhow!(
+                "--main-display-while-connected needs --virtual-display"
+            ));
+        }
+        if args.detach_primary || args.capture_primary || args.shield_primary || args.make_primary {
+            return Err(anyhow!(
+                "--main-display-while-connected is for plain --virtual-display mode: the \
+                 headless modes (and --make-primary) already make the virtual display main"
+            ));
+        }
+    }
     if args.virtual_display && (args.width.is_none() || args.height.is_none()) {
         return Err(anyhow!(
             "--virtual-display requires both --width and --height"
@@ -2857,7 +3186,8 @@ fn validate_config_args(args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn effective_config(args: &Args, document: &config::Document) -> serde_json::Value {
+fn effective_config(args: &Args) -> serde_json::Value {
+    let (max_width, max_height) = args.max_client_size.unwrap_or(DEFAULT_MAX_CLIENT_SIZE);
     // Explicit allowlist. Never serialize Args, EXTRA_FLAGS, passwords, username,
     // credential paths, TLS key paths, or Keychain identifiers.
     serde_json::json!({
@@ -2875,11 +3205,13 @@ fn effective_config(args: &Args, document: &config::Document) -> serde_json::Val
         "h264_max_unacked_frames": if args.enable_h264 { args.h264_max_unacked_frames } else { 0 },
         "capture_nv12_requested": args.capture_nv12,
         "capture_nv12": args.capture_nv12 && args.enable_h264,
-        "max_client_size": args.max_client_size.map(|(w,h)| format!("{w}x{h}")),
+        "max_client_size": format!("{max_width}x{max_height}"),
         "stats_endpoint": args.stats_endpoint,
-        "network_autodetect": args.network_autodetect,
+        "network_autodetect": !args.no_network_autodetect,
+        "multi_monitor": args.multi_monitor, "main_display_while_connected": args.main_display_while_connected,
+        "lossless_text": args.enable_h264 && !args.no_lossless_text && !args.capture_nv12,
         "display_wake_timeout_secs": args.display_wake_timeout_secs,
-        "stats_port": document.values.get("STATS_PORT").and_then(|v| v.parse::<u16>().ok()).unwrap_or(40245),
+        "stats_transport": "unix",
     })
 }
 
@@ -2899,7 +3231,7 @@ fn check_config_report(path: &Path) -> serde_json::Value {
                     validate_config_args(&args)?;
                     Ok(args)
                 }) {
-                    Ok(args) => effective = effective_config(&args, &document),
+                    Ok(args) => effective = effective_config(&args),
                     Err(error) => errors.push(document.redact_error(&format!("{error:#}"))),
                 }
             }
@@ -2912,14 +3244,17 @@ fn check_config_report(path: &Path) -> serde_json::Value {
     })
 }
 
-/// Translate a `config.env` (plain `key=value`, the format the menu-bar
-/// controller writes and `packaging/config.env.example` documents) into the
-/// equivalent CLI argv and parse it back into `Args`. This lets the LaunchAgent
-/// launch the *signed* `macrdp` binary directly with a single `--config <file>`
-/// argument — giving macOS Background Task Management a stable Developer-ID
-/// identity to approve once — instead of going through an unsigned wrapper
-/// script that BTM re-flags on every rebuild. Mirrors the old
-/// `packaging/macrdp-launch` translation exactly (same keys, same defaults).
+/// Largest client-requested session without `--max-client-size`, clamped per
+/// dimension like the option. Both limits are measured:
+/// - 36 864 macroblocks (H.264 level 5.2 MaxFS): FreeRDP failed to decode
+///   5120x2880 and showed a black screen; 4096x2304 is exactly the limit.
+/// - 4096 per side: mstsc (Windows 10 19041) showed a black screen at 4112x720
+///   and 1440x4112, and the desktop at 4096x1440 and 1440x4096.
+///
+/// So 3456x2168 (Windows App, Retina, 16-inch MacBook Pro) is kept, and
+/// 5120x2880 becomes 4096x2304.
+const DEFAULT_MAX_CLIENT_SIZE: (u16, u16) = (4096, 2304);
+
 /// Parse a `--max-client-size` spec ("WxH", e.g. "2560x1440") into a
 /// per-dimension cap, validating each dimension against the RDP desktop band
 /// [200, 8192] (MS-RDPBCGR) — the same band the acceptor's sanity check uses,
@@ -2991,8 +3326,8 @@ fn args_from_config_values(path: &Path, document: &config::Document) -> Result<A
         }
         argv.push("--keychain".into());
     }
-    if on("ENABLE_H264", false) {
-        argv.push("--enable-h264".into());
+    if !on("ENABLE_H264", true) {
+        argv.push("--no-h264".into());
     }
     if on("AUDIO_REMOTE_ONLY", false) {
         argv.push("--audio-remote-only".into());
@@ -3012,6 +3347,9 @@ fn args_from_config_values(path: &Path, document: &config::Document) -> Result<A
     if on("ALT_BACKTICK_SWITCH", false) {
         argv.push("--alt-backtick-switch".into());
     }
+    if on("ENABLE_MAC_POINTER_MOVES", false) {
+        argv.push("--enable-mac-pointer-moves".into());
+    }
     if on("ALT_SPACE_SPOTLIGHT", false) {
         argv.push("--alt-space-spotlight".into());
     }
@@ -3023,6 +3361,9 @@ fn args_from_config_values(path: &Path, document: &config::Document) -> Result<A
     }
     if on("RESTORE_WINDOWS_ON_DISCONNECT", false) {
         argv.push("--restore-windows-on-disconnect".into());
+    }
+    if on("MAIN_DISPLAY_WHILE_CONNECTED", false) {
+        argv.push("--main-display-while-connected".into());
     }
     if on("LOCK_ON_DISCONNECT", false) {
         argv.push("--lock-on-disconnect".into());
@@ -3043,14 +3384,17 @@ fn args_from_config_values(path: &Path, document: &config::Document) -> Result<A
     if on("STATS_ENDPOINT", false) {
         argv.push("--stats-endpoint".into());
     }
-    if on("NETWORK_AUTODETECT", false) {
-        argv.push("--network-autodetect".into());
+    if !on("NETWORK_AUTODETECT", true) {
+        argv.push("--no-network-autodetect".into());
     }
     if on("CAPTURE_NV12", false) {
         argv.push("--capture-nv12".into());
     }
     if let Some(layout) = cfg.get("MODIFIER_LAYOUT") {
         argv.extend(["--modifier-layout".into(), layout.clone()]);
+    }
+    if !on("LOSSLESS_TEXT", true) {
+        argv.push("--no-lossless-text".into());
     }
     if on("MAP_CTRL_TO_CMD", false) {
         argv.push("--map-ctrl-to-cmd".into());
@@ -3090,6 +3434,9 @@ fn args_from_config_values(path: &Path, document: &config::Document) -> Result<A
     }
     if on("ENABLE_LOSSY_AUDIO", false) {
         argv.push("--enable-lossy-audio".into());
+    }
+    if on("MULTI_MONITOR", false) {
+        argv.push("--multi-monitor".into());
     }
     if on("VIRTUAL_DISPLAY", false) {
         argv.push("--virtual-display".into());
@@ -3219,6 +3566,34 @@ fn report_auth_failure(
     }
 }
 
+/// How often network auto-detect ticks IronRDP's auto-detect. Each tick
+/// sends one RTT probe; every 8th starts a bandwidth measurement over the next
+/// 4 ticks; a Network Characteristics Result goes out at most once a second.
+const AUTODETECT_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Send `ServerEvent::AutoDetectRttRequest` every `period` until the server's
+/// event channel closes. A tick sent while no session is served is discarded by
+/// the server's accept loop (and by the drain before a takeover), so ticks
+/// can't pile up and reach the next client as a burst of probes.
+fn spawn_autodetect_ticker(
+    events: tokio::sync::mpsc::UnboundedSender<ironrdp_server::ServerEvent>,
+    period: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if events
+                .send(ironrdp_server::ServerEvent::AutoDetectRttRequest)
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+}
+
 async fn async_main(mut args: Args, document: Option<config::Document>) -> Result<()> {
     let status_dir = args
         .config
@@ -3236,23 +3611,13 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         std::process::exit(usb_redirect::run_spike());
     }
 
-    // RUST_LOG (if set) always wins. Otherwise: --verbose turns on debug
-    // everywhere; without it we apply a targeted filter that quiets known
-    // noisy modules:
-    //   - rustls SNI warnings (clients legally put IPs there)
-    //   - the ironrdp_server::encoder "took N ms" timer (fires above 10ms)
-    //   - ironrdp_server::server WARN ("Unexpected share data pdu"); ERRORs
-    //     are still shown — that's where the cert-acceptance "Broken pipe"
-    //     comes from, which we can't suppress without losing real errors.
-    let filter = if let Ok(env) = tracing_subscriber::EnvFilter::try_from_default_env() {
-        env
-    } else if args.verbose {
-        tracing_subscriber::EnvFilter::new("debug")
-    } else {
-        tracing_subscriber::EnvFilter::new(
-            "info,rustls=error,ironrdp_server::encoder=error,ironrdp_server::server=error",
-        )
-    };
+    // RUST_LOG (if set and valid) always wins; see `logging::build_filter`.
+    let mut log_notices = Vec::new();
+    let filter = logging::build_filter(
+        std::env::var("RUST_LOG").ok().as_deref(),
+        args.verbose,
+        &mut log_notices,
+    );
     // Resolve the JSON audit-stream sink (SIEM/SOC): an explicit --audit-file /
     // AUDIT_FILE wins; otherwise MACRDP_AUDIT_JSON=1 enables it at the default
     // `<log-dir-or-~/Library/Logs>/macrdp-audit.log`. Off (None) by default, so the
@@ -3280,6 +3645,10 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         for warning in &document.warnings {
             warn!("configuration: {warning}");
         }
+    }
+    info!(version = version::version(), "macrdp starting");
+    for w in &log_notices {
+        warn!("{w}");
     }
 
     // Sweep leftovers from a PRIOR macrdp that died uncleanly (SIGKILL / panic /
@@ -3322,17 +3691,30 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         stats
             .aac
             .store(args.enable_aac, std::sync::atomic::Ordering::Relaxed);
-        let port = crate::stats::default_port();
-        tokio::spawn(crate::stats::serve(port, stats));
+        match crate::stats::socket_path() {
+            Some(path) => {
+                tokio::spawn(crate::stats::serve(path, stats));
+            }
+            None => warn!("stats endpoint: HOME is not set, so there is no socket path"),
+        }
     }
 
-    if (args.restore_windows_on_disconnect || args.lock_on_disconnect || args.auto_unlock)
+    if args.multi_monitor {
+        warn!(
+            "--multi-monitor is EXPERIMENTAL: a multi-monitor client gets one virtual display, \
+             capture and H.264 surface per monitor"
+        );
+    }
+    if args.restore_windows_on_disconnect && !args.virtual_display {
+        warn!("--restore-windows-on-disconnect has no effect without --virtual-display; ignoring");
+    }
+    if (args.lock_on_disconnect || args.auto_unlock)
         && !(args.detach_primary || args.capture_primary || args.shield_primary)
     {
         warn!(
-            "--restore-windows-on-disconnect / --lock-on-disconnect / \
-             --auto-unlock have no effect without --detach-primary, \
-             --capture-primary or --shield-primary (unsupported display mode); ignoring"
+            "--lock-on-disconnect / --auto-unlock have no effect without \
+             --detach-primary, --capture-primary or --shield-primary (they need \
+             the headless session watcher); ignoring"
         );
     }
 
@@ -3580,6 +3962,14 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
     let physical_main_id: u32 = core_graphics::display::CGDisplay::main().id;
     #[cfg(not(target_os = "macos"))]
     let physical_main_id: u32 = 0;
+    main_display::set_physical_main(physical_main_id);
+
+    // Where the last session size is remembered (virtual display with
+    // client-resolution auto-adopt only; src/last_size.rs).
+    let last_size_path = (args.virtual_display && client_resolution_enabled(&args))
+        .then(default_cert_dir)
+        .and_then(Result::ok)
+        .map(|dir| last_size::path_in(&dir));
 
     // The client's desktop scale factor, filled by the server per connection;
     // only consulted (and only wired to the server) for --virtual-display-hidpi=auto.
@@ -3592,6 +3982,16 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
     let virtual_display = if args.virtual_display {
         let width = args.width.context("--virtual-display requires --width")?;
         let height = args.height.context("--virtual-display requires --height")?;
+        virtual_display::set_panel_size_px(u32::from(width), u32::from(height));
+        if let Some((w, h)) = last_size_path.as_deref().and_then(|path| {
+            last_size::load(
+                path,
+                args.max_client_size.unwrap_or(DEFAULT_MAX_CLIENT_SIZE),
+            )
+        }) {
+            args.width = Some(w);
+            args.height = Some(h);
+        }
         let (detached, captured, shielded) = (
             detached_primary.clone(),
             captured_primary.clone(),
@@ -3613,6 +4013,12 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         );
         Some(display_session::ManagedDisplay::new(
             display_session::Options {
+                last_size: last_size_path.clone().map(|path| {
+                    (
+                        path,
+                        args.max_client_size.unwrap_or(DEFAULT_MAX_CLIENT_SIZE),
+                    )
+                }),
                 width: u32::from(width),
                 height: u32::from(height),
                 hidpi: vd_hidpi.capable(),
@@ -3636,6 +4042,7 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
     // at (0,0)), so if both are set, only the lazy path runs.
 
     let session_tracker = capture::SessionTracker::default();
+    let headless = args.detach_primary || args.capture_primary || args.shield_primary;
     // (--lock-on-disconnect) Connection activity the pending lock consults so
     // it doesn't fire under a reconnect's handshake. None when the flag is off.
     let lock_activity = args
@@ -3668,6 +4075,8 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
             args.restore_windows_on_disconnect,
             physical_main_id,
             lock_activity.clone(),
+            #[cfg(target_os = "macos")]
+            !args.allow_sleep,
         );
     } else if args.capture_primary {
         let display = virtual_display
@@ -3684,6 +4093,8 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
             args.restore_windows_on_disconnect,
             physical_main_id,
             lock_activity.clone(),
+            #[cfg(target_os = "macos")]
+            false,
         );
     } else if args.shield_primary {
         let display = virtual_display
@@ -3700,7 +4111,45 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
             args.restore_windows_on_disconnect,
             physical_main_id,
             lock_activity.clone(),
+            #[cfg(target_os = "macos")]
+            false,
         );
+    } else if args.virtual_display
+        && (args.restore_windows_on_disconnect || args.main_display_while_connected)
+    {
+        let display = virtual_display
+            .as_ref()
+            .expect("validated virtual display")
+            .clone();
+        if args.main_display_while_connected {
+            spawn_primary_overlay_watcher(
+                "main-display",
+                display,
+                session_tracker.clone(),
+                display_transitions.clone(),
+                Arc::new(std::sync::Mutex::new(None::<main_display::Guard>)),
+                main_display::Guard::install,
+                true,
+                physical_main_id,
+                None,
+                #[cfg(target_os = "macos")]
+                false,
+            );
+        } else {
+            spawn_primary_overlay_watcher(
+                "windows",
+                display,
+                session_tracker.clone(),
+                display_transitions.clone(),
+                Arc::new(std::sync::Mutex::new(None::<()>)),
+                |_| Ok(()),
+                true,
+                physical_main_id,
+                None,
+                #[cfg(target_os = "macos")]
+                false,
+            );
+        }
     }
 
     let cert_dir = match args.cert_dir.clone() {
@@ -3804,26 +4253,45 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         );
     }
 
-    // Video-path heads-up. With --enable-h264 the active vs AVC420-fallback cases
+    // Video-path heads-up. With H.264 (the default) the active vs AVC420-fallback cases
     // are logged later (h264.rs, once the client's EGFX caps are known); the only
     // gap is the h264-disabled case, which never reaches that code — so name the
     // legacy path and point at the crisp option here. Answers the common "the
     // picture is grainy / not sure what codec it negotiated" question.
     if !args.enable_h264 {
         info!(
-            "video codec: legacy bitmap path (RemoteFX/QOI/NSCodec/raw, client-negotiated). \
-             For crisp H.264 on capable clients (mstsc, Microsoft Remote Desktop, FreeRDP, \
-             Thincast) pass --enable-h264 (AVC420 over EGFX)."
+            "video codec: legacy bitmap path (RemoteFX/QOI/NSCodec/raw, client-negotiated), \
+             because H.264 is off (--no-h264 or ENABLE_H264=0). Without it, capable clients \
+             (mstsc, Microsoft Remote Desktop, FreeRDP, Thincast) get H.264 (AVC420 over EGFX)."
         );
         if args.capture_nv12 {
-            warn!("--capture-nv12 has no effect without --enable-h264; capturing BGRA");
+            warn!("--capture-nv12 has no effect with --no-h264; capturing BGRA");
         }
     }
+
+    // Lossless text refinement (src/refine.rs): H.264 only, and not with NV12
+    // capture (the picture is 4:2:0 already).
+    let lossless_text = args.enable_h264 && !args.no_lossless_text && !args.capture_nv12;
+    let lossless_why = if lossless_text {
+        "text and UI tiles are sent again with ClearCodec when the screen is quiet \
+         (single-monitor sessions; --no-lossless-text turns it off)"
+    } else if !args.enable_h264 {
+        "needs H.264 (off: --no-h264)"
+    } else if args.no_lossless_text {
+        "--no-lossless-text"
+    } else {
+        "--capture-nv12 delivers 4:2:0 pictures"
+    };
+    info!(
+        on = lossless_text,
+        "lossless text refinement: {lossless_why}"
+    );
 
     crate::input::set_unminimize_on_switch(args.unminimize_on_switch);
     crate::input::set_alt_tab_switch(args.alt_tab_switch);
     crate::input::set_alt_backtick_switch(args.alt_backtick_switch);
     crate::input::set_alt_space_spotlight(args.alt_space_spotlight);
+    crate::cursor::moves::set_enabled(args.enable_mac_pointer_moves);
     crate::input::set_alt_q_quit(args.alt_q_quit);
     crate::input::set_app_switcher_hud(args.app_switcher_hud);
     crate::input::set_modifier_layout(args.modifier_layout);
@@ -3900,9 +4368,12 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
     // 0 = unknown.
     let link_rtt_ms = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
 
-    // EGFX/H.264 video pipeline (macOS-only; opt-in via --enable-h264). One
+    // EGFX/H.264 video pipeline (macOS-only; on unless --no-h264). One
     // clone drives the builder's GfxServerFactory (protocol side); another
     // rides on CaptureDisplay, where the capture loop feeds it BGRA frames.
+    // --multi-monitor: written by `MonitorLayoutHook` when a client connects.
+    let session_layout: multi_monitor::SessionLayout = Arc::default();
+    let active_monitors: multi_monitor::ActiveMonitors = Arc::default();
     #[cfg(target_os = "macos")]
     let gfx = args.enable_h264.then(|| {
         h264::Gfx::new(
@@ -3919,6 +4390,8 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
             congestion_retransmits.clone(),
             link_rtt_ms.clone(),
         )
+        .with_session_layout(session_layout.clone())
+        .with_lossless_text(lossless_text)
     });
 
     // On-change keyframes are off by default; --keyframe-on-change opts in.
@@ -3935,12 +4408,11 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
     let click_signal =
         (args.enable_h264 && keyframe_on_change.enabled).then(crate::capture::ClickSignal::new);
 
-    // Shared "client minimized / SuppressOutput" flag — created here so
-    // the same `Arc<AtomicBool>` can be handed to both the capture
-    // backend (which reads it to gate frame emission) and the vendor
-    // server (whose per-connection PDU handler writes it). See
-    // `vendor/ironrdp-server` `display_suppressed` plumbing.
-    let display_suppressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Shared "client minimized / SuppressOutput" flag, read by the capture
+    // backend (to gate frame emission) and the audio capture (to mute). The
+    // server writes a new flag for each connection; `CaptureDisplay::updates`
+    // puts that connection's flag into this slot.
+    let display_suppressed = capture::SuppressedFlag::default();
 
     let display_lifecycle = Arc::new(capture::DisplayLifecycle::new());
     let preparation = auto_unlock.then(|| {
@@ -3960,6 +4432,7 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
             }
         })
     });
+    let suppress_next_adopt = display_lifecycle.suppress_next_adopt();
     let display = CaptureDisplay {
         preparation,
         display_wake_timeout: std::time::Duration::from_secs(args.display_wake_timeout_secs),
@@ -3978,8 +4451,13 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         cursor_scale: args.cursor_scale,
         // Only attach the tracker when the watchdog needs it. Saves
         // a useless atomic increment/decrement per session otherwise.
-        session_tracker: (args.detach_primary || args.capture_primary || args.shield_primary)
+        // Headless modes, and plain --virtual-display with
+        // --restore-windows-on-disconnect, count sessions for their watcher.
+        session_tracker: (headless
+            || (args.virtual_display
+                && (args.restore_windows_on_disconnect || args.main_display_while_connected)))
             .then(|| session_tracker.clone()),
+        headless,
         #[cfg(target_os = "macos")]
         gfx: gfx.clone(),
         keyframe_on_change,
@@ -3991,14 +4469,25 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         // MS-RDPEDISP monitor-layout PDU) — the counterpart to the
         // connect-time auto-adopt above. See `CaptureDisplay::request_layout`.
         pending_resize: display_lifecycle.pending_resize(),
-        max_client_size: args
-            .max_client_size
-            .map(|(width, height)| ironrdp_server::DesktopSize { width, height }),
-        suppress_next_adopt: display_lifecycle.suppress_next_adopt(),
+        max_client_size: {
+            let (width, height) = args.max_client_size.unwrap_or(DEFAULT_MAX_CLIENT_SIZE);
+            Some(ironrdp_server::DesktopSize { width, height })
+        },
+        suppress_next_adopt: Arc::clone(&suppress_next_adopt),
         // Shared so a live client resize can re-mode the display; None on
         // the mirror-primary path (no virtual display to re-mode).
         virtual_display: virtual_display.clone(),
         vd_hidpi: vd_hidpi.clone(),
+        session_layout: session_layout.clone(),
+        last_size_path: last_size_path.clone(),
+        active_monitors: active_monitors.clone(),
+        extra_displays: args.multi_monitor.then(|| {
+            Arc::new(std::sync::Mutex::new(
+                multi_monitor::ExtraDisplays::default()
+                    .with_main_while_connected(args.main_display_while_connected),
+            ))
+        }),
+        main_display_while_connected: args.main_display_while_connected,
         pointer_ui_scale: Arc::new(std::sync::atomic::AtomicU32::new(vd_hidpi.ui_scale() * 100)),
         // Shared so a live re-mode can re-assert the gamma blanking (a re-mode
         // resets gamma → the panel un-blanks). Only for --capture-primary.
@@ -4018,15 +4507,16 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
 
     // Shared cell the server fills with the connecting client's keyboard-layout
     // id, for auto-detecting a non-US layout when --keyboard-layout isn't given.
-    let keyboard_layout_klid: crate::input::SharedKeyboardLayout =
-        std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let keyboard_layout_klid: crate::input::SharedKeyboardLayout = Default::default();
     let input_handler = MacInputHandler::new(
         desktop_size.clone(),
         capture_display_id,
         click_signal,
         args.keyboard_layout.clone(),
         Some(keyboard_layout_klid.clone()),
-    )?;
+    )?
+    .with_active_monitors(active_monitors.clone());
+    let release_handle = input_handler.release_handle();
     let cliprdr: Box<dyn ironrdp_server::CliprdrServerFactory> = {
         #[cfg(target_os = "macos")]
         {
@@ -4109,23 +4599,47 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
     // rejection stops the rest seeing the connection):
     // - auth hardening (Tier 1.2): per-IP rate-limit + lockout + audit log. On by
     //   default (MACRDP_CONN_GUARD=0 disables);
+    // - an authenticated client keeps the displays awake ahead of its session;
     // - with --lock-on-disconnect, reconnect activity, so a pending lock holds for
     //   a client still handshaking;
     // - the client's keyboard-layout id, for the input handler to auto-select a
     //   matching non-US layout when --keyboard-layout is unset.
+    // - the input-reset flag, so the input handler clears held modifiers and
+    //   buttons once per served connection;
+    // - the input release, so keys, buttons and modifiers still down are
+    //   released when a connection ends.
     let mut hooks: Vec<Box<dyn ironrdp_server::ConnectionHandler>> = Vec::new();
-    hooks.extend(auth_guard::AuthGuardHandler::from_env());
+    hooks.extend(auth_guard::AuthGuardHandler::from_env(
+        args.bind.ip().is_loopback(),
+    ));
+    hooks.push(Box::new(conn_hooks::FingerprintLogHook));
+    hooks.push(Box::new(display_awake::AwakeHook));
     hooks.push(Box::new(conn_hooks::DisplaySessionHook(display_lifecycle)));
+    #[cfg(target_os = "macos")]
+    if args.detach_primary && !args.allow_sleep {
+        hooks.push(Box::new(display_power::DetachDisplaySleepHook::default()));
+    }
     if let Some(activity) = &lock_activity {
         hooks.push(Box::new(lock_activity::ActivityHook(Arc::clone(activity))));
     }
     hooks.push(Box::new(conn_hooks::KeyboardLayoutHook(
         keyboard_layout_klid,
     )));
+    hooks.push(Box::new(conn_hooks::InputResetHook(
+        input::modifier_reset_handle(),
+    )));
+    hooks.push(Box::new(conn_hooks::InputReleaseHook(release_handle)));
+    hooks.push(Box::new(conn_hooks::AdoptResetHook(suppress_next_adopt)));
     // `--virtual-display-hidpi=auto` sizes the virtual display from the
     // desktop scale factor the connecting client announces.
     if matches!(vd_hidpi, virtual_display::HidpiPolicy::Auto(_)) {
         hooks.push(Box::new(conn_hooks::DesktopScaleHook(client_scale_factor)));
+    }
+    // --multi-monitor: the layout each connection adopted, for the display.
+    if args.multi_monitor {
+        hooks.push(Box::new(conn_hooks::MonitorLayoutHook(
+            session_layout.clone(),
+        )));
     }
     // With --stats-endpoint, clear the per-session stats when a connection ends.
     if let Some(stats) = stats::global() {
@@ -4137,21 +4651,16 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
     // that size from the start (Demand Active); the CaptureDisplay's
     // `request_initial_size` then adopts it into the shared `desktop_size` that
     // capture, input scaling, and the H.264 pipeline all read. The value is the
-    // ceiling (--max-client-size, defense-in-depth; the clamp is per dimension),
-    // or MS-RDPBCGR's own 8192 maximum.
-    let honor_client_size = auto_size.then(|| match args.max_client_size {
-        Some((width, height)) => {
-            info!(
-                max_w = width,
-                max_h = height,
-                "client-requested session size capped at the operator maximum"
-            );
-            ironrdp_server::DesktopSize { width, height }
-        }
-        None => ironrdp_server::DesktopSize {
-            width: 8192,
-            height: 8192,
-        },
+    // ceiling (--max-client-size, or DEFAULT_MAX_CLIENT_SIZE; the clamp is per
+    // dimension).
+    let honor_client_size = auto_size.then(|| {
+        let (width, height) = args.max_client_size.unwrap_or(DEFAULT_MAX_CLIENT_SIZE);
+        info!(
+            max_w = width,
+            max_h = height,
+            "client-requested session size capped"
+        );
+        ironrdp_server::DesktopSize { width, height }
     });
     if args.max_client_size.is_some() && !auto_size {
         warn!(
@@ -4205,33 +4714,21 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         .with_bitmap_codecs(bitmap_codecs())
         .with_gfx_factory(gfx_factory)
         .with_connection_handler(Some(Box::new(conn_hooks::ConnectionHooks::new(hooks))))
-        // Share the suppress flag with the capture backend, so the server's
-        // per-connection PDU handler writes to the `AtomicBool` it reads.
-        .with_display_suppressed_handle(display_suppressed)
         .with_honor_client_desktop_size(honor_client_size)
+        .with_honor_client_monitor_layout(args.multi_monitor)
         .with_auto_reconnect_cookie(auto_reconnect_cookie.flatten())
         // macrdp is a single console session: a new authenticated client takes it
         // over. Without this the default (Queue) leaves the second client hanging
         // in the listen backlog until the first disconnects.
         .with_connection_policy(ironrdp_server::ConnectionPolicy::Preempt)
+        .with_max_static_channel_message_size(MAX_STATIC_CHANNEL_MESSAGE)
+        .with_max_dynamic_channel_message_size(MAX_DYNAMIC_CHANNEL_MESSAGE)
         .build();
-
-    // Per-SERVED-connection reset for the input handler's held-modifier and
-    // button-down state (vendored divergence 24). The server raises this once
-    // at the top of `run_connection`/`serve_negotiated` — not on a live-resize
-    // or blank-recovery reactivation, and not for a preemption candidate — and
-    // the input handler drains it on its next event. See
-    // `input::modifier_reset_handle` for why the display `updates()` path and
-    // `on_accept` were both the wrong seam.
-    server.set_input_reset_handle(input::modifier_reset_handle());
 
     // The server samples the kernel's smoothed TCP RTT for each accepted
     // connection (divergence 15) into this cell; the H.264 pipeline reads it
     // for link-aware blank-recovery gating + adaptive-bitrate seeding.
     server.set_link_rtt_handle(link_rtt_ms.clone());
-    if args.network_autodetect {
-        server.enable_network_autodetect();
-    }
 
     // UDP multitransport (MS-RDPEMT). When enabled, install the
     // provider so the server offers reliable UDP to clients that advertise it,
@@ -4261,14 +4758,15 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
                 enable_aac = args.enable_aac,
                 enable_h264 = args.enable_h264,
                 "--enable-lossy-audio needs --enable-aac (MS-RDPEA requires AAC for the lossy DVC) \
-                 AND --enable-h264 (the lossy-audio Soft-Sync rides the EGFX dispatch path); without \
+                 AND H.264, not --no-h264 (the lossy-audio Soft-Sync rides the EGFX dispatch path); without \
                  both, audio stays on TCP"
             );
         }
     }
     let _udp_listener = if args.enable_udp_multitransport || args.enable_lossy_audio {
-        // The server ISN isn't client-validated; seed it from the clock to avoid a
-        // new RNG dependency (the security-relevant value is the cookie, not this).
+        // A fallback only: the listener gives each peer a random ISN (the RDPEUDP
+        // open completes when the peer acknowledges it), and uses this seed only
+        // if the OS RNG fails.
         let isn_seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
@@ -4370,6 +4868,19 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         None
     };
 
+    // Network auto-detect (default on; --no-network-autodetect). IronRDP's AutoDetectManager
+    // sends the RTT probes, brackets ordinary traffic for the bandwidth
+    // measurement and reports the results; it only needs a periodic tick.
+    if !args.no_network_autodetect {
+        server.enable_autodetect();
+        spawn_autodetect_ticker(server.event_sender().clone(), AUTODETECT_TICK);
+        info!(
+            tick_ms = AUTODETECT_TICK.as_millis() as u64,
+            "network auto-detect enabled (default; --no-network-autodetect to disable): RTT and bandwidth are measured and \
+             reported to clients that open the message channel"
+        );
+    }
+
     // ironrdp_server::Credentials holds a plain String, so this copy is
     // outside our control and won't be zeroed when the server shuts down.
     // Our Zeroizing<String> still wipes its own allocation at scope exit.
@@ -4444,6 +4955,33 @@ mod detach_restart_tests {
 
 #[cfg(test)]
 mod lock_on_disconnect_tests {
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn helpers_are_found_only_in_the_bundle_or_a_cargo_build() {
+        use std::path::{Path, PathBuf};
+        assert_eq!(
+            super::helper_candidates(
+                Path::new("/Applications/macrdp.app/Contents/MacOS/macrdp"),
+                "macrdphud"
+            ),
+            vec![PathBuf::from(
+                "/Applications/macrdp.app/Contents/MacOS/../Resources/macrdphud"
+            )],
+            "the installed app never looks outside its bundle"
+        );
+        assert_eq!(
+            super::helper_candidates(
+                Path::new("/src/macrdp/target/release/macrdp"),
+                "macrdpshield"
+            ),
+            vec![PathBuf::from("/src/macrdp/gui/.build/release/macrdpshield")]
+        );
+        assert!(
+            super::helper_candidates(Path::new("/usr/local/bin/macrdp"), "macrdphud").is_empty()
+        );
+    }
+
     use super::{parse_lock_on_disconnect_delay_ms, LOCK_ON_DISCONNECT_DELAY_DEFAULT_MS};
 
     #[test]
@@ -4532,7 +5070,21 @@ mod auto_unlock_submission_budget_tests {
 
 #[cfg(test)]
 mod max_client_size_tests {
-    use super::parse_max_client_size;
+    use super::{parse_max_client_size, DEFAULT_MAX_CLIENT_SIZE};
+
+    #[test]
+    fn the_default_cap_fits_h264_level_5_2() {
+        // Level 5.2 MaxFS: 36 864 macroblocks of 16x16.
+        let (w, h) = DEFAULT_MAX_CLIENT_SIZE;
+        let mbs = u32::from(w).div_ceil(16) * u32::from(h).div_ceil(16);
+        assert!(mbs <= 36_864, "{w}x{h} = {mbs} macroblocks");
+        // mstsc (Windows 10) shows no frame wider or taller than 4096.
+        assert!(w <= 4096 && h <= 4096);
+        // A 5K client (the broken case) is clamped to it; a Retina 16-inch
+        // MacBook Pro request is kept.
+        assert_eq!((5120u16.min(w), 2880u16.min(h)), (4096, 2304));
+        assert_eq!((3456u16.min(w), 2168u16.min(h)), (3456, 2168));
+    }
 
     #[test]
     fn parses_wxh() {
@@ -4688,15 +5240,20 @@ mod config_tests {
     }
 
     #[test]
-    fn network_autodetect_is_opt_in_from_cli_or_config() {
-        assert!(!Args::try_parse_from(["macrdp"]).unwrap().network_autodetect);
+    fn network_autodetect_defaults_and_legacy_flag_are_reported() {
         assert!(
-            Args::try_parse_from(["macrdp", "--network-autodetect"])
+            !Args::try_parse_from(["macrdp"])
                 .unwrap()
-                .network_autodetect
+                .no_network_autodetect
+        );
+        assert!(
+            !Args::try_parse_from(["macrdp", "--network-autodetect"])
+                .unwrap()
+                .no_network_autodetect
         );
         for (config, enabled) in [
-            ("", false),
+            ("", true),
+            ("EXTRA_FLAGS=--no-network-autodetect", false),
             ("NETWORK_AUTODETECT=0", false),
             ("NETWORK_AUTODETECT=1", true),
             ("EXTRA_FLAGS=--network-autodetect", true),
@@ -4722,6 +5279,55 @@ mod config_tests {
         fs::remove_file(&p).ok();
         let p = write_temp("rs0", "REVERSE_SCROLL=0\n");
         assert!(!args_from_config(&p).unwrap().reverse_scroll);
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn multi_monitor_config_bridge() {
+        let p = write_temp("mm1", "MULTI_MONITOR=1\nVIRTUAL_DISPLAY=1\n");
+        let a = args_from_config(&p).unwrap();
+        assert!(a.multi_monitor && a.virtual_display);
+        fs::remove_file(&p).ok();
+        let p = write_temp("mm0", "VIRTUAL_DISPLAY=1\n");
+        assert!(!args_from_config(&p).unwrap().multi_monitor);
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn lossless_text_is_on_unless_the_config_turns_it_off() {
+        for (name, body, off) in [
+            ("lt-unset", "ENABLE_H264=1\n", false),
+            ("lt-1", "LOSSLESS_TEXT=1\n", false),
+            ("lt-0", "LOSSLESS_TEXT=0\n", true),
+        ] {
+            let p = write_temp(name, body);
+            assert_eq!(
+                args_from_config(&p).unwrap().no_lossless_text,
+                off,
+                "{body}"
+            );
+            fs::remove_file(&p).ok();
+        }
+    }
+
+    #[test]
+    fn network_autodetect_is_on_unless_the_config_turns_it_off() {
+        for (name, body, off) in [
+            ("na-unset", "ENABLE_H264=1\n", false),
+            ("na-1", "NETWORK_AUTODETECT=1\n", false),
+            ("na-0", "NETWORK_AUTODETECT=0\n", true),
+        ] {
+            let p = write_temp(name, body);
+            assert_eq!(
+                args_from_config(&p).unwrap().no_network_autodetect,
+                off,
+                "{body}"
+            );
+            fs::remove_file(&p).ok();
+        }
+        // The old opt-in flag still parses, and changes nothing.
+        let p = write_temp("na-flag", "EXTRA_FLAGS=\"--network-autodetect\"\n");
+        assert!(!args_from_config(&p).unwrap().no_network_autodetect);
         fs::remove_file(&p).ok();
     }
 
@@ -4912,6 +5518,28 @@ mod config_tests {
     }
 
     #[test]
+    fn h264_is_on_unless_turned_off() {
+        let p = write_temp("h1", "ENABLE_H264=0\n");
+        assert!(!args_from_config(&p).unwrap().enable_h264);
+        fs::remove_file(&p).ok();
+        let p = write_temp("h2", "ENABLE_H264=1\n");
+        assert!(args_from_config(&p).unwrap().enable_h264);
+        fs::remove_file(&p).ok();
+        assert!(Args::try_parse_from(["macrdp"]).unwrap().enable_h264);
+        assert!(
+            !Args::try_parse_from(["macrdp", "--no-h264"])
+                .unwrap()
+                .enable_h264
+        );
+        // The old opt-in flag is still accepted.
+        assert!(
+            Args::try_parse_from(["macrdp", "--enable-h264"])
+                .unwrap()
+                .enable_h264
+        );
+    }
+
+    #[test]
     fn empty_config_matches_wrapper_defaults() {
         let path = write_temp("empty", "\n# nothing set\n");
         let args = args_from_config(&path).unwrap();
@@ -4920,7 +5548,7 @@ mod config_tests {
         assert_eq!(args.bind.to_string(), "127.0.0.1:3390");
         assert!(args.keychain);
         assert!(!args.virtual_display);
-        assert!(!args.enable_h264);
+        assert!(args.enable_h264, "H.264 is on by default");
         assert!(!args.enable_udp_multitransport);
         assert!(!args.udp_migrate_egfx);
     }
@@ -4998,6 +5626,107 @@ mod tls_tests {
         fs::write(&key_path, ck.key_pair.serialize_pem()).unwrap();
         fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
         (cert_path, key_path)
+    }
+
+    #[test]
+    fn a_generated_cert_names_the_host() {
+        use std::net::IpAddr;
+        let lan: IpAddr = "192.168.0.228".parse().unwrap();
+        let zt: IpAddr = "10.241.176.121".parse().unwrap();
+        let v6: IpAddr = "2001:db8::5".parse().unwrap();
+        let skipped: [IpAddr; 4] = [
+            "127.0.0.1".parse().unwrap(),
+            "169.254.3.4".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+            "0.0.0.0".parse().unwrap(),
+        ];
+        let mut ips = vec![lan, zt, v6, lan];
+        ips.extend(skipped);
+        let (cn, dns, addrs) = cert_names(Some("Clints-Mac-mini.local"), &ips);
+        assert_eq!(cn, "Clints-Mac-mini.local");
+        assert_eq!(
+            dns,
+            ["Clints-Mac-mini.local", "Clints-Mac-mini", "localhost"]
+        );
+        assert_eq!(
+            addrs,
+            [
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+                "::1".parse().unwrap(),
+                lan,
+                zt,
+                v6
+            ]
+        );
+        // A bare name gets its .local form; no name falls back to localhost.
+        assert_eq!(
+            cert_names(Some("mini"), &[]).1,
+            ["mini", "mini.local", "localhost"]
+        );
+        let (cn, dns, _) = cert_names(None, &[]);
+        assert_eq!(
+            (cn.as_str(), dns),
+            ("localhost", vec!["localhost".to_string()])
+        );
+    }
+
+    #[test]
+    fn the_generated_cert_carries_the_names_and_a_finite_life() {
+        let ck = generate_host_cert().expect("generate");
+        let parsed = Certificate::from_der(ck.cert.der().as_ref()).expect("parse");
+        let validity = &parsed.tbs_certificate.validity;
+        let life = validity
+            .not_after
+            .to_system_time()
+            .duration_since(validity.not_before.to_system_time())
+            .unwrap();
+        let days = life.as_secs() / 86_400;
+        assert!((3650..=3652).contains(&days), "validity {days} days");
+        let pem = ck.cert.pem();
+        let der = rustls_pemfile::certs(&mut BufReader::new(pem.as_bytes()))
+            .next()
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(der.as_ref()).into_owned();
+        assert!(text.contains("localhost"), "no localhost SAN");
+        // iPAddress SAN [7] for 127.0.0.1: tag 0x87, length 4, the address.
+        assert!(
+            der.as_ref()
+                .windows(6)
+                .any(|w| w == [0x87, 4, 127, 0, 0, 1]),
+            "no 127.0.0.1 address SAN"
+        );
+        if let Some(host) = host_name() {
+            assert!(
+                text.contains(host.trim()),
+                "the host name {host} is missing"
+            );
+        }
+    }
+
+    #[test]
+    fn an_expired_self_signed_cert_is_noticed() {
+        let dir = unique_dir("expired");
+        let write = |name: &str, not_after: time::OffsetDateTime| {
+            let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            params.not_before = not_after - time::Duration::days(30);
+            params.not_after = not_after;
+            let key = rcgen::KeyPair::generate().unwrap();
+            let path = dir.join(name);
+            fs::write(&path, params.self_signed(&key).unwrap().pem()).unwrap();
+            path
+        };
+        let now = time::OffsetDateTime::now_utc();
+        assert!(self_signed_expired(&write(
+            "old.pem",
+            now - time::Duration::days(1)
+        )));
+        assert!(!self_signed_expired(&write(
+            "new.pem",
+            now + time::Duration::days(1)
+        )));
+        assert!(!self_signed_expired(&dir.join("missing.pem")));
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

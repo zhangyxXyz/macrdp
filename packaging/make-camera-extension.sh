@@ -18,11 +18,12 @@
 #   TEAM_ID             Apple Team ID (e.g. QGLA89KHM7). Required for the App Group
 #                       / MachServiceName unless derivable from the identity.
 #   APP_GROUP           App Group id (default: <TEAM_ID>.<BUNDLE_PREFIX>.macrdp).
-#   CAMERA_PROVISION_PROFILE   .provisionprofile for the extension App ID
-#                       (com.clintcan.macrdp.camera) with the App Group. Embedded
-#                       into the bundle. Required for a Developer-ID activatable build.
+#   CAMERA_PROVISION_PROFILE   optional .provisionprofile for the extension App ID
+#                       (<BUNDLE_PREFIX>.macrdp.controller.camera).
 #   BUNDLE_PREFIX       reverse-DNS prefix (default com.clintcan).
 #   OUT_DIR             where to stage the bundle (default target/).
+#   SWIFT_SDK           optional macOS SDK path, shared with the controller build.
+#   MACRDP_TARGET       aarch64-apple-darwin for ARM64 cross-builds; unset for native.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -63,8 +64,15 @@ echo "    id=$CAMERA_ID  team=$TEAM_ID  group=$APP_GROUP  mach=$MACH_SVC  identi
 
 # 1. Build the extension executable.
 echo "==> swift build -c release --product macrdpcamera"
-( cd "$GUI_DIR" && swift build -c release --product macrdpcamera )
-BIN="$GUI_DIR/.build/release/macrdpcamera"
+SWIFT_ARGS=(--package-path "$GUI_DIR" --scratch-path "$GUI_DIR/.build" -c release --product macrdpcamera)
+case "${MACRDP_TARGET:-}" in
+    "") ;;
+    aarch64-apple-darwin) SWIFT_ARGS+=(--triple arm64-apple-macosx) ;;
+    *) echo "unsupported MACRDP_TARGET: $MACRDP_TARGET" >&2; exit 1 ;;
+esac
+if [ -n "${SWIFT_SDK:-}" ]; then SWIFT_ARGS+=(--sdk "$SWIFT_SDK"); fi
+swift build "${SWIFT_ARGS[@]}"
+BIN="$(swift build "${SWIFT_ARGS[@]}" --show-bin-path)/macrdpcamera"
 [ -x "$BIN" ] || { echo "build produced no binary at $BIN" >&2; exit 1; }
 
 # 2. Assemble the .systemextension bundle. The bundle FILENAME must equal the
@@ -79,7 +87,7 @@ mkdir -p "$EXT/Contents/MacOS"
 # strictly newer → OSSystemExtensionRequest replaces the installed extension.
 # Overridable via CAMERA_EXT_BUILD for reproducible/release builds.
 BUILD="${CAMERA_EXT_BUILD:-$(date +%s)}"
-sed -e "s/__VERSION__/$VERSION/g" \
+sed -e "s/__VERSION__/${VERSION%-dev}/g" \
     -e "s/__BUILD__/$BUILD/g" \
     -e "s#__CAMERA_ID__#$CAMERA_ID#g" \
     -e "s#__MACH_SVC__#$MACH_SVC#g" \
@@ -92,14 +100,12 @@ chmod +x "$EXT/Contents/MacOS/macrdpcamera"
 ENT="$OUT_DIR/camera-extension.entitlements"
 sed -e "s#__APP_GROUP__#$APP_GROUP#g" "$PKG_DIR/camera-extension.entitlements" > "$ENT"
 
-# Embed the extension's provisioning profile (Developer-ID system extensions
-# require a profile even outside the App Store).
+# A TeamID-prefixed macOS App Group is authorized by the signing team.
+# If the team also provisions the extension explicitly, include its profile.
 if [ -n "${CAMERA_PROVISION_PROFILE:-}" ]; then
     [ -f "$CAMERA_PROVISION_PROFILE" ] || { echo "CAMERA_PROVISION_PROFILE not found: $CAMERA_PROVISION_PROFILE" >&2; exit 1; }
     cp "$CAMERA_PROVISION_PROFILE" "$EXT/Contents/embedded.provisionprofile"
     echo "==> embedded extension provisioning profile"
-elif [ "$IDENTITY" != "-" ]; then
-    echo "==> WARNING: no CAMERA_PROVISION_PROFILE — a Developer-ID system extension needs one to activate" >&2
 fi
 
 # 3. Sign: executable (with entitlements + runtime), then the bundle.

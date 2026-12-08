@@ -26,7 +26,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context, Result};
 use ironrdp_connector::sspi::generator::NetworkRequest;
 use ironrdp_connector::{ClientConnector, Config, ConnectorResult, Credentials, DesktopSize};
 use ironrdp_pdu::rdp::capability_sets::{BitmapCodecs, Codec, CodecProperty, NsCodec};
@@ -66,7 +66,10 @@ impl RdpServerDisplay for TestDisplay {
     async fn size(&mut self) -> ServerDesktopSize {
         self.size
     }
-    async fn updates(&mut self) -> ironrdp_server::ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+    async fn updates(
+        &mut self,
+        _ctx: ironrdp_server::DisplayContext,
+    ) -> ironrdp_server::ServerResult<Box<dyn RdpServerDisplayUpdates>> {
         Ok(Box::new(TestUpdates))
     }
 }
@@ -86,6 +89,7 @@ async fn capture_eof_notifies_and_ends_a_session_that_survives_an_idle_display()
         }
         async fn updates(
             &mut self,
+            _ctx: ironrdp_server::DisplayContext,
         ) -> ironrdp_server::ServerResult<Box<dyn RdpServerDisplayUpdates>> {
             Ok(Box::new(StopDisplay(self.0.clone())))
         }
@@ -137,6 +141,7 @@ async fn capture_eof_notifies_and_ends_a_session_that_survives_an_idle_display()
             })
             .await
             .context("capture EOF did not send an intentional disconnect notice")??;
+            drop(client);
             tokio::time::timeout(std::time::Duration::from_secs(2), serving)
                 .await
                 .context("capture EOF did not end the RDP connection")???;
@@ -145,12 +150,11 @@ async fn capture_eof_notifies_and_ends_a_session_that_survives_an_idle_display()
         .await
 }
 
-/// A do-nothing sound factory whose only job is to KEEP THE SESSION ALIVE in
-/// the preemption test. With no sound factory the server drops the audio
-/// sender, so `dispatch_audio`'s channel closes and the client loop ends
-/// immediately with `Disconnect` — a client would never actually stay
-/// connected. Holding the `audio_sender` here (and never sending) makes the
-/// audio arm park forever, so the session lives until it's torn down for real.
+/// A do-nothing sound factory for the tests that need a live session, as in
+/// production (which always has a sound factory). It holds the `audio_sender`
+/// and never sends. Before the 79e763a0 pin a closed audio channel ended the
+/// client loop, so this was what kept those sessions up; the server now keeps a
+/// session whose audio channel is closed or absent.
 struct KeepAliveSound {
     audio_sender: Option<tokio::sync::mpsc::Sender<ironrdp_server::AudioWave>>,
 }
@@ -308,7 +312,10 @@ fn client_config(width: u16, height: u16) -> Config {
         enable_server_pointer: false,
         request_data: None,
         autologon: false,
+        // Superseded by `audio_playback_mode`, but the struct literal still needs it.
+        #[allow(deprecated)]
         enable_audio_playback: false,
+        audio_playback_mode: Some(ironrdp_connector::AudioPlaybackMode::Disabled),
         compression_type: None,
         pointer_software_rendering: false,
         multitransport_flags: None,
@@ -327,6 +334,35 @@ fn client_config(width: u16, height: u16) -> Config {
         support_dyn_vc_gfx_protocol: false,
         remote_application_mode: false,
         rail_support_level: ironrdp_pdu::rdp::capability_sets::RailSupportLevel::empty(),
+        // Added to connector Config by the 79e763a0 pin bump. V5_PLUS is what the
+        // connector sent before it let the client choose.
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        monitor_extended_layout: None,
+        relative_mouse_input: false,
+        rdp_version: ironrdp_pdu::gcc::RdpVersion::V5_PLUS,
+    }
+}
+
+/// Reads from `framed` for `window` and returns `Ok(())` when the connection
+/// stays open, or the read result that ended it. The server may still send
+/// PDUs (for example the logon notification at activation), so a PDU does not
+/// count as the end of the session; only an error or EOF does.
+async fn stays_open<S>(
+    framed: &mut TokioFramed<S>,
+    window: std::time::Duration,
+) -> std::result::Result<(), std::io::Error>
+where
+    S: tokio::io::AsyncRead + Unpin + Send + Sync,
+{
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        match tokio::time::timeout_at(deadline, framed.read_pdu()).await {
+            Err(_elapsed) => return Ok(()),
+            Ok(Ok(_pdu)) => continue,
+            Ok(Err(e)) => return Err(e),
+        }
     }
 }
 
@@ -339,98 +375,21 @@ fn init_tracing() {
         .try_init();
 }
 
-/// Own the actual bound listener for TCP tests. Reserving an ephemeral port,
-/// dropping it and having `run()` bind it again lets parallel tests take that
-/// port in between; a successful TCP connect could then reach the wrong server.
-struct TcpTestServer {
-    addr: SocketAddr,
-    task: tokio::task::JoinHandle<ironrdp_server::ServerResult<()>>,
-}
-
-impl TcpTestServer {
-    async fn start(mut server: RdpServer) -> Result<Self> {
-        let events = server.event_sender().clone();
-        let mut running = Self {
-            addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            task: tokio::task::spawn_local(async move { server.run().await }),
-        };
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        events
-            .send(ironrdp_server::ServerEvent::GetLocalAddr(tx))
-            .map_err(|_| anyhow::anyhow!("test server event channel closed before startup"))?;
-        running.addr = running
-            .while_running("test server listener startup", async {
-                tokio::time::timeout(std::time::Duration::from_secs(5), rx)
-                    .await
-                    .context("timed out waiting for the bound listener")?
-                    .context("server dropped its listener response")?
-                    .context("server reported no bound listener")
-            })
-            .await?;
-        Ok(running)
-    }
-
-    async fn while_running<T>(
-        &mut self,
-        stage: &str,
-        operation: impl std::future::Future<Output = Result<T>>,
-    ) -> Result<T> {
-        tokio::select! {
-            biased;
-            result = &mut self.task => Err(Self::unexpected_exit(result).context(stage.to_owned())),
-            result = operation => result.with_context(|| stage.to_owned()),
-        }
-    }
-
-    fn unexpected_exit(
-        result: std::result::Result<ironrdp_server::ServerResult<()>, tokio::task::JoinError>,
-    ) -> anyhow::Error {
-        match result {
-            Ok(Ok(())) => anyhow::anyhow!("test server exited before requested shutdown"),
-            Ok(Err(error)) => anyhow::Error::new(error).context("test server run failed"),
-            Err(error) => anyhow::Error::new(error).context("test server task failed"),
-        }
-    }
-
-    async fn stop(&mut self) -> Result<()> {
-        if self.task.is_finished() {
-            return Err(Self::unexpected_exit((&mut self.task).await));
-        }
-        self.task.abort();
-        match (&mut self.task).await {
-            Err(error) if error.is_cancelled() => Ok(()),
-            result => Err(Self::unexpected_exit(result)),
-        }
-    }
-}
-
-impl Drop for TcpTestServer {
-    fn drop(&mut self) {
-        // Also stop on an early handshake error or failed assertion.
-        self.task.abort();
-    }
-}
-
 #[tokio::test]
 async fn tcp_test_server_reports_a_bind_failure() -> Result<()> {
     let occupied = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = occupied.local_addr()?.port();
-    tokio::task::LocalSet::new()
-        .run_until(async move {
-            let server = build_test_server_on(port, 1024, 768, false, None, crate::bitmap_codecs());
-            match TcpTestServer::start(server).await {
-                Ok(_) => anyhow::bail!("test server unexpectedly bound an occupied port"),
-                Err(error) => {
-                    let details = format!("{error:#}");
-                    assert!(details.contains("test server run failed"), "{details}");
-                    assert!(details.contains("bind listen address"), "{details}");
-                }
-            }
-            // Keep the occupied listener live through the attempted bind.
-            drop(occupied);
-            Ok(())
-        })
+    let mut server = build_test_server_on(port, 1024, 768, false, None, crate::bitmap_codecs());
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), server.run())
         .await
+        .context("server did not report the occupied port")?
+        .expect_err("server unexpectedly bound an occupied port");
+    assert!(
+        format!("{error:#}").contains("bind listen address"),
+        "{error:#}"
+    );
+    drop(occupied);
+    Ok(())
 }
 
 /// Build a fresh test server (TLS, test-double display/input, the given bitmap
@@ -462,9 +421,9 @@ fn build_test_server_on(
 }
 
 /// As above, with `keep_alive` opting into a `KeepAliveSound` factory so a
-/// served connection stays up (the preemption test needs a live session to
-/// take over). Without it the client loop ends immediately (closed audio
-/// channel), which is fine for the negotiate-and-drop tests.
+/// served connection has a sound factory, as in production (the preemption
+/// test needs a live session to take over). The negotiate-and-drop tests
+/// do not need one.
 fn build_test_server_full(
     port: u16,
     server_w: u16,
@@ -546,14 +505,52 @@ async fn connect_client_with_cookie<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
 {
+    let (result, framed) =
+        connect_client_with_config(client_io, client_config(client_w, client_h), cookie).await?;
+    Ok((
+        (result.desktop_size.width, result.desktop_size.height),
+        framed,
+    ))
+}
+
+/// The handshake behind [`connect_client_with_cookie`], with the caller's
+/// client `config`, returning the client's whole `ConnectionResult`.
+async fn connect_client_with_config<S>(
+    client_io: S,
+    config: Config,
+    cookie: Option<ServerAutoReconnect>,
+) -> anyhow::Result<(
+    ironrdp_connector::ConnectionResult,
+    TokioFramed<tokio_rustls::client::TlsStream<S>>,
+)>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    connect_client_with_setup(client_io, config, |connector| match cookie {
+        Some(cookie) => connector.with_auto_reconnect_cookie(cookie),
+        None => connector,
+    })
+    .await
+}
+
+/// [`connect_client_with_config`], with `setup` adding to the connector (its
+/// static channels, for example) before it connects.
+async fn connect_client_with_setup<S>(
+    client_io: S,
+    config: Config,
+    setup: impl FnOnce(ClientConnector) -> ClientConnector,
+) -> anyhow::Result<(
+    ironrdp_connector::ConnectionResult,
+    TokioFramed<tokio_rustls::client::TlsStream<S>>,
+)>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
+{
     // pre-TLS negotiation
-    let mut connector = ClientConnector::new(
-        client_config(client_w, client_h),
+    let mut connector = setup(ClientConnector::new(
+        config,
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-    );
-    if let Some(cookie) = cookie {
-        connector = connector.with_auto_reconnect_cookie(cookie);
-    }
+    ));
     let mut framed = TokioFramed::new(client_io);
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
     let initial = framed.into_inner_no_leftover();
@@ -583,11 +580,9 @@ where
         Vec::new(),
         None,
     )
-    .await?;
-    Ok((
-        (result.desktop_size.width, result.desktop_size.height),
-        tls_framed,
-    ))
+    .await?
+    .into_connected()?;
+    Ok((result, tls_framed))
 }
 
 /// Run one full client→server connect over an in-memory duplex with the given
@@ -626,6 +621,100 @@ async fn negotiate(
             size
         })
         .await
+}
+
+/// Multi-monitor (docs/multi-monitor-design.md, acceptor divergence 8): with
+/// the monitor-layout option on, a client announcing two monitors gets a
+/// desktop the size of their bounding box, past the per-desktop size cap,
+/// and a Monitor Layout PDU listing its monitors as it sent them, including a
+/// monitor at negative coordinates. With the option off it gets today's
+/// single monitor, at a size the cap limits.
+async fn negotiate_monitors(
+    layout_option: bool,
+) -> anyhow::Result<ironrdp_connector::ConnectionResult> {
+    use ironrdp_pdu::gcc::{ClientMonitorData, Monitor, MonitorFlags};
+    init_tracing();
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let mut server = RdpServer::builder()
+        .with_addr((Ipv4Addr::LOCALHOST, 3389))
+        .with_tls(server_tls_acceptor())
+        .with_input_handler(TestInput)
+        .with_display_handler(TestDisplay {
+            size: ServerDesktopSize {
+                width: 1024,
+                height: 768,
+            },
+        })
+        .with_bitmap_codecs(crate::bitmap_codecs())
+        .with_honor_client_desktop_size(honor_client_size(true, Some((4096, 2304))))
+        .with_honor_client_monitor_layout(layout_option)
+        .with_connection_policy(ConnectionPolicy::Preempt)
+        .build();
+    // A 3440x1440 primary with a 1920x1080 monitor to its left, top-aligned.
+    let mut config = client_config(5360, 1440);
+    config.monitor_layout = Some(ClientMonitorData {
+        monitors: vec![
+            Monitor {
+                left: 0,
+                top: 0,
+                right: 3439,
+                bottom: 1439,
+                flags: MonitorFlags::PRIMARY,
+            },
+            Monitor {
+                left: -1920,
+                top: 0,
+                right: -1,
+                bottom: 1079,
+                flags: MonitorFlags::empty(),
+            },
+        ],
+    });
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run_connection(server_io).await;
+            });
+            let result = connect_client_with_config(client_io, config, None).await;
+            server_task.abort();
+            result.map(|(result, _framed)| result)
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_two_monitor_client_gets_its_monitor_layout() -> anyhow::Result<()> {
+    let result = negotiate_monitors(true).await?;
+    assert_eq!(
+        (result.desktop_size.width, result.desktop_size.height),
+        (5360, 1440)
+    );
+    let layout = result.monitor_layout.expect("a Monitor Layout PDU");
+    let rects: Vec<_> = layout
+        .monitors
+        .iter()
+        .map(|m| (m.left, m.top, m.right, m.bottom, m.flags.bits()))
+        .collect();
+    assert_eq!(rects, vec![(0, 0, 3439, 1439, 1), (-1920, 0, -1, 1079, 0)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn without_the_option_a_two_monitor_client_gets_one_monitor() -> anyhow::Result<()> {
+    let result = negotiate_monitors(false).await?;
+    // The desktop request is capped as a whole, as before.
+    assert_eq!(
+        (result.desktop_size.width, result.desktop_size.height),
+        (4096, 1440)
+    );
+    let layout = result.monitor_layout.expect("a Monitor Layout PDU");
+    assert_eq!(layout.monitors.len(), 1);
+    assert_eq!(
+        (layout.monitors[0].right, layout.monitors[0].bottom),
+        (4095, 1439)
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -852,15 +941,24 @@ async fn server_survives_many_reconnects() -> anyhow::Result<()> {
 async fn second_client_preempts_the_live_session() -> anyhow::Result<()> {
     init_tracing();
 
+    let (mut source, addr) = loopback_source().await?;
+
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async move {
-            // A live session (see `KeepAliveSound`) — otherwise the client loop
-            // ends the moment it starts and there's nothing to preempt.
-            let server =
-                build_test_server_full(0, 1024, 768, true, None, crate::bitmap_codecs(), true);
-            let mut server_task = TcpTestServer::start(server).await?;
-            let addr = server_task.addr;
+            // A live session (see `KeepAliveSound`) to preempt.
+            let mut server = build_test_server_full(
+                addr.port(),
+                1024,
+                768,
+                true,
+                None,
+                crate::bitmap_codecs(),
+                true,
+            );
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.serve(&mut source).await;
+            });
 
             // First client: connect and keep the session open.
             let a = connect_with_retry(addr).await?;
@@ -920,7 +1018,7 @@ async fn second_client_preempts_the_live_session() -> anyhow::Result<()> {
                  preempt straight back; instead the connection just closed with {closed:?}"
             );
 
-            server_task.stop().await?;
+            server_task.abort();
             anyhow::Ok(())
         })
         .await
@@ -994,6 +1092,8 @@ async fn preemption_does_not_evict_a_session_the_handler_would_reject() -> anyho
 
     init_tracing();
 
+    let (mut source, addr) = loopback_source().await?;
+
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async move {
@@ -1005,8 +1105,8 @@ async fn preemption_does_not_evict_a_session_the_handler_would_reject() -> anyho
             };
             let sound: Box<dyn ironrdp_server::SoundServerFactory> =
                 Box::new(KeepAliveSound { audio_sender: None });
-            let server = RdpServer::builder()
-                .with_addr((Ipv4Addr::LOCALHOST, 0))
+            let mut server = RdpServer::builder()
+                .with_addr((Ipv4Addr::LOCALHOST, addr.port()))
                 .with_tls(server_tls_acceptor())
                 .with_input_handler(TestInput)
                 .with_display_handler(display)
@@ -1019,8 +1119,9 @@ async fn preemption_does_not_evict_a_session_the_handler_would_reject() -> anyho
                 .with_connection_policy(ConnectionPolicy::Preempt)
                 .build();
 
-            let mut server_task = TcpTestServer::start(server).await?;
-            let addr = server_task.addr;
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.serve(&mut source).await;
+            });
 
             // Client A: the live session under test — a real, completed
             // handshake kept open via `KeepAliveSound`, same as the sibling
@@ -1048,17 +1149,17 @@ async fn preemption_does_not_evict_a_session_the_handler_would_reject() -> anyho
                 "the rejected candidate's connection should be closed by the server, got {client_b_read:?}"
             );
 
-            // Client A must still be alive: reading a PDU TIMES OUT (no
+            // Client A must still be alive: reads see no EOF or error (no
             // disconnect) rather than observing the server having dropped it
             // to serve the (rejected) client B.
             let client_a_still_alive =
-                tokio::time::timeout(std::time::Duration::from_millis(500), framed_a.read_pdu()).await;
+                stays_open(&mut framed_a, std::time::Duration::from_millis(500)).await;
             assert!(
-                client_a_still_alive.is_err(),
+                client_a_still_alive.is_ok(),
                 "the live session must survive a preemption attempt the handler rejected, got {client_a_still_alive:?}"
             );
 
-            server_task.stop().await?;
+            server_task.abort();
             anyhow::Ok(())
         })
         .await
@@ -1090,6 +1191,8 @@ impl ConnectionHandler for CountingAccepts {
 async fn a_preempting_candidate_clears_on_accept_exactly_once() -> anyhow::Result<()> {
     init_tracing();
 
+    let (mut source, addr) = loopback_source().await?;
+
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async move {
@@ -1103,8 +1206,8 @@ async fn a_preempting_candidate_clears_on_accept_exactly_once() -> anyhow::Resul
             };
             let sound: Box<dyn ironrdp_server::SoundServerFactory> =
                 Box::new(KeepAliveSound { audio_sender: None });
-            let server = RdpServer::builder()
-                .with_addr((Ipv4Addr::LOCALHOST, 0))
+            let mut server = RdpServer::builder()
+                .with_addr((Ipv4Addr::LOCALHOST, addr.port()))
                 .with_tls(server_tls_acceptor())
                 .with_input_handler(TestInput)
                 .with_display_handler(display)
@@ -1117,19 +1220,13 @@ async fn a_preempting_candidate_clears_on_accept_exactly_once() -> anyhow::Resul
                 .with_connection_policy(ConnectionPolicy::Preempt)
                 .build();
 
-            let mut server_task = TcpTestServer::start(server).await?;
-            let addr = server_task.addr;
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.serve(&mut source).await;
+            });
 
-            // Client A: the live session. Surface an early server exit as well
-            // as identifying which client's handshake failed.
-            let (_size_a, _framed_a) = server_task
-                .while_running("client A initial handshake", async {
-                    let a = connect_with_retry(addr)
-                        .await
-                        .context("client A TCP connect")?;
-                    connect_client(a, 1280, 800).await
-                })
-                .await?;
+            // Client A: the live session.
+            let a = connect_with_retry(addr).await?;
+            let (_size_a, _framed_a) = connect_client(a, 1280, 800).await?;
             assert_eq!(
                 accept_count.load(core::sync::atomic::Ordering::SeqCst),
                 1,
@@ -1137,19 +1234,13 @@ async fn a_preempting_candidate_clears_on_accept_exactly_once() -> anyhow::Resul
             );
 
             // Client B: preempts client A.
-            let (_size_b, _framed_b) = server_task
-                .while_running("client B preemption handshake", async {
-                    let b = connect_with_retry(addr)
-                        .await
-                        .context("client B TCP connect")?;
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        connect_client(b, 1920, 1080),
-                    )
-                    .await
-                    .context("second client hung")?
-                })
-                .await?;
+            let b = connect_with_retry(addr).await?;
+            let (_size_b, _framed_b) = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                connect_client(b, 1920, 1080),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("second client hung"))??;
 
             assert_eq!(
                 accept_count.load(core::sync::atomic::Ordering::SeqCst),
@@ -1158,7 +1249,7 @@ async fn a_preempting_candidate_clears_on_accept_exactly_once() -> anyhow::Resul
                  (once during the race, not again when served from `pending`)"
             );
 
-            server_task.stop().await?;
+            server_task.abort();
             anyhow::Ok(())
         })
         .await
@@ -1183,13 +1274,23 @@ async fn a_preempting_candidate_clears_on_accept_exactly_once() -> anyhow::Resul
 async fn a_just_evicted_peer_cannot_immediately_preempt_back() -> anyhow::Result<()> {
     init_tracing();
 
+    let (mut source, addr) = loopback_source().await?;
+
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async move {
-            let server =
-                build_test_server_full(0, 1024, 768, true, None, crate::bitmap_codecs(), true);
-            let mut server_task = TcpTestServer::start(server).await?;
-            let addr = server_task.addr;
+            let mut server = build_test_server_full(
+                addr.port(),
+                1024,
+                768,
+                true,
+                None,
+                crate::bitmap_codecs(),
+                true,
+            );
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.serve(&mut source).await;
+            });
 
             // A connects, then B preempts it — the normal takeover.
             let a = connect_with_retry(addr).await?;
@@ -1217,17 +1318,16 @@ async fn a_just_evicted_peer_cannot_immediately_preempt_back() -> anyhow::Result
                  successful connect back"
             );
 
-            // ...and B is still alive: reading times out (nothing to say)
+            // ...and B is still alive: reads see no EOF or error
             // rather than reporting the session was torn down under it.
             let b_still_alive =
-                tokio::time::timeout(std::time::Duration::from_millis(500), framed_b.read_pdu())
-                    .await;
+                stays_open(&mut framed_b, std::time::Duration::from_millis(500)).await;
             assert!(
-                b_still_alive.is_err(),
+                b_still_alive.is_ok(),
                 "B's session must survive the evicted peer's reconnect, got {b_still_alive:?}"
             );
 
-            server_task.stop().await?;
+            server_task.abort();
             anyhow::Ok(())
         })
         .await
@@ -1251,11 +1351,13 @@ async fn a_just_evicted_peer_cannot_immediately_preempt_back() -> anyhow::Result
 async fn a_silent_candidate_cannot_wedge_the_accept_loop() -> anyhow::Result<()> {
     init_tracing();
 
+    let (mut source, addr) = loopback_source().await?;
+
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async move {
-            let server = build_test_server_full(
-                0,
+            let mut server = build_test_server_full(
+                addr.port(),
                 1024,
                 768,
                 true,
@@ -1263,8 +1365,9 @@ async fn a_silent_candidate_cannot_wedge_the_accept_loop() -> anyhow::Result<()>
                 crate::bitmap_codecs(),
                 true,
             );
-            let mut server_task = TcpTestServer::start(server).await?;
-            let addr = server_task.addr;
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.serve(&mut source).await;
+            });
 
             // A: the live session.
             let a = connect_with_retry(addr).await?;
@@ -1297,7 +1400,7 @@ async fn a_silent_candidate_cannot_wedge_the_accept_loop() -> anyhow::Result<()>
                 "the accept loop was wedged by an unauthenticated silent peer; a later client got {outcome}"
             );
 
-            server_task.stop().await?;
+            server_task.abort();
             anyhow::Ok(())
         })
         .await
@@ -1374,13 +1477,16 @@ async fn wait_for_active_connection(
 async fn a_bare_connect_does_not_replace_the_live_h264_context() -> anyhow::Result<()> {
     init_tracing();
 
+    let (mut source, addr) = loopback_source().await?;
+
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async move {
             let gfx = test_gfx();
-            let server = build_test_server_with_gfx(0, gfx.clone());
-            let mut server_task = TcpTestServer::start(server).await?;
-            let addr = server_task.addr;
+            let mut server = build_test_server_with_gfx(addr.port(), gfx.clone());
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.serve(&mut source).await;
+            });
 
             // A: the live session.
             let a = connect_with_retry(addr).await?;
@@ -1413,13 +1519,149 @@ async fn a_bare_connect_does_not_replace_the_live_h264_context() -> anyhow::Resu
             let winner = wait_for_active_connection(&gfx, Some(live)).await?;
             assert_ne!(winner, live);
 
-            server_task.stop().await?;
+            server_task.abort();
             anyhow::Ok(())
         })
         .await
 }
 
-/// The listener needs a moment to bind after `run()` is spawned; retry briefly
+/// A loopback listener the test keeps bound for the server's whole life, served
+/// through `RdpServer::serve`, which is what `run` does after binding. The tests
+/// used to reserve a port by binding a probe and dropping it before `run`
+/// bound the port itself, and a test running in parallel could take the port in
+/// between: the client then reached the wrong server and the connection was
+/// reset (seen once on macOS CI). A listener that is never released can't race.
+struct LoopbackSource {
+    listener: tokio::net::TcpListener,
+}
+
+#[async_trait::async_trait]
+impl ironrdp_server::ConnectionSource for LoopbackSource {
+    type Stream = tokio::net::TcpStream;
+
+    async fn accept(
+        &mut self,
+    ) -> std::io::Result<Option<ironrdp_server::IncomingConnection<tokio::net::TcpStream>>> {
+        // `TcpListener::accept` is cancel safe, as `ConnectionSource` requires.
+        let (stream, peer) = self.listener.accept().await?;
+        // As `run`'s own source does.
+        stream.set_nodelay(true)?;
+        let local = stream.local_addr()?;
+        Ok(Some(
+            ironrdp_server::IncomingConnection::new(
+                stream,
+                ironrdp_server::TransportTls::Managed,
+                Some(peer),
+            )
+            .with_local_addr(local),
+        ))
+    }
+}
+
+/// Binds an ephemeral loopback port and keeps it bound (see `LoopbackSource`).
+async fn loopback_source() -> anyhow::Result<(LoopbackSource, SocketAddr)> {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    Ok((LoopbackSource { listener }, addr))
+}
+
+// Exercise the real powerd assertion on a logged-in Mac with double display
+// and input backends, so the test leaves the physical layout alone.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires a local macOS powerd session"]
+async fn detach_display_assertion_follows_the_served_connection() -> Result<()> {
+    use std::time::Duration;
+
+    async fn assertion_id() -> Result<Option<String>> {
+        let output = tokio::process::Command::new("/usr/bin/pmset")
+            .args(["-g", "assertions"])
+            .output()
+            .await?;
+        anyhow::ensure!(output.status.success(), "pmset could not query assertions");
+        let owner = format!("pid {}(", std::process::id());
+        let assertions = String::from_utf8(output.stdout)?;
+        let mut matches = assertions.lines().filter(|line| {
+            line.trim_start().starts_with(&owner)
+                && line.contains("PreventUserIdleDisplaySleep")
+                && line.contains(crate::display_power::ASSERTION_NAME)
+        });
+        let id = matches.next().and_then(|line| {
+            let (_, rest) = line.split_once('[')?;
+            let (id, _) = rest.split_once(']')?;
+            Some(id.to_owned())
+        });
+        assert!(
+            matches.next().is_none(),
+            "leaked an earlier display assertion"
+        );
+        Ok(id)
+    }
+
+    async fn wait_for_assertion(present: bool) -> Result<Option<String>> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let id = assertion_id().await?;
+                if id.is_some() == present {
+                    return anyhow::Ok(id);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("expected display assertion present={present}"))?
+    }
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (mut source, addr) = loopback_source().await?;
+            let mut server = RdpServer::builder()
+                .with_addr((Ipv4Addr::LOCALHOST, 0))
+                .with_tls(server_tls_acceptor())
+                .with_input_handler(TestInput)
+                .with_display_handler(TestDisplay {
+                    size: ServerDesktopSize {
+                        width: 1024,
+                        height: 768,
+                    },
+                })
+                .with_sound_factory(Some(Box::new(KeepAliveSound { audio_sender: None })))
+                .with_connection_handler(Some(Box::new(
+                    crate::display_power::DetachDisplaySleepHook::default(),
+                )))
+                .with_connection_policy(ConnectionPolicy::Preempt)
+                .build();
+            let serving = tokio::task::spawn_local(async move { server.serve(&mut source).await });
+            let bare = connect_with_retry(addr).await?;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(assertion_id().await?, None, "TCP accept held the display");
+            drop(bare);
+
+            let client = connect_with_retry(addr).await?;
+            let (_, mut framed) = connect_client(client, 1024, 768).await?;
+            let serving_id = wait_for_assertion(true).await?;
+            let candidate = connect_with_retry(addr).await?;
+            stays_open(&mut framed, Duration::from_millis(300)).await?;
+            drop(candidate);
+            assert_eq!(assertion_id().await?, serving_id);
+
+            drop(framed);
+            wait_for_assertion(false).await?;
+            let client = connect_with_retry(addr).await?;
+            let (_, framed) = connect_client(client, 1024, 768).await?;
+            assert_ne!(wait_for_assertion(true).await?, serving_id);
+            // Aborting the server drops its hook even when the network
+            // disconnect callback has not run.
+            serving.abort();
+            assert!(serving.await.unwrap_err().is_cancelled());
+            wait_for_assertion(false).await?;
+            drop(framed);
+            Ok(())
+        })
+        .await
+}
+
+/// The server needs a moment to start serving after it is spawned; retry briefly
 /// so the test isn't racy on a loaded machine.
 async fn connect_with_retry(addr: SocketAddr) -> anyhow::Result<tokio::net::TcpStream> {
     for _ in 0..100 {
@@ -1533,6 +1775,7 @@ async fn input_is_read_while_a_server_write_is_blocked() -> anyhow::Result<()> {
         }
         async fn updates(
             &mut self,
+            _ctx: ironrdp_server::DisplayContext,
         ) -> ironrdp_server::ServerResult<Box<dyn RdpServerDisplayUpdates>> {
             Ok(Box::new(FloodUpdates(0)))
         }
@@ -1588,9 +1831,10 @@ async fn input_is_read_while_a_server_write_is_blocked() -> anyhow::Result<()> {
 }
 
 /// A pointer update with no payload (hidden, default) must still reach the
-/// client. The fast-path fragmenter at our pin stopped on an empty payload
-/// and wrote nothing, so `HidePointer` and `DefaultPointer` were silently
-/// dropped (vendored server divergence 31, from upstream #2274).
+/// client. Upstream's fast-path fragmenter before #2274 stopped on an empty
+/// payload and wrote nothing, so `HidePointer` and `DefaultPointer` were
+/// silently dropped (server divergence (31) until the 79e763a0 pin, which has
+/// upstream's fix).
 #[tokio::test]
 async fn hidden_and_default_pointer_updates_reach_the_client() -> anyhow::Result<()> {
     use ironrdp_core::{Decode as _, ReadCursor};
@@ -1619,6 +1863,7 @@ async fn hidden_and_default_pointer_updates_reach_the_client() -> anyhow::Result
         }
         async fn updates(
             &mut self,
+            _ctx: ironrdp_server::DisplayContext,
         ) -> ironrdp_server::ServerResult<Box<dyn RdpServerDisplayUpdates>> {
             // Popped from the back: hidden first, then default.
             Ok(Box::new(PointerUpdates(vec![
@@ -1688,8 +1933,8 @@ async fn hidden_and_default_pointer_updates_reach_the_client() -> anyhow::Result
 
 /// A peer that sends an X.224 Connection Request and then goes silent must not
 /// hold the serving connection forever (#186): the pre-finalize phase is
-/// bounded by `SERVE_NEGOTIATION_TIMEOUT` (60 s, vendored divergence 32). The
-/// clock is paused, so the wait is virtual.
+/// bounded by upstream's `NEGOTIATION_TIMEOUT` (60 s, #2432; server divergence
+/// (32) until the 79e763a0 pin). The clock is paused, so the wait is virtual.
 #[tokio::test(start_paused = true)]
 async fn a_silent_peer_cannot_hold_the_serving_connection() -> anyhow::Result<()> {
     use ironrdp_pdu::nego::{ConnectionRequest, RequestFlags, SecurityProtocol};
@@ -1905,7 +2150,8 @@ async fn the_soft_sync_moves_lossy_audio_onto_the_lossy_tunnel() -> anyhow::Resu
                     Ok(ironrdp_connector::MultitransportResult::Success)
                 },
             )
-            .await?;
+            .await?
+            .into_connected()?;
             let request_id = offered
                 .get()
                 .ok_or_else(|| anyhow::anyhow!("the server never offered the lossy tunnel"))?;
@@ -1982,414 +2228,835 @@ async fn the_soft_sync_moves_lossy_audio_onto_the_lossy_tunnel() -> anyhow::Resu
         .await
 }
 
-#[tokio::test]
-async fn network_autodetect_is_opt_in_and_resets_between_clients() -> Result<()> {
-    let mut server = build_test_server(1024, 768, false, None, crate::bitmap_codecs());
-    for connection in 0..3 {
-        if connection == 1 {
-            server.enable_network_autodetect();
-        }
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let (_, client) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::task::LocalSet::new()
-                .run_until(async {
-                    tokio::join!(
-                        server.run_connection(server_io),
-                        drive_client(client_io, 1024, 768)
-                    )
-                })
-                .await
-        })
-        .await?;
-        assert_eq!(client?, (1024, 768));
-        assert_eq!(
-            server.rtt_snapshot().map(|s| s.sample_count),
-            (connection != 0).then_some(1)
-        );
+/// A client-side DVC with the EGFX channel's name, so the server's graphics
+/// channel opens. The Soft-Sync gate only needs it open.
+struct NamedGfxDvc;
+
+impl ironrdp_dvc::DvcProcessor for NamedGfxDvc {
+    fn channel_name(&self) -> &str {
+        "Microsoft::Windows::RDS::Graphics"
     }
-    Ok(())
+
+    fn start(&mut self, _channel_id: u32) -> ironrdp_pdu::PduResult<Vec<ironrdp_dvc::DvcMessage>> {
+        Ok(Vec::new())
+    }
+
+    fn process(
+        &mut self,
+        _channel_id: u32,
+        _payload: &[u8],
+    ) -> ironrdp_pdu::PduResult<Vec<ironrdp_dvc::DvcMessage>> {
+        Ok(Vec::new())
+    }
 }
 
+impl ironrdp_dvc::DvcClientProcessor for NamedGfxDvc {}
+
+impl ironrdp_core::AsAny for NamedGfxDvc {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// An EGFX factory whose pipeline does nothing: the server opens the graphics
+/// channel, which is all the Soft-Sync gate looks at.
+struct NoopGfxFactory;
+
+impl ironrdp_server::ServerEventSender for NoopGfxFactory {
+    fn set_sender(
+        &mut self,
+        _sender: tokio::sync::mpsc::UnboundedSender<ironrdp_server::ServerEvent>,
+    ) {
+    }
+}
+
+impl ironrdp_server::GfxServerFactory for NoopGfxFactory {
+    fn build_gfx_handler(
+        &self,
+        _ctx: ironrdp_server::GfxContext,
+    ) -> Box<dyn ironrdp_egfx::server::GraphicsPipelineHandler> {
+        struct Noop;
+        impl ironrdp_egfx::server::GraphicsPipelineHandler for Noop {
+            fn capabilities_advertise(
+                &mut self,
+                _pdu: &ironrdp_egfx::pdu::CapabilitiesAdvertisePdu,
+            ) {
+            }
+            fn on_ready(&mut self, _negotiated: &ironrdp_egfx::pdu::CapabilitySet) {}
+        }
+        Box::new(Noop)
+    }
+}
+
+/// With lossy audio and `--udp-migrate-egfx` both on, a connection gets a second,
+/// reliable tunnel for EGFX, and its one Soft-Sync moves lossy audio onto the
+/// lossy tunnel and EGFX onto the reliable one. Before, lossy audio took the
+/// Soft-Sync and EGFX stayed on TCP. A real IronRDP client accepts both offers,
+/// binding each tunnel the way the UDP listener does (taking its cookie).
 #[tokio::test]
-async fn network_autodetect_refreshes_during_a_live_session() -> Result<()> {
-    use ironrdp_core::{decode, encode_vec};
-    use ironrdp_pdu::mcs::{SendDataIndication, SendDataRequest};
-    use ironrdp_pdu::rdp::autodetect::{
-        AutoDetectReqPdu, AutoDetectRequest, AutoDetectResponse, AutoDetectRspPdu,
-        RTT_REQUEST_CONTINUOUS,
+async fn one_soft_sync_moves_lossy_audio_and_egfx_onto_two_tunnels() -> anyhow::Result<()> {
+    use ironrdp_dvc::pdu::SoftSyncTunnelType;
+    use ironrdp_dvc::DrdynvcClient;
+    use ironrdp_pdu::gcc::MultiTransportFlags;
+    use ironrdp_pdu::mcs::{McsMessage, SendDataRequest};
+    use ironrdp_pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
+    use ironrdp_pdu::rdp::multitransport::{
+        MultitransportRequestPdu, MultitransportResponsePdu, RequestedProtocol,
     };
     use ironrdp_pdu::x224::X224;
     use ironrdp_tokio::FramedWrite as _;
 
+    init_tracing();
+    let registry = ironrdp_server::CookieRegistry::new();
+    let display = TestDisplay {
+        size: ServerDesktopSize {
+            width: 1024,
+            height: 768,
+        },
+    };
+    let mut server = RdpServer::builder()
+        .with_addr((Ipv4Addr::LOCALHOST, 3389))
+        .with_tls(server_tls_acceptor())
+        .with_input_handler(TestInput)
+        .with_display_handler(display)
+        .with_sound_factory(Some(Box::new(KeepAliveSound { audio_sender: None })))
+        .with_bitmap_codecs(crate::bitmap_codecs())
+        .with_gfx_factory(Some(Box::new(NoopGfxFactory)))
+        .with_connection_policy(ConnectionPolicy::Preempt)
+        .build();
+    server.set_multitransport_provider(Some(Box::new(LossyOffer)));
+    server.set_multitransport_cookie_registry(Some(registry.clone()));
+    server.set_migrate_egfx(true);
+    server.set_multitransport_lossy_audio_formats(Some(vec![ironrdp_rdpsnd::pdu::AudioFormat {
+        format: ironrdp_rdpsnd::pdu::WaveFormat::PCM,
+        n_channels: 2,
+        n_samples_per_sec: 44_100,
+        n_avg_bytes_per_sec: 176_400,
+        n_block_align: 4,
+        bits_per_sample: 16,
+        data: None,
+    }]));
+    let events = server.event_sender().clone();
+
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run_connection(server_io).await;
+            });
+            let egfx_ticks = tokio::task::spawn_local(async move {
+                loop {
+                    let _ = events.send(ironrdp_server::ServerEvent::Egfx(
+                        ironrdp_server::EgfxServerMessage::SendMessages {
+                            messages: Vec::new(),
+                        },
+                    ));
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            });
+
+            let mut config = client_config(1024, 768);
+            config.multitransport_flags = Some(
+                MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR
+                    | MultiTransportFlags::TRANSPORT_TYPE_UDP_FECL
+                    | MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP,
+            );
+            // Advertise the graphics pipeline, as a real client with an EGFX
+            // channel does: the server only opens EGFX for a client that does.
+            config.support_dyn_vc_gfx_protocol = true;
+            let mut drdynvc = DrdynvcClient::new()
+                .with_dynamic_channel(NamedDvc::<false>)
+                .with_dynamic_channel(NamedDvc::<true>)
+                .with_dynamic_channel(NamedGfxDvc);
+            drdynvc.enable_soft_sync_tunnel(SoftSyncTunnelType::LOSSY_UDP);
+            drdynvc.enable_soft_sync_tunnel(SoftSyncTunnelType::RELIABLE_UDP);
+            let mut connector =
+                ClientConnector::new(config, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                    .with_static_channel(drdynvc);
+
+            let mut framed = TokioFramed::new(client_io);
+            let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
+            let initial = framed.into_inner_no_leftover();
+            let mut tls_cfg = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoCertVerify))
+                .with_no_client_auth();
+            tls_cfg.resumption = rustls::client::Resumption::disabled();
+            let tls_stream = TlsConnector::from(Arc::new(tls_cfg))
+                .connect(
+                    rustls::pki_types::ServerName::try_from("localhost")?.to_owned(),
+                    initial,
+                )
+                .await?;
+            let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+            let mut framed = TokioFramed::new(tls_stream);
+
+            let offered = std::rc::Rc::new(std::cell::Cell::new(None::<u32>));
+            let seen = std::rc::Rc::clone(&offered);
+            let bind = registry.clone();
+            let result = ironrdp_tokio::connect_finalize_with_multitransport(
+                upgraded,
+                connector,
+                &mut framed,
+                &mut NoNetwork,
+                "localhost".into(),
+                Vec::new(),
+                None,
+                async |request: MultitransportRequestPdu, _soft_sync| {
+                    assert_eq!(request.requested_protocol, RequestedProtocol::UdpFecL);
+                    seen.set(Some(request.request_id));
+                    assert!(bind.take(&request.security_cookie).is_some());
+                    Ok(ironrdp_connector::MultitransportResult::Success)
+                },
+            )
+            .await?
+            .into_connected()?;
+            let first_request_id = offered
+                .get()
+                .ok_or_else(|| anyhow::anyhow!("the server never offered the lossy tunnel"))?;
+            let message_channel_id = result
+                .message_channel_id
+                .ok_or_else(|| anyhow::anyhow!("no MCS message channel was negotiated"))?;
+            let user_channel_id = result.user_channel_id;
+            let mut channels = result.static_channels;
+            let drdynvc_id = channels
+                .get_channel_id_by_type::<DrdynvcClient>()
+                .ok_or_else(|| anyhow::anyhow!("no DRDYNVC channel"))?;
+
+            let s_ok = |request_id: u32| -> anyhow::Result<Vec<u8>> {
+                let response = MultitransportResponsePdu {
+                    security_header: BasicSecurityHeader {
+                        flags: BasicSecurityHeaderFlags::TRANSPORT_RSP,
+                    },
+                    request_id,
+                    hr_response: MultitransportResponsePdu::S_OK,
+                };
+                Ok(ironrdp_core::encode_vec(&X224(SendDataRequest {
+                    initiator_id: user_channel_id,
+                    channel_id: message_channel_id,
+                    user_data: ironrdp_core::encode_vec(&response)?.into(),
+                }))?)
+            };
+            // mstsc's order: S_OK on the message channel once the session is running.
+            framed.write_all(&s_ok(first_request_id)?).await?;
+
+            let mut second_offer = None;
+            let tunnels = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let (_action, frame) = framed.read_pdu().await?;
+                    let Ok(X224(McsMessage::SendDataIndication(data))) =
+                        ironrdp_core::decode::<X224<McsMessage<'_>>>(&frame)
+                    else {
+                        continue;
+                    };
+                    if data.channel_id == message_channel_id {
+                        // The second offer: accept it and bind its tunnel.
+                        if let Ok(request) =
+                            ironrdp_core::decode::<MultitransportRequestPdu>(&data.user_data)
+                        {
+                            assert_eq!(request.requested_protocol, RequestedProtocol::UdpFecR);
+                            assert!(registry.take(&request.security_cookie).is_some());
+                            second_offer = Some(request.request_id);
+                            framed.write_all(&s_ok(request.request_id)?).await?;
+                        }
+                        continue;
+                    }
+                    if data.channel_id != drdynvc_id {
+                        continue;
+                    }
+                    let svc = channels
+                        .get_by_channel_id_mut(drdynvc_id)
+                        .ok_or_else(|| anyhow::anyhow!("DRDYNVC disappeared"))?;
+                    let replies = svc.process(&data.user_data)?;
+                    if !replies.is_empty() {
+                        let bytes = ironrdp_svc::client_encode_svc_messages(
+                            replies,
+                            drdynvc_id,
+                            user_channel_id,
+                        )?;
+                        framed.write_all(&bytes).await?;
+                    }
+                    let client = svc
+                        .channel_processor_downcast_ref::<DrdynvcClient>()
+                        .ok_or_else(|| anyhow::anyhow!("DRDYNVC is not the client processor"))?;
+                    if client.soft_sync_complete() {
+                        let tunnel =
+                            |id: Option<u32>| id.and_then(|id| client.tunnel_for_channel(id));
+                        return anyhow::Ok((
+                            tunnel(client.get_dvc::<NamedDvc<true>>().map(|c| c.channel_id())),
+                            tunnel(client.get_dvc::<NamedGfxDvc>().map(|c| c.channel_id())),
+                        ));
+                    }
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("the server never sent a Soft-Sync request"))??;
+
+            assert!(
+                second_offer.is_some(),
+                "the server never offered the second tunnel"
+            );
+            assert_eq!(
+                tunnels,
+                (
+                    Some(SoftSyncTunnelType::LOSSY_UDP),
+                    Some(SoftSyncTunnelType::RELIABLE_UDP)
+                ),
+                "lossy audio should be on the lossy tunnel and EGFX on the reliable one"
+            );
+
+            egfx_ticks.abort();
+            server_task.abort();
+            anyhow::Ok(())
+        })
+        .await
+}
+
+/// Network auto-detect (on by default): with IronRDP's auto-detect enabled and macrdp's
+/// ticker running, a client that opened the MCS message channel receives RTT
+/// Measure Requests on it. Nothing else in macrdp sends auto-detect PDUs, so
+/// without the ticker (or without `enable_autodetect`) none ever arrive.
+#[tokio::test]
+async fn network_autodetect_sends_rtt_probes_on_the_message_channel() -> anyhow::Result<()> {
+    use ironrdp_pdu::mcs::McsMessage;
+    use ironrdp_pdu::rdp::autodetect::{AutoDetectReqPdu, AutoDetectRequest};
+    use ironrdp_pdu::x224::X224;
+
+    init_tracing();
     let mut server =
         build_test_server_full(3389, 1024, 768, false, None, crate::bitmap_codecs(), true);
-    server.enable_network_autodetect();
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let client = async {
-        let (_, mut framed) = connect_client(client_io, 1024, 768).await?;
-        let mut probes = 0;
-        let mut channel = None;
-        loop {
-            let (_, bytes) = framed.read_pdu().await?;
-            let Ok(X224(data)) = decode::<X224<SendDataIndication<'_>>>(&bytes) else {
-                continue;
-            };
-            let Ok(pdu) = decode::<AutoDetectReqPdu>(&data.user_data) else {
-                continue;
-            };
-            assert_eq!(*channel.get_or_insert(data.channel_id), data.channel_id);
-            let response = match pdu.request {
-                AutoDetectRequest::RttRequest {
-                    sequence_number,
-                    request_type: RTT_REQUEST_CONTINUOUS,
-                } => {
-                    probes += 1;
-                    // Omit a reply. The next probe and report must still arrive.
-                    (probes > 1).then_some(AutoDetectResponse::RttResponse { sequence_number })
+    server.enable_autodetect();
+    let ticker = crate::spawn_autodetect_ticker(
+        server.event_sender().clone(),
+        std::time::Duration::from_millis(100),
+    );
+
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let local = tokio::task::LocalSet::new();
+    let outcome = local
+        .run_until(async move {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run_connection(server_io).await;
+            });
+
+            let mut connector = ClientConnector::new(
+                client_config(1024, 768),
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            );
+            let mut framed = TokioFramed::new(client_io);
+            let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
+            let initial = framed.into_inner_no_leftover();
+            let mut tls_cfg = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoCertVerify))
+                .with_no_client_auth();
+            tls_cfg.resumption = rustls::client::Resumption::disabled();
+            let tls_stream = TlsConnector::from(Arc::new(tls_cfg))
+                .connect(
+                    rustls::pki_types::ServerName::try_from("localhost")?.to_owned(),
+                    initial,
+                )
+                .await?;
+            let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+            let mut framed = TokioFramed::new(tls_stream);
+            let result = ironrdp_tokio::connect_finalize(
+                upgraded,
+                connector,
+                &mut framed,
+                &mut NoNetwork,
+                "localhost".into(),
+                Vec::new(),
+                None,
+            )
+            .await?
+            .into_connected()?;
+            let message_channel_id = result
+                .message_channel_id
+                .ok_or_else(|| anyhow::anyhow!("no MCS message channel was negotiated"))?;
+
+            let probe = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let (_action, frame) = framed.read_pdu().await?;
+                    let Ok(X224(McsMessage::SendDataIndication(data))) =
+                        ironrdp_core::decode::<X224<McsMessage<'_>>>(&frame)
+                    else {
+                        continue;
+                    };
+                    if data.channel_id != message_channel_id {
+                        continue;
+                    }
+                    if let Ok(pdu) =
+                        ironrdp_core::decode::<AutoDetectReqPdu>(data.user_data.as_ref())
+                    {
+                        if matches!(pdu.request, AutoDetectRequest::RttRequest { .. }) {
+                            return anyhow::Ok(());
+                        }
+                    }
                 }
-                AutoDetectRequest::NetworkCharacteristicsResult { .. } => {
-                    assert!(probes >= 2);
-                    break;
-                }
-                AutoDetectRequest::BandwidthMeasurePayload { .. } => {
-                    panic!("repeated the login bandwidth burst during the session")
-                }
-                _ => None,
-            };
-            if let Some(response) = response {
-                let reply = encode_vec(&X224(SendDataRequest {
-                    initiator_id: data.initiator_id,
-                    channel_id: data.channel_id,
-                    user_data: encode_vec(&AutoDetectRspPdu::new(response))?.into(),
-                }))?;
-                framed.write_all(&reply).await?;
-            }
-        }
-        Ok::<_, anyhow::Error>(())
+            })
+            .await;
+
+            server_task.abort();
+            anyhow::Ok(probe)
+        })
+        .await;
+    ticker.abort();
+    outcome?.map_err(|_| {
+        anyhow::anyhow!("no RTT Measure Request reached the client's message channel")
+    })?
+}
+
+/// Network auto-detect with the connect-time measurement (#235): the
+/// bandwidth a client reports for the connect-time burst is what the server's
+/// later Network Characteristics Results carry. This client answers RTT probes
+/// after the logon but never a continuous bandwidth measurement, so a result
+/// with a bandwidth can only come from the connect-time one; IronRDP's own
+/// auto-detect alone sends no result until a continuous measurement completes.
+#[tokio::test]
+async fn network_autodetect_reports_the_connect_time_bandwidth() -> anyhow::Result<()> {
+    use ironrdp_pdu::mcs::{McsMessage, SendDataRequest};
+    use ironrdp_pdu::rdp::autodetect::{
+        AutoDetectReqPdu, AutoDetectRequest, AutoDetectResponse, AutoDetectRspPdu,
     };
-    let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(18), async {
-        tokio::task::LocalSet::new()
-            .run_until(async { tokio::join!(server.run_connection(server_io), client) })
-            .await
-    })
-    .await?;
-    result?;
-    assert!(server.rtt_snapshot().unwrap().sample_count >= 2);
+    use ironrdp_pdu::x224::X224;
+    use ironrdp_tokio::FramedWrite as _;
+
+    init_tracing();
+    let mut server =
+        build_test_server_full(3389, 1024, 768, false, None, crate::bitmap_codecs(), true);
+    server.enable_autodetect();
+    let ticker = crate::spawn_autodetect_ticker(
+        server.event_sender().clone(),
+        std::time::Duration::from_millis(100),
+    );
+
+    let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+    let local = tokio::task::LocalSet::new();
+    let outcome = local
+        .run_until(async move {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run_connection(server_io).await;
+            });
+
+            let mut connector = ClientConnector::new(
+                client_config(1024, 768),
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            );
+            let mut framed = TokioFramed::new(client_io);
+            let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
+            let initial = framed.into_inner_no_leftover();
+            let mut tls_cfg = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoCertVerify))
+                .with_no_client_auth();
+            tls_cfg.resumption = rustls::client::Resumption::disabled();
+            let tls_stream = TlsConnector::from(Arc::new(tls_cfg))
+                .connect(
+                    rustls::pki_types::ServerName::try_from("localhost")?.to_owned(),
+                    initial,
+                )
+                .await?;
+            let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+            let mut framed = TokioFramed::new(tls_stream);
+            let result = ironrdp_tokio::connect_finalize(
+                upgraded,
+                connector,
+                &mut framed,
+                &mut NoNetwork,
+                "localhost".into(),
+                Vec::new(),
+                None,
+            )
+            .await?
+            .into_connected()?;
+            let channel = result
+                .message_channel_id
+                .ok_or_else(|| anyhow::anyhow!("no MCS message channel was negotiated"))?;
+            let user = result.user_channel_id;
+
+            let reported = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let (_action, frame) = framed.read_pdu().await?;
+                    let Ok(X224(McsMessage::SendDataIndication(data))) =
+                        ironrdp_core::decode::<X224<McsMessage<'_>>>(&frame)
+                    else {
+                        continue;
+                    };
+                    if data.channel_id != channel {
+                        continue;
+                    }
+                    let Ok(pdu) = ironrdp_core::decode::<AutoDetectReqPdu>(data.user_data.as_ref())
+                    else {
+                        continue;
+                    };
+                    match pdu.request {
+                        // Answer RTT probes, so results keep coming.
+                        AutoDetectRequest::RttRequest {
+                            sequence_number, ..
+                        } => {
+                            let response = AutoDetectRspPdu::new(AutoDetectResponse::RttResponse {
+                                sequence_number,
+                            });
+                            let bytes = ironrdp_core::encode_vec(&X224(SendDataRequest {
+                                initiator_id: user,
+                                channel_id: channel,
+                                user_data: ironrdp_core::encode_vec(&response)?.into(),
+                            }))?;
+                            framed.write_all(&bytes).await?;
+                        }
+                        AutoDetectRequest::NetworkCharacteristicsResult {
+                            bandwidth_kbps, ..
+                        } => {
+                            return anyhow::Ok(bandwidth_kbps);
+                        }
+                        // A continuous bandwidth Start/Stop: deliberately never answered.
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+
+            server_task.abort();
+            anyhow::Ok(reported)
+        })
+        .await;
+    ticker.abort();
+    let bandwidth = outcome?
+        .map_err(|_| anyhow::anyhow!("no Network Characteristics Result reached the client"))??;
+    assert!(
+        bandwidth.is_some_and(|kbps| kbps > 0),
+        "the result carried no connect-time bandwidth: {bandwidth:?}"
+    );
     Ok(())
 }
 
-mod network_autodetect {
-    //! Wire-level coverage of the network metrics sent to the Windows client.
+// ---- regression tests for the 2026-12 IronRDP rebase ---------------------------
+//
+// The rebase onto upstream fc998f1c brought upstream changes to the paths below
+// (#2610 audio over AUDIO_PLAYBACK_DVC, #2452 EGFX only for a client that
+// advertises it, #2590 the EGFX decline hook). These drive them with a real
+// IronRDP client, the way the URBDRC handshake test guards USB.
 
-    use anyhow::Result;
-    use ironrdp_core::{decode, encode_vec};
-    use ironrdp_pdu::mcs::{SendDataIndication, SendDataRequest};
-    use ironrdp_pdu::rdp::autodetect::{
-        AutoDetectReqPdu, AutoDetectRequest, AutoDetectResponse, AutoDetectRspPdu,
-        BW_RESULTS_CONNECT_TIME, BW_START_CONNECT_TIME, BW_STOP_CONNECT_TIME, NETCHAR_RESULT_ALL,
-        NETCHAR_RESULT_RTT, RTT_REQUEST_CONNECT_TIME,
-    };
+/// Reads server PDUs and hands each one on a joined static channel to that
+/// channel's client processor, writing its replies, until `done` holds.
+/// Fails after `limit`.
+async fn pump_until<S>(
+    framed: &mut TokioFramed<S>,
+    channels: &mut ironrdp_svc::StaticChannelSet,
+    user_channel_id: u16,
+    limit: std::time::Duration,
+    mut done: impl FnMut() -> bool,
+    what: &str,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync,
+{
+    use ironrdp_pdu::mcs::McsMessage;
     use ironrdp_pdu::x224::X224;
-    use ironrdp_server::autodetect::AutoDetectManager;
-    use ironrdp_tokio::{FramedWrite, TokioFramed};
+    use ironrdp_tokio::FramedWrite as _;
 
-    const USER_CHANNEL: u16 = 1002;
-    const MESSAGE_CHANNEL: u16 = 1004;
-
-    async fn measure_with_client(
-        manager: &mut AutoDetectManager,
-        server: &mut TokioFramed<tokio::io::DuplexStream>,
-        client: impl std::future::Future<Output = Result<()>>,
-    ) -> Result<bool> {
-        let (measured, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::try_join!(
-                async {
-                    Ok::<_, anyhow::Error>(
-                        manager
-                            .measure_connect_time(server, USER_CHANNEL, MESSAGE_CHANNEL)
-                            .await?,
-                    )
-                },
-                client
-            )
-        })
-        .await??;
-        Ok(measured)
-    }
-
-    async fn read_request(
-        client: &mut TokioFramed<tokio::io::DuplexStream>,
-    ) -> Result<AutoDetectRequest> {
-        let frame = client.read_by_hint(&ironrdp_pdu::X224_HINT).await?;
-        let data = decode::<X224<SendDataIndication<'_>>>(&frame)?.0;
-        assert_eq!(data.initiator_id, USER_CHANNEL);
-        assert_eq!(
-            data.channel_id, MESSAGE_CHANNEL,
-            "auto-detect must use the message channel"
-        );
-        // X.691 10.9: an unfragmented two-octet PER length has the prefix
-        // 10 and at most 14 value bits. IronRDP round-trips 0xC0xx lengths too,
-        // so decoding with the same codec alone misses an oversized MCS payload.
-        assert!(
-            data.user_data.len() < 16 * 1024,
-            "auto-detect must fit an unfragmented MCS userData field"
-        );
-        if data.user_data.len() > 127 {
-            assert_eq!(frame[13] & 0xC0, 0x80, "PER length must use the 10 prefix");
-        }
-        Ok(decode::<AutoDetectReqPdu>(data.user_data.as_ref())?.request)
-    }
-
-    async fn respond(
-        client: &mut TokioFramed<tokio::io::DuplexStream>,
-        response: AutoDetectResponse,
-    ) -> Result<()> {
-        let frame = encode_vec(&X224(SendDataRequest {
-            initiator_id: USER_CHANNEL,
-            channel_id: MESSAGE_CHANNEL,
-            user_data: encode_vec(&AutoDetectRspPdu::new(response))?.into(),
-        }))?;
-        client.write_all(&frame).await?;
-        Ok(())
-    }
-
-    async fn answer_rtt(client: &mut TokioFramed<tokio::io::DuplexStream>) -> Result<()> {
-        let request = read_request(client).await?;
-        assert!(matches!(
-            request,
-            AutoDetectRequest::RttRequest {
-                request_type: RTT_REQUEST_CONNECT_TIME,
-                ..
-            }
-        ));
-        let sequence_number = request.sequence_number();
-        // A matching sequence on a different MCS channel and an unrelated
-        // message on the right channel must both be ignored before licensing.
-        for (channel_id, payload) in [
-            (
-                MESSAGE_CHANNEL + 1,
-                encode_vec(&AutoDetectRspPdu::new(
-                    AutoDetectResponse::NetworkCharacteristicsSync {
-                        sequence_number,
-                        bandwidth_kbps: 42,
-                        rtt_ms: 321,
-                    },
-                ))?,
-            ),
-            (MESSAGE_CHANNEL, vec![0, 0, 0, 0]),
-        ] {
-            client
-                .write_all(&encode_vec(&X224(SendDataRequest {
-                    initiator_id: USER_CHANNEL,
-                    channel_id,
-                    user_data: payload.into(),
-                }))?)
-                .await?;
-        }
-        // An old response must not finish the current probe.
-        respond(
-            client,
-            AutoDetectResponse::RttResponse {
-                sequence_number: sequence_number.wrapping_sub(1),
-            },
-        )
-        .await?;
-        respond(client, AutoDetectResponse::RttResponse { sequence_number }).await
-    }
-
-    async fn receive_bandwidth_burst(
-        client: &mut TokioFramed<tokio::io::DuplexStream>,
-    ) -> Result<(u16, u32)> {
-        let start = read_request(client).await?;
-        assert!(matches!(
-            start,
-            AutoDetectRequest::BandwidthMeasureStart {
-                request_type: BW_START_CONNECT_TIME,
-                ..
-            }
-        ));
-        let sequence = start.sequence_number();
-        let mut bytes = 0;
+    tokio::time::timeout(limit, async {
         loop {
-            let request = read_request(client).await?;
-            assert_eq!(request.sequence_number(), sequence);
-            match request {
-                AutoDetectRequest::BandwidthMeasurePayload { payload, .. } => {
-                    bytes += u32::try_from(payload.len())? + 8;
-                }
-                AutoDetectRequest::BandwidthMeasureStop {
-                    request_type: BW_STOP_CONNECT_TIME,
-                    payload: Some(payload),
-                    ..
-                } => {
-                    assert!(!payload.is_empty(), "connect-time stop requires a payload");
-                    bytes += u32::try_from(payload.len())? + 8;
-                    assert!(bytes <= 257 * 1024, "probe traffic must stay bounded");
-                    return Ok((sequence, bytes));
-                }
-                other => panic!("unexpected bandwidth request: {other:?}"),
+            if done() {
+                return anyhow::Ok(());
+            }
+            let (_action, frame) = framed.read_pdu().await?;
+            let Ok(X224(McsMessage::SendDataIndication(data))) =
+                ironrdp_core::decode::<X224<McsMessage<'_>>>(&frame)
+            else {
+                continue;
+            };
+            let Some(svc) = channels.get_by_channel_id_mut(data.channel_id) else {
+                continue;
+            };
+            let replies = svc.process(&data.user_data)?;
+            if !replies.is_empty() {
+                let bytes = ironrdp_svc::client_encode_svc_messages(
+                    replies,
+                    data.channel_id,
+                    user_channel_id,
+                )?;
+                framed.write_all(&bytes).await?;
             }
         }
-    }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for {what}"))?
+}
 
-    #[tokio::test]
-    async fn network_autodetect_reports_measured_bandwidth_on_message_channel() -> Result<()> {
-        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
-        let mut server = TokioFramed::new(server_io);
-        let mut manager = AutoDetectManager::new();
-        let client = async {
-            let mut client = TokioFramed::new(client_io);
-            answer_rtt(&mut client).await?;
-            let (sequence_number, byte_count) = receive_bandwidth_burst(&mut client).await?;
-            respond(
-                &mut client,
-                AutoDetectResponse::BandwidthMeasureResults {
-                    sequence_number,
-                    response_type: BW_RESULTS_CONNECT_TIME,
-                    time_delta_ms: 100,
-                    byte_count,
-                },
-            )
-            .await?;
-            match read_request(&mut client).await? {
-                AutoDetectRequest::NetworkCharacteristicsResult {
-                    request_type,
-                    bandwidth_kbps,
-                    base_rtt_ms,
-                    average_rtt_ms,
-                    ..
-                } => {
-                    assert_eq!(request_type, NETCHAR_RESULT_ALL);
-                    assert_eq!(bandwidth_kbps, Some(byte_count * 8 / 100));
-                    assert_eq!(base_rtt_ms, Some(average_rtt_ms));
-                }
-                other => panic!("expected network characteristics, got {other:?}"),
+fn pcm_44k_stereo() -> ironrdp_rdpsnd::pdu::AudioFormat {
+    ironrdp_rdpsnd::pdu::AudioFormat {
+        format: ironrdp_rdpsnd::pdu::WaveFormat::PCM,
+        n_channels: 2,
+        n_samples_per_sec: 44_100,
+        n_avg_bytes_per_sec: 176_400,
+        n_block_align: 4,
+        bits_per_sample: 16,
+        data: None,
+    }
+}
+
+/// A sound factory with one PCM format that hands the test macrdp's audio
+/// sender (the dedicated wave channel of divergence (2)), as `audio.rs` does.
+struct SharedSenderSound(
+    Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Sender<ironrdp_server::AudioWave>>>>,
+);
+impl ironrdp_server::ServerEventSender for SharedSenderSound {
+    fn set_sender(
+        &mut self,
+        _sender: tokio::sync::mpsc::UnboundedSender<ironrdp_server::ServerEvent>,
+    ) {
+    }
+}
+impl ironrdp_server::SoundServerFactory for SharedSenderSound {
+    fn build_backend(&self) -> Box<dyn ironrdp_server::RdpsndServerHandler> {
+        #[derive(Debug)]
+        struct Pcm(Vec<ironrdp_rdpsnd::pdu::AudioFormat>);
+        impl ironrdp_server::RdpsndServerHandler for Pcm {
+            fn get_formats(&self) -> &[ironrdp_rdpsnd::pdu::AudioFormat] {
+                &self.0
             }
-            Ok::<_, anyhow::Error>(())
-        };
-        assert!(measure_with_client(&mut manager, &mut server, client).await?);
-        assert_eq!(manager.snapshot().unwrap().sample_count, 1);
-        Ok(())
+            fn choose_format<'a>(
+                &mut self,
+                common: &'a [ironrdp_rdpsnd::server::NegotiatedFormat],
+            ) -> Option<&'a ironrdp_rdpsnd::server::NegotiatedFormat> {
+                common.first()
+            }
+            fn start(
+                &mut self,
+                _format: &ironrdp_rdpsnd::server::NegotiatedFormat,
+            ) -> Result<(), Box<dyn ironrdp_rdpsnd::server::RdpsndError>> {
+                Ok(())
+            }
+            fn stop(&mut self) {}
+        }
+        Box::new(Pcm(vec![pcm_44k_stereo()]))
     }
+    fn set_audio_sender(
+        &mut self,
+        audio_sender: tokio::sync::mpsc::Sender<ironrdp_server::AudioWave>,
+    ) {
+        *self.0.lock().unwrap() = Some(audio_sender);
+    }
+}
 
-    #[tokio::test]
-    async fn network_autodetect_reports_only_rtt_for_missing_or_zero_duration_bandwidth(
-    ) -> Result<()> {
-        for zero_duration_reply in [true, false] {
-            let (client_io, server_io) = tokio::io::duplex(32 * 1024);
-            let mut server = TokioFramed::new(server_io);
-            let mut manager = AutoDetectManager::new();
-            let client = async {
-                let mut client = TokioFramed::new(client_io);
-                answer_rtt(&mut client).await?;
-                let (sequence_number, byte_count) = receive_bandwidth_burst(&mut client).await?;
-                if zero_duration_reply {
-                    respond(
-                        &mut client,
-                        AutoDetectResponse::BandwidthMeasureResults {
-                            sequence_number,
-                            response_type: BW_RESULTS_CONNECT_TIME,
-                            time_delta_ms: 0,
-                            byte_count,
-                        },
-                    )
-                    .await?;
-                }
-                assert!(matches!(
-                    read_request(&mut client).await?,
-                    AutoDetectRequest::NetworkCharacteristicsResult {
-                        request_type: NETCHAR_RESULT_RTT,
-                        bandwidth_kbps: None,
-                        ..
+/// A client audio handler that keeps every wave it is given.
+#[derive(Debug)]
+struct RecordingAudio {
+    formats: Vec<ironrdp_rdpsnd::pdu::AudioFormat>,
+    waves: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+}
+impl ironrdp_rdpsnd::client::RdpsndClientHandler for RecordingAudio {
+    fn get_formats(&self) -> &[ironrdp_rdpsnd::pdu::AudioFormat] {
+        &self.formats
+    }
+    fn wave(
+        &mut self,
+        _format: &ironrdp_rdpsnd::pdu::AudioFormat,
+        _ts: u32,
+        data: std::borrow::Cow<'_, [u8]>,
+    ) {
+        self.waves.lock().unwrap().push(data.into_owned());
+    }
+    fn set_volume(&mut self, _volume: ironrdp_rdpsnd::pdu::VolumePdu) {}
+    fn set_pitch(&mut self, _pitch: ironrdp_rdpsnd::pdu::PitchPdu) {}
+    fn close(&mut self) {}
+}
+
+/// Audio reaches a client over the static RDPSND channel. macrdp keeps audio on
+/// the static channel (its lag model and the lossy-UDP flow are built around
+/// it); upstream #2610 added an AUDIO_PLAYBACK_DVC transport and changed how the
+/// static channel starts, so this guards that macrdp's waves still play.
+#[tokio::test]
+async fn audio_waves_reach_the_client_over_the_static_channel() -> anyhow::Result<()> {
+    init_tracing();
+    let sender = Arc::new(std::sync::Mutex::new(None));
+    let mut server = RdpServer::builder()
+        .with_addr((Ipv4Addr::LOCALHOST, 3389))
+        .with_tls(server_tls_acceptor())
+        .with_input_handler(TestInput)
+        .with_display_handler(TestDisplay {
+            size: ServerDesktopSize {
+                width: 1024,
+                height: 768,
+            },
+        })
+        .with_sound_factory(Some(Box::new(SharedSenderSound(Arc::clone(&sender)))))
+        .with_bitmap_codecs(crate::bitmap_codecs())
+        .build();
+
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run_connection(server_io).await;
+            });
+            // Send a wave every 50 ms once the backend has its sender; waves
+            // before the client has negotiated a format are dropped.
+            let feeder_sender = Arc::clone(&sender);
+            let feeder = tokio::task::spawn_local(async move {
+                let wave = vec![7u8; 3528]; // 20 ms of 44.1 kHz 16-bit stereo
+                for ts in 0u32.. {
+                    let tx = feeder_sender.lock().unwrap().clone();
+                    if let Some(tx) = tx {
+                        let _ = tx.try_send((wave.clone(), ts * 20, None));
                     }
-                ));
-                Ok::<_, anyhow::Error>(())
-            };
-            assert_eq!(
-                measure_with_client(&mut manager, &mut server, client).await?,
-                zero_duration_reply
-            );
-        }
-        Ok(())
-    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            });
 
-    #[tokio::test]
-    async fn network_autodetect_uses_cached_metrics_on_auto_reconnect() -> Result<()> {
-        let (client_io, server_io) = tokio::io::duplex(1024);
-        let mut server = TokioFramed::new(server_io);
-        let mut manager = AutoDetectManager::new();
-        let client = async {
-            let mut client = TokioFramed::new(client_io);
-            let sequence = read_request(&mut client).await?.sequence_number();
-            respond(
-                &mut client,
-                AutoDetectResponse::NetworkCharacteristicsSync {
-                    sequence_number: sequence,
-                    bandwidth_kbps: 7470,
-                    rtt_ms: 24,
-                },
+            let waves = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut config = client_config(1024, 768);
+            config.audio_playback_mode = Some(ironrdp_connector::AudioPlaybackMode::Client);
+            let handler = RecordingAudio {
+                formats: vec![pcm_44k_stereo()],
+                waves: Arc::clone(&waves),
+            };
+            let (result, mut framed) = connect_client_with_setup(client_io, config, |c| {
+                c.with_static_channel(ironrdp_rdpsnd::client::Rdpsnd::new(Box::new(handler)))
+            })
+            .await?;
+            let mut channels = result.static_channels;
+            let seen = Arc::clone(&waves);
+            pump_until(
+                &mut framed,
+                &mut channels,
+                result.user_channel_id,
+                std::time::Duration::from_secs(10),
+                || !seen.lock().unwrap().is_empty(),
+                "a wave on the static RDPSND channel",
             )
             .await?;
-            // A cached sync ends probing: the next message must be the result.
-            assert_eq!(
-                read_request(&mut client).await?,
-                AutoDetectRequest::netchar_result(sequence, 24, 7470, 24)
+            assert!(
+                waves.lock().unwrap()[0].iter().all(|&b| b == 7),
+                "the client got a wave, but not the one the server sent"
             );
-            Ok::<_, anyhow::Error>(())
-        };
-        assert!(measure_with_client(&mut manager, &mut server, client).await?);
-        assert_eq!(manager.snapshot().unwrap().avg_ms, 24);
-        assert_eq!(manager.pending_count(), 0);
-        let probe = manager.send_rtt_request(1000);
-        assert!(matches!(
-            manager.handle_continuous_response(
-                &AutoDetectResponse::RttResponse {
-                    sequence_number: probe.sequence_number(),
-                },
-                1024
-            ),
-            Some(AutoDetectRequest::NetworkCharacteristicsResult {
-                bandwidth_kbps: Some(7470),
-                ..
+
+            feeder.abort();
+            server_task.abort();
+            anyhow::Ok(())
+        })
+        .await
+}
+
+/// A client graphics handler that records the capability set the server
+/// confirms.
+#[derive(Clone, Default)]
+struct ConfirmedCaps(Arc<std::sync::Mutex<Option<ironrdp_egfx::pdu::CapabilitySet>>>);
+impl ironrdp_egfx::client::GraphicsPipelineHandler for ConfirmedCaps {
+    fn on_capabilities_confirmed(&mut self, caps: &ironrdp_egfx::pdu::CapabilitySet) {
+        *self.0.lock().unwrap() = Some(caps.clone());
+    }
+}
+
+/// An H.264 decoder that is never asked to decode: it only makes the client
+/// advertise AVC capability sets.
+struct NeverDecodes;
+impl ironrdp_egfx::decode::H264Decoder for NeverDecodes {
+    fn decode(
+        &mut self,
+        _data: &[u8],
+    ) -> ironrdp_egfx::decode::DecoderResult<ironrdp_egfx::decode::DecodedFrame> {
+        Err(ironrdp_egfx::decode::DecoderError::msg("test decoder"))
+    }
+}
+
+/// Connects a client with a graphics pipeline (advertising it, as real clients
+/// do) to a server running macrdp's H.264 handler, and pumps the session for up
+/// to `limit` or until the server confirms the client's capabilities. Returns
+/// the confirmed set, whether macrdp's pipeline is ready, and whether the
+/// server is still serving the connection.
+#[cfg(target_os = "macos")] // crate::h264 is macOS-only
+async fn egfx_session(
+    decoder: Option<Box<dyn ironrdp_egfx::decode::H264Decoder>>,
+    limit: std::time::Duration,
+) -> anyhow::Result<(Option<ironrdp_egfx::pdu::CapabilitySet>, bool, bool)> {
+    use ironrdp_dvc::DrdynvcClient;
+
+    init_tracing();
+    let gfx = test_gfx();
+    let mut server = build_test_server_with_gfx(0, gfx.clone());
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run_connection(server_io).await;
+            });
+            let confirmed = ConfirmedCaps::default();
+            let mut config = client_config(1024, 768);
+            config.support_dyn_vc_gfx_protocol = true;
+            let gfx_client = ironrdp_egfx::client::GraphicsPipelineClient::new(
+                Box::new(confirmed.clone()),
+                decoder,
+            );
+            let (result, mut framed) = connect_client_with_setup(client_io, config, |c| {
+                c.with_static_channel(DrdynvcClient::new().with_dynamic_channel(gfx_client))
             })
-        ));
-        Ok(())
-    }
+            .await?;
+            let mut channels = result.static_channels;
+            let seen = confirmed.clone();
+            // A timeout is the expected outcome when nothing gets confirmed.
+            let _ = pump_until(
+                &mut framed,
+                &mut channels,
+                result.user_channel_id,
+                limit,
+                || seen.0.lock().unwrap().is_some(),
+                "the server's CapabilitiesConfirm",
+            )
+            .await;
+            let caps = confirmed.0.lock().unwrap().clone();
+            let ready = gfx.pipeline_ready();
+            let still_served = !server_task.is_finished();
+            server_task.abort();
+            anyhow::Ok((caps, ready, still_served))
+        })
+        .await
+}
 
-    #[tokio::test]
-    async fn network_autodetect_missing_rtt_reply_does_not_block_login() -> Result<()> {
-        let (_client, server_io) = tokio::io::duplex(1024);
-        let mut server = TokioFramed::new(server_io);
-        let mut manager = AutoDetectManager::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            manager.measure_connect_time(&mut server, USER_CHANNEL, MESSAGE_CHANNEL),
-        )
-        .await??;
-        assert!(manager.snapshot().is_none());
-        Ok(())
-    }
+/// A client that advertises the graphics pipeline with AVC gets it: the server
+/// confirms a capability set and macrdp's H.264 pipeline becomes ready. Guards
+/// upstream's rule that EGFX opens only for a client that advertises it
+/// (#2452), and macrdp's use of the decline hook (#2590) not declining an AVC
+/// client.
+#[cfg(target_os = "macos")] // crate::h264 is macOS-only
+#[tokio::test]
+async fn an_avc_client_gets_the_graphics_pipeline() -> anyhow::Result<()> {
+    let (caps, ready, still_served) = egfx_session(
+        Some(Box::new(NeverDecodes)),
+        std::time::Duration::from_secs(10),
+    )
+    .await?;
+    assert!(
+        caps.is_some(),
+        "the server never confirmed the client's capabilities"
+    );
+    assert!(ready, "macrdp's H.264 pipeline did not become ready");
+    assert!(still_served);
+    Ok(())
+}
 
-    #[test]
-    fn continuous_network_results_refresh_rtt() {
-        let mut manager = AutoDetectManager::new();
-        for _ in 0..2 {
-            let probe = manager.send_rtt_request(1000);
-            let response = AutoDetectResponse::RttResponse {
-                sequence_number: probe.sequence_number(),
-            };
-            assert!(matches!(
-                manager.handle_continuous_response(&response, 1024),
-                Some(AutoDetectRequest::NetworkCharacteristicsResult {
-                    request_type: NETCHAR_RESULT_RTT,
-                    bandwidth_kbps: None,
-                    ..
-                })
-            ));
-            assert!(manager
-                .handle_continuous_response(&response, 1024)
-                .is_none());
-        }
-        assert_eq!(manager.snapshot().unwrap().sample_count, 2);
-    }
+/// A client whose graphics pipeline can't decode AVC (Windows App for Android
+/// advertises AVC_DISABLED on every set) is declined at the channel level: no
+/// CapabilitiesConfirm, the H.264 pipeline stays off, and the connection stays
+/// up on bitmap updates. Confirming and then sending bitmaps made Android
+/// disconnect about 2 s in.
+#[cfg(target_os = "macos")] // crate::h264 is macOS-only
+#[tokio::test]
+async fn a_client_without_avc_is_declined_and_stays_connected() -> anyhow::Result<()> {
+    let (caps, ready, still_served) = egfx_session(None, std::time::Duration::from_secs(3)).await?;
+    assert!(
+        caps.is_none(),
+        "the server confirmed a client that can't decode AVC"
+    );
+    assert!(!ready);
+    assert!(still_served, "the declined client's connection ended");
+    Ok(())
 }

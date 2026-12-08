@@ -30,7 +30,7 @@
 //! issue) so a malformed PDU never tears down the whole RDP session for an opt-in
 //! feature.
 
-use ironrdp_core::{Decode, Encode, EncodeResult, ReadCursor, WriteCursor, impl_as_any};
+use ironrdp_core::{Decode as _, Encode, EncodeResult, ReadCursor, WriteCursor, impl_as_any};
 use ironrdp_dvc::{DvcEncode, DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_pdu::PduResult;
 use ironrdp_rdpsnd::pdu::{AudioFormat, WaveFormat};
@@ -41,13 +41,13 @@ pub const AUDIO_INPUT_CHANNEL_NAME: &str = "AUDIO_INPUT";
 
 /// MS-RDPEAI `MessageId` values (the first byte of every PDU, MS-RDPEAI 2.2.2.1).
 mod msg_id {
-    pub const VERSION: u8 = 0x01;
-    pub const FORMATS: u8 = 0x02;
-    pub const OPEN: u8 = 0x03;
-    pub const OPEN_REPLY: u8 = 0x04;
-    pub const DATA_INCOMING: u8 = 0x05;
-    pub const DATA: u8 = 0x06;
-    pub const FORMAT_CHANGE: u8 = 0x07;
+    pub(super) const VERSION: u8 = 0x01;
+    pub(super) const FORMATS: u8 = 0x02;
+    pub(super) const OPEN: u8 = 0x03;
+    pub(super) const OPEN_REPLY: u8 = 0x04;
+    pub(super) const DATA_INCOMING: u8 = 0x05;
+    pub(super) const DATA: u8 = 0x06;
+    pub(super) const FORMAT_CHANGE: u8 = 0x07;
 }
 
 /// The MS-RDPEAI protocol version macrdp speaks. Version 1 is the lowest there is,
@@ -159,8 +159,8 @@ pub fn choose_capture_format(client_formats: &[AudioFormat]) -> Option<(u32, &Au
 fn formats_body(formats: &[AudioFormat]) -> Vec<u8> {
     let encoded: Vec<u8> = formats.iter().flat_map(encode_to_vec).collect();
     let mut body = Vec::with_capacity(8 + encoded.len());
-    body.extend_from_slice(&(formats.len() as u32).to_le_bytes());
-    body.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+    body.extend_from_slice(&u32::try_from(formats.len()).unwrap_or(u32::MAX).to_le_bytes());
+    body.extend_from_slice(&u32::try_from(encoded.len()).unwrap_or(u32::MAX).to_le_bytes());
     body.extend_from_slice(&encoded);
     body
 }
@@ -185,7 +185,7 @@ fn parse_client_formats(body: &[u8]) -> Vec<AudioFormat> {
     if body.len() < 8 {
         return Vec::new();
     }
-    let num_formats = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+    let num_formats = usize::try_from(u32::from_le_bytes([body[0], body[1], body[2], body[3]])).unwrap_or(usize::MAX);
     // Skip NumFormats + cbSizeFormatsPacket; decode the AUDIO_FORMAT array.
     let mut cursor = ReadCursor::new(&body[8..]);
     let mut out = Vec::with_capacity(num_formats.min(64));
@@ -263,7 +263,7 @@ impl DvcProcessor for AudinServer {
 
     fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {
         // The server speaks first: advertise our protocol version.
-        info!("MS-RDPEAI AUDIO_INPUT channel opened — sending Version");
+        info!("MS-RDPEAI AUDIO_INPUT channel opened \u{2014} sending Version");
         Ok(vec![AudinMsg::new(msg_id::VERSION, OUR_VERSION.to_le_bytes().to_vec())])
     }
 
@@ -271,7 +271,7 @@ impl DvcProcessor for AudinServer {
         // TOLERANT: never propagate — a decode error would tear down the whole
         // session for an opt-in feature.
         let Some((&message_id, body)) = payload.split_first() else {
-            warn!("MS-RDPEAI message empty — ignoring");
+            warn!("MS-RDPEAI message empty \u{2014} ignoring");
             return Ok(Vec::new());
         };
 
@@ -283,7 +283,7 @@ impl DvcProcessor for AudinServer {
                 info!(
                     client_version = client_version.unwrap_or(0),
                     session_version = OUR_VERSION,
-                    "MS-RDPEAI client Version — sending server Sound Formats"
+                    "MS-RDPEAI client Version \u{2014} sending server Sound Formats"
                 );
                 let formats = server_input_formats();
                 Ok(vec![AudinMsg::new(msg_id::FORMATS, formats_body(&formats))])
@@ -293,7 +293,7 @@ impl DvcProcessor for AudinServer {
                 let Some((index, chosen)) = choose_capture_format(&self.client_formats) else {
                     warn!(
                         offered = self.client_formats.len(),
-                        "MS-RDPEAI client offered no 16-bit PCM 44.1 kHz format — not opening the mic"
+                        "MS-RDPEAI client offered no 16-bit PCM 44.1 kHz format \u{2014} not opening the mic"
                     );
                     return Ok(Vec::new());
                 };
@@ -303,7 +303,7 @@ impl DvcProcessor for AudinServer {
                     channels = chosen.n_channels,
                     rate = chosen.n_samples_per_sec,
                     bits = chosen.bits_per_sample,
-                    "MS-RDPEAI client Sound Formats — opening the mic"
+                    "MS-RDPEAI client Sound Formats \u{2014} opening the mic"
                 );
                 let open = open_body(index, &chosen);
                 if let Some(sink) = self.sink.as_mut() {
@@ -315,7 +315,7 @@ impl DvcProcessor for AudinServer {
             msg_id::OPEN_REPLY => {
                 let hr = read_u32(body).unwrap_or(0xFFFF_FFFF);
                 if hr == 0 {
-                    info!("MS-RDPEAI Open Reply S_OK — client will now stream the mic");
+                    info!("MS-RDPEAI Open Reply S_OK \u{2014} client will now stream the mic");
                 } else {
                     warn!(hresult = format_args!("0x{hr:08x}"), "MS-RDPEAI Open Reply failed");
                 }
@@ -327,7 +327,7 @@ impl DvcProcessor for AudinServer {
                 Ok(Vec::new())
             }
             msg_id::DATA => {
-                self.data_bytes += body.len() as u64;
+                self.data_bytes += u64::try_from(body.len()).unwrap_or(u64::MAX);
                 self.data_packets += 1;
                 if self.negotiated_format.is_some()
                     && let Some(sink) = self.sink.as_mut()
@@ -357,7 +357,7 @@ impl DvcProcessor for AudinServer {
                     .cloned();
                 match format {
                     Some(format) => {
-                        info!(index, "MS-RDPEAI Format Change — continuing in the new format");
+                        info!(index, "MS-RDPEAI Format Change \u{2014} continuing in the new format");
                         if let Some(sink) = self.sink.as_mut() {
                             sink.on_format(&format);
                         }
@@ -366,7 +366,7 @@ impl DvcProcessor for AudinServer {
                     None => {
                         warn!(
                             index,
-                            "MS-RDPEAI Format Change to an unsupported format — dropping the mic audio"
+                            "MS-RDPEAI Format Change to an unsupported format \u{2014} dropping the mic audio"
                         );
                         self.negotiated_format = None;
                     }
@@ -376,7 +376,7 @@ impl DvcProcessor for AudinServer {
             other => {
                 debug!(
                     message_id = format_args!("0x{other:02x}"),
-                    "MS-RDPEAI message not handled — ignoring"
+                    "MS-RDPEAI message not handled \u{2014} ignoring"
                 );
                 Ok(Vec::new())
             }
@@ -391,4 +391,169 @@ impl DvcServerProcessor for AudinServer {}
 /// the processor never asks the event loop to open anything.
 pub trait AudinServerFactory: Send {
     fn build_processor(&self) -> AudinServer;
+}
+
+/// (macrdp 25) Attaches [`AudinServer`] to each connection through upstream's
+/// [`DynamicChannelFactory`](crate::DynamicChannelFactory).
+pub(crate) struct AudinChannelFactory {
+    factory: Box<dyn AudinServerFactory>,
+}
+
+impl AudinChannelFactory {
+    pub(crate) fn new(factory: Box<dyn AudinServerFactory>) -> Self {
+        Self { factory }
+    }
+}
+
+impl crate::DynamicChannelFactory for AudinChannelFactory {
+    fn attach(&self, channels: ironrdp_dvc::DrdynvcServer) -> ironrdp_dvc::DrdynvcServer {
+        channels.with_dynamic_channel(self.factory.build_processor())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironrdp_dvc::DrdynvcServer;
+
+    use super::*;
+    use crate::DynamicChannelFactory as _;
+
+    struct Factory;
+
+    impl AudinServerFactory for Factory {
+        fn build_processor(&self) -> AudinServer {
+            AudinServer::new(None)
+        }
+    }
+
+    #[test]
+    fn the_channel_opens_by_itself_at_version_1() {
+        let drdynvc = AudinChannelFactory::new(Box::new(Factory)).attach(DrdynvcServer::new());
+        assert!(drdynvc.get_channel_id_by_type::<AudinServer>().is_some());
+
+        let mut server = Factory.build_processor();
+        let out: Vec<Vec<u8>> = server
+            .start(1)
+            .unwrap()
+            .iter()
+            .map(|m| ironrdp_core::encode_vec(m.as_ref()).unwrap())
+            .collect();
+        assert_eq!(out, vec![vec![msg_id::VERSION, 1, 0, 0, 0]]);
+    }
+
+    /// The whole handshake with upstream's own AUDIO_INPUT client (Version,
+    /// Formats, Open, Open Reply), then one captured packet through the client's
+    /// data path to the sink, intact and in the negotiated format. Guards the
+    /// microphone against an upstream change to the RDPEAI client or PDUs (it
+    /// changed in #2481) silently stopping it, as a decoder change once did to
+    /// USB redirection.
+    #[test]
+    fn the_whole_handshake_with_upstream_s_client_delivers_audio() {
+        use std::sync::{Arc, Mutex};
+
+        use ironrdp_core::{Decode as _, ReadCursor};
+        use ironrdp_dvc::pdu::{DrdynvcClientPdu, DrdynvcDataPdu};
+        use ironrdp_rdpeai::client::{AudioPacketSink, RdpeaiCaptureHandler, RdpeaiClient};
+
+        #[derive(Clone, Default)]
+        struct Recorded {
+            format: Arc<Mutex<Option<AudioFormat>>>,
+            data: Arc<Mutex<Vec<u8>>>,
+        }
+        impl AudinSampleSink for Recorded {
+            fn on_format(&mut self, format: &AudioFormat) {
+                *self.format.lock().unwrap() = Some(format.clone());
+            }
+            fn on_data(&mut self, data: &[u8]) {
+                self.data.lock().unwrap().extend_from_slice(data);
+            }
+        }
+
+        struct Capture {
+            formats: Vec<AudioFormat>,
+            sink: Arc<Mutex<Option<AudioPacketSink>>>,
+        }
+        impl RdpeaiCaptureHandler for Capture {
+            fn supported_formats(&self) -> &[AudioFormat] {
+                &self.formats
+            }
+            fn open(
+                &mut self,
+                _capture_format: &AudioFormat,
+                _encode_format: &AudioFormat,
+                _packet_size: usize,
+                sink: AudioPacketSink,
+            ) -> i32 {
+                *self.sink.lock().unwrap() = Some(sink);
+                0
+            }
+            fn set_format(&mut self, _encode_format: &AudioFormat, _packet_size: usize) -> bool {
+                true
+            }
+            fn close(&mut self) {}
+        }
+
+        let stereo = pcm_format(2, PCM_SAMPLE_RATE);
+        let recorded = Recorded::default();
+        let mut server = AudinServer::new(Some(Box::new(recorded.clone())));
+        let capture_sink = Arc::new(Mutex::new(None));
+        let uplinked = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&uplinked);
+        let mut client = RdpeaiClient::new(
+            Box::new(Capture {
+                formats: vec![stereo.clone()],
+                sink: Arc::clone(&capture_sink),
+            }),
+            Box::new(move |_, messages| {
+                recorder.lock().unwrap().extend(messages);
+                Ok(())
+            }),
+        );
+
+        let encode = |messages: Vec<DvcMessage>| -> Vec<Vec<u8>> {
+            messages
+                .iter()
+                .map(|m| ironrdp_core::encode_vec(m.as_ref()).unwrap())
+                .collect()
+        };
+        // What the client sends on its uplink (Open Reply, data), in order.
+        let drain_uplink = |server: &mut AudinServer| {
+            for message in uplinked.lock().unwrap().drain(..) {
+                let encoded = message.encode_unframed_pdu().unwrap();
+                let DrdynvcClientPdu::Data(DrdynvcDataPdu::Data(data)) =
+                    DrdynvcClientPdu::decode(&mut ReadCursor::new(&encoded)).unwrap()
+                else {
+                    panic!("expected DVC data on the uplink");
+                };
+                let _ = server.process(1, data.data()).unwrap();
+            }
+        };
+
+        // Exchange messages until neither side has anything more to say.
+        client.start(1).unwrap();
+        let mut to_client = encode(server.start(1).unwrap());
+        for _ in 0..10 {
+            if to_client.is_empty() {
+                break;
+            }
+            let mut to_server = Vec::new();
+            for message in to_client.drain(..) {
+                to_server.extend(encode(client.process(1, &message).unwrap()));
+            }
+            for message in to_server {
+                to_client.extend(encode(server.process(1, &message).unwrap()));
+            }
+            drain_uplink(&mut server);
+        }
+        let mut sink = capture_sink
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the server never opened the client's capture");
+
+        sink(vec![5u8; 64]);
+        drain_uplink(&mut server);
+        assert_eq!(*recorded.format.lock().unwrap(), Some(stereo));
+        assert_eq!(*recorded.data.lock().unwrap(), vec![5u8; 64]);
+    }
 }

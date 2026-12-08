@@ -9,7 +9,6 @@ pub mod pdu;
 use std::collections::{HashMap, VecDeque};
 
 use backend::{ClipboardFileSnapshot, CliprdrBackend};
-use std::sync::Arc;
 use ironrdp_core::{AsAny, EncodeResult, IntoOwned as _, decode};
 use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_pdu::{PduResult, decode_err, encode_err};
@@ -23,6 +22,7 @@ use pdu::{
     FileContentsResponse, FileDescriptor, FormatDataRequest, FormatListResponse, LockDataId, OwnedFormatDataResponse,
     PackedFileList,
 };
+use std::sync::Arc;
 use tracing::{debug, error, trace, warn};
 
 #[rustfmt::skip] // do not reorder
@@ -67,6 +67,9 @@ pub(crate) struct FileTransferState {
     /// When this request was sent (milliseconds from backend clock).
     /// Used for stale request cleanup.
     pub sent_at_ms: u64,
+    /// The clipDataId the request was sent under, if any.
+    /// A lock with a request still outstanding is in use by a download.
+    pub clip_data_id: Option<u32>,
 }
 
 /// State of a clipboard lock
@@ -99,10 +102,29 @@ pub(crate) struct OutgoingLock {
     /// used for max_lifetime enforcement.
     pub created_at_ms: u64,
 
-    /// Last time this lock was used for a FileContentsRequest
+    /// Last time a FileContentsRequest was sent, or its response arrived, under this lock
     /// (milliseconds from backend clock).
     /// Updated to prevent timeout during active transfers.
     pub last_used_at_ms: u64,
+
+    /// Whether a FileContentsRequest has been sent under this lock, so a download used it.
+    pub used: bool,
+
+    /// Whether this lock was kept when the local side took clipboard ownership, because a
+    /// download was still using it.
+    /// Such a lock is released once it has no outstanding request and has been quiet for
+    /// [`KEPT_LOCK_INACTIVITY_MS`], not after the usual inactivity timeout.
+    ///
+    /// INVARIANT: `kept_past_local_copy` implies `state` is [`LockState::Expired`].
+    pub kept_past_local_copy: bool,
+}
+
+/// Returns whether a FileContentsRequest sent under `clip_data_id` is still awaiting its
+/// response.
+fn has_outstanding_request(requests: &HashMap<u32, FileTransferState>, clip_data_id: u32) -> bool {
+    requests
+        .values()
+        .any(|request| request.clip_data_id == Some(clip_data_id))
 }
 
 /// Detects if a filename contains an absolute path.
@@ -364,7 +386,9 @@ pub trait Role: core::fmt::Debug + Send + 'static {
 /// Per MS-RDPECLIP 3.1.5.3.2, clipboard changes should auto-unlock, but
 /// malicious or buggy implementations may not comply. This limit provides
 /// defense-in-depth protection.
-const MAX_LOCKED_FILE_LISTS: usize = 100;
+///
+/// Backends keeping their own per-lock state can use it to stay within the same bound.
+pub const MAX_LOCKED_FILE_LISTS: usize = 100;
 
 /// Maximum number of outgoing clipboard locks we will create.
 ///
@@ -373,6 +397,20 @@ const MAX_LOCKED_FILE_LISTS: usize = 100;
 /// growth of `outgoing_locks` if the application repeatedly creates locks
 /// without unlocking them.
 const MAX_OUTGOING_LOCKS: usize = 100;
+
+/// How recent a lock's last request or response must be for the lock to count as in use
+/// when the local side takes clipboard ownership, even with no request outstanding.
+///
+/// A download fetches its files with sequential requests, so between one response and the
+/// next request nothing is outstanding; this window covers that gap.
+const LOCK_IN_USE_WINDOW_MS: u64 = 10_000;
+
+/// How long a lock kept past a local file copy may go quiet, with no request outstanding,
+/// before the timeout sweep releases it.
+///
+/// It equals [`LOCK_IN_USE_WINDOW_MS`] for the same reason: a shorter wait could release
+/// the lock in the gap between two requests of a download still in progress.
+const KEPT_LOCK_INACTIVITY_MS: u64 = 10_000;
 
 /// Maximum number of pending (unanswered) file contents requests.
 ///
@@ -519,12 +557,12 @@ pub struct Cliprdr<R: Role> {
     /// This allows us to serve file requests even after the clipboard changes.
     locked_file_lists: HashMap<u32, PackedFileList>,
 
-    /// Tracks last FileContentsRequest activity per locked file list.
-    /// Maps clipDataId -> last activity timestamp (ms from backend clock).
-    /// Initialized when a Lock PDU is received; updated on each incoming
-    /// FileContentsRequest that references the clipDataId. Used by the
-    /// cleanup sweep to detect abandoned uploads.
-    locked_file_list_activity: HashMap<u32, u64>,
+    /// FIFO insertion order for [`Self::locked_file_lists`] so that exceeding
+    /// [`MAX_LOCKED_FILE_LISTS`] evicts the oldest lock and notifies the backend.
+    ///
+    /// INVARIANT: Contains the exact keys of [`Self::locked_file_lists`] without
+    /// duplicates, ordered from oldest to newest lock.
+    locked_file_list_order: VecDeque<u32>,
 
     /// Timeout for individual file contents requests.
     /// Requests older than this are removed and the backend receives a
@@ -598,7 +636,7 @@ impl<R: Role> Cliprdr<R> {
     /// ## Parameters
     /// - `inactivity_timeout`: Cleanup expired locks with no FileContentsRequest for this duration
     /// - `max_lifetime`: Force cleanup after this duration regardless of activity
-    /// - `transfer_timeout`: Timeout for individual file contents requests and upload inactivity
+    /// - `transfer_timeout`: Timeout for individual outgoing file contents requests.
     ///
     /// Callers must drive [`Self::drive_timeouts()`] from a periodic timer (e.g., every 5 seconds).
     pub fn with_all_config(
@@ -632,7 +670,7 @@ impl<R: Role> Cliprdr<R> {
             lock_inactivity_timeout: inactivity_timeout,
             lock_max_lifetime: max_lifetime,
             locked_file_lists: HashMap::new(),
-            locked_file_list_activity: HashMap::new(),
+            locked_file_list_order: VecDeque::new(),
             transfer_timeout,
             _marker: core::marker::PhantomData,
         }
@@ -654,6 +692,14 @@ impl<R: Role> Cliprdr<R> {
 
     fn build_format_list(&self, formats: &[ClipboardFormat]) -> EncodeResult<FormatList<'static>> {
         FormatList::new_unicode(formats, self.are_long_format_names_enabled())
+    }
+
+    /// Whether the clipboard channel finished its initialization.
+    ///
+    /// Only [`Self::initiate_copy`] and [`Self::request_file_contents`] (which answers with a
+    /// failure) accept being called before.
+    pub fn is_ready(&self) -> bool {
+        self.state == CliprdrState::Ready
     }
 
     /// Returns an error if the clipboard channel is not in Ready state.
@@ -809,7 +855,7 @@ impl<R: Role> Cliprdr<R> {
         // because the remote rejected our clipboard and no further responses for
         // those requests will arrive.
 
-        let formats = format_list.get_formats(self.are_long_format_names_enabled())?;
+        let formats = format_list.received_formats(self.are_long_format_names_enabled())?;
 
         // Notify backend of available formats
         self.backend.on_remote_copy(&formats);
@@ -861,15 +907,10 @@ impl<R: Role> Cliprdr<R> {
     /// [`CliprdrBackend::on_format_data_request`] is called by [`Cliprdr`].
     ///
     /// If data is not available anymore, an error response should be sent instead.
-    pub fn submit_format_data(
-        &mut self,
-        response: OwnedFormatDataResponse,
-    ) -> PduResult<CliprdrSvcMessages<R>> {
+    pub fn submit_format_data(&mut self, response: OwnedFormatDataResponse) -> PduResult<CliprdrSvcMessages<R>> {
         self.require_ready("submit_format_data")?;
         self.local_format_pending = false;
-        let mut messages = vec![into_cliprdr_message(ClipboardPdu::FormatDataResponse(
-            response,
-        ))];
+        let mut messages = vec![into_cliprdr_message(ClipboardPdu::FormatDataResponse(response))];
         while !self.local_format_pending {
             let Some((generation, request)) = self.local_format_queue.pop_front() else {
                 break;
@@ -896,8 +937,7 @@ impl<R: Role> Cliprdr<R> {
         // having to know about the format.
         if Some(request.format) == self.local_drop_effect_format_id {
             const DROPEFFECT_COPY: u32 = 0x0000_0001;
-            let response =
-                OwnedFormatDataResponse::new_data(DROPEFFECT_COPY.to_le_bytes().to_vec());
+            let response = OwnedFormatDataResponse::new_data(DROPEFFECT_COPY.to_le_bytes().to_vec());
             let pdu = ClipboardPdu::FormatDataResponse(response);
             return Ok(vec![into_cliprdr_message(pdu)]);
         }
@@ -910,8 +950,7 @@ impl<R: Role> Cliprdr<R> {
                     file_count = file_list.files.len(),
                     "Responding to FileGroupDescriptorW request with stored file list"
                 );
-                let response = OwnedFormatDataResponse::new_file_list(file_list)
-                    .map_err(|e| encode_err!(e))?;
+                let response = OwnedFormatDataResponse::new_file_list(file_list).map_err(|e| encode_err!(e))?;
                 let pdu = ClipboardPdu::FormatDataResponse(response);
                 return Ok(vec![into_cliprdr_message(pdu)]);
             } else {
@@ -1030,8 +1069,10 @@ impl<R: Role> Cliprdr<R> {
         // receive response with contents via `FormatDataResponse` PDU.
         // Track the request so we can correlate the response correctly.
         let is_file_list = Some(requested_format) == self.remote_file_list_format_id;
-        self.pending_format_data_requests
-            .push_back(PendingFormatDataRequest { is_file_list, clip_data_id: self.current_lock_id });
+        self.pending_format_data_requests.push_back(PendingFormatDataRequest {
+            is_file_list,
+            clip_data_id: self.current_lock_id,
+        });
 
         if is_file_list {
             trace!(format_id = ?requested_format, "User initiated paste for FileGroupDescriptorW");
@@ -1137,6 +1178,8 @@ impl<R: Role> Cliprdr<R> {
             state: LockState::Active,
             created_at_ms: now,
             last_used_at_ms: now,
+            used: false,
+            kept_past_local_copy: false,
         };
 
         // Store in outgoing locks map
@@ -1201,7 +1244,9 @@ impl<R: Role> Cliprdr<R> {
     /// Retain one immutable remote-file consumer. The maximum lock lifetime
     /// still applies. Paired releases may arrive after a local clipboard copy.
     pub fn retain_remote_lock(&mut self, id: u32) -> bool {
-        if !self.outgoing_locks.contains_key(&id) { return false; }
+        if !self.outgoing_locks.contains_key(&id) {
+            return false;
+        }
         let count = self.remote_leases.entry(id).or_default();
         *count = count.saturating_add(1);
         true
@@ -1209,44 +1254,134 @@ impl<R: Role> Cliprdr<R> {
     /// Release one consumer; another reader of the same lock keeps its lease.
     pub fn release_remote_lock(&mut self, id: u32) {
         match self.remote_leases.get_mut(&id) {
-            Some(count) if *count > 1 => { *count -= 1; return; }
-            Some(_) => { self.remote_leases.remove(&id); }
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                return;
+            }
+            Some(_) => {
+                self.remote_leases.remove(&id);
+            }
             None => return,
         }
         if let Some(lock) = self.outgoing_locks.get_mut(&id) {
-            lock.state = LockState::Expired { expired_at_ms: self.backend.now_ms() };
+            lock.state = LockState::Expired {
+                expired_at_ms: self.backend.now_ms(),
+            };
         }
     }
-    /// Release unleased locks before advertising a local file copy, retaining
-    /// explicitly owned remote readers until their final consumer releases.
+
+    /// Immediately sends `Unlock` PDUs for — and drops — every outgoing clipboard lock no
+    /// download is still using.
+    ///
+    /// Outgoing locks are created when we download files from the remote: each asks the
+    /// Shared Clipboard Owner to retain File Stream data so we can keep pulling it even
+    /// after the clipboard changes ([MS-RDPECLIP 2.2.4.1][lock-pdu]). They are normally
+    /// released lazily by the inactivity sweep in [`Self::drive_timeouts`], so concurrent
+    /// downloads that outlive a *remote* clipboard change aren't aborted.
+    ///
+    /// When the **local** side takes clipboard ownership itself (initiating a file copy),
+    /// those locks point at data we are replacing. Leaving them held while we advertise a
+    /// fresh `FormatList` makes the server track a lock for a download that will never
+    /// finish; some servers (notably Windows `rdpclip.exe`) react badly to that overlap.
+    /// Releasing them up front keeps the lock/ownership state consistent.
+    ///
+    /// A lock a download is still using is the exception, because releasing it makes the
+    /// remote drop the File Stream data mid-transfer, and keeping that data available after
+    /// a clipboard change is what the lock is for, per [MS-RDPECLIP 2.2.4.1, "Lock Clipboard
+    /// Data PDU (CLIPRDR_LOCK_CLIPDATA)"][lock-pdu].
+    /// A lock is in use when a FileContentsRequest under it is outstanding, or when its last
+    /// request or response is within [`LOCK_IN_USE_WINDOW_MS`].
+    /// Such a lock is marked expired and kept, and [`Self::drive_timeouts`] releases it once
+    /// nothing under it is outstanding and it has been quiet for [`KEPT_LOCK_INACTIVITY_MS`].
+    ///
+    /// A kept lock overlaps our own clipboard ownership, which the previous paragraph avoids,
+    /// so the overlap is bounded: it lasts while the download runs and at most
+    /// [`KEPT_LOCK_INACTIVITY_MS`] past its last response, the gap a download may leave
+    /// between two requests.
+    /// An outstanding request cannot hold the lock indefinitely, because the stale request
+    /// sweep drops it after the transfer timeout, and the maximum lock lifetime still applies.
+    ///
+    /// A kept lock is not reported to [`CliprdrBackend::on_outgoing_locks_expired`], which
+    /// is for a remote clipboard change, so a backend does not abort the download using it.
+    /// The backend learns of it through [`CliprdrBackend::on_outgoing_locks_cleared`] when the
+    /// sweep releases it.
+    ///
+    /// Returns the `Unlock` PDUs to send (these must precede the new `FormatList` on the
+    /// wire); empty when no locks are released.
+    ///
+    /// [lock-pdu]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/150bac72-bc7f-42e5-9e8e-cb5a0ddc7dbc
     fn release_outgoing_locks(&mut self) -> Vec<SvcMessage> {
-        let now = self.backend.now_ms();
-        let cleared: Vec<u32> = self.outgoing_locks.keys().copied().filter(|id| !self.remote_leases.contains_key(id)).collect();
-        for lock in self.outgoing_locks.values_mut() { lock.state = LockState::Expired { expired_at_ms: now }; }
-        for id in &cleared { self.outgoing_locks.remove(id); self.locked_remote_file_lists.remove(id); }
-        self.current_lock_id = None;
-        let messages = cleared.iter().map(|id| into_cliprdr_message(ClipboardPdu::UnlockData(LockDataId(*id)))).collect();
-        if !cleared.is_empty() {
-            let ids: Vec<LockDataId> = cleared.iter().map(|id| LockDataId(*id)).collect();
-            self.backend.on_outgoing_locks_cleared(&ids);
+        if self.outgoing_locks.is_empty() {
+            return Vec::new();
         }
+        self.current_lock_id = None;
+
+        let now = self.backend.now_ms();
+        let requests = &self.sent_file_contents_requests;
+        let mut released = Vec::new();
+        let mut kept_count = 0usize;
+        self.outgoing_locks.retain(|&clip_data_id, lock| {
+            let in_use = self.remote_leases.contains_key(&clip_data_id)
+                || (lock.used && now.saturating_sub(lock.last_used_at_ms) < LOCK_IN_USE_WINDOW_MS)
+                || has_outstanding_request(requests, clip_data_id);
+            if in_use {
+                lock.kept_past_local_copy = true;
+                if matches!(lock.state, LockState::Active) {
+                    lock.state = LockState::Expired { expired_at_ms: now };
+                }
+                kept_count += 1;
+            } else {
+                released.push(LockDataId(clip_data_id));
+            }
+            in_use
+        });
+
+        if 0 < kept_count {
+            debug!(
+                count = kept_count,
+                "Keeping outgoing locks a download is still using past taking clipboard ownership"
+            );
+        }
+
+        if released.is_empty() {
+            return Vec::new();
+        }
+
+        for id in &released {
+            // The remote releases its File Stream data on Unlock, so the snapshot we
+            // validated against goes with it.
+            self.locked_remote_file_lists.remove(&id.0);
+        }
+
+        debug!(
+            count = released.len(),
+            "Releasing outgoing locks before taking clipboard ownership"
+        );
+
+        let messages = released
+            .iter()
+            .map(|id| into_cliprdr_message(ClipboardPdu::UnlockData(LockDataId(id.0))))
+            .collect();
+
+        self.backend.on_outgoing_locks_cleared(&released);
+
         messages
     }
 
-    /// Lazily runs periodic cleanup during normal API activity.
+    /// Releases expired outgoing locks and fails stale outgoing file requests.
     ///
-    /// Cleans up expired locks, stale file contents requests, and inactive
-    /// locked file list snapshots in a single throttled sweep.
-    ///
-    /// Fast paths:
-    /// Processes expired locks, stale file transfers, and abandoned uploads.
-    ///
-    /// This method performs three cleanup sweeps:
+    /// This method performs two cleanup sweeps:
     /// 1. **Outgoing locks**: Sends Unlock PDUs for locks that have exceeded their inactivity
     ///    timeout (default 60s) or max lifetime (default 2h)
     /// 2. **Stale requests**: Removes file contents requests older than `transfer_timeout` and
     ///    sends synthetic error responses to the backend
-    /// 3. **Abandoned uploads**: Cleans up locked file list snapshots with no recent activity
+    ///
+    /// Incoming snapshots remain locked until the peer sends an Unlock Clipboard Data PDU,
+    /// per [MS-RDPECLIP 3.1.5.3.2, "Processing a Lock Clipboard Data PDU"][locking]
+    /// (bounded by [`MAX_LOCKED_FILE_LISTS`], which evicts the oldest lock as a
+    /// defense-in-depth cap against peers that never unlock).
+    ///
+    /// [locking]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/597dee8c-ea46-474c-b2de-2a843932b10c
     ///
     /// Callers must drive this method from a periodic timer in their event loop
     /// (e.g., every 5 seconds). The returned PDUs must be sent on the CLIPRDR channel.
@@ -1281,30 +1416,30 @@ impl<R: Role> Cliprdr<R> {
                 expired_ids.push(*clip_data_id);
                 continue;
             }
+            // A lock kept past our own clipboard ownership is never released for inactivity
+            // while a download still has a request outstanding under it.
+            let download_in_flight =
+                lock.kept_past_local_copy && has_outstanding_request(&self.sent_file_contents_requests, *clip_data_id);
+
             if matches!(lock.state, LockState::Expired { .. }) {
                 let total_lifetime_ms = now.saturating_sub(lock.created_at_ms);
                 let time_since_activity_ms = now.saturating_sub(lock.last_used_at_ms);
+                let allowed_inactivity_ms = if lock.kept_past_local_copy {
+                    inactivity_timeout_ms.min(KEPT_LOCK_INACTIVITY_MS)
+                } else {
+                    inactivity_timeout_ms
+                };
 
-                if self.remote_leases.contains_key(clip_data_id) && total_lifetime_ms < max_lifetime_ms {
+                if self.remote_leases.contains_key(clip_data_id) {
                     continue;
                 }
-                // Rule 1: Cleanup if inactive for inactivity_timeout (60s)
-                if inactivity_timeout_ms <= time_since_activity_ms {
+                // Rule 1: Cleanup if inactive for inactivity_timeout (60s), or a short
+                // while for a lock kept past our own clipboard ownership.
+                if !download_in_flight && allowed_inactivity_ms <= time_since_activity_ms {
                     debug!(
                         clip_data_id,
                         inactive_secs = time_since_activity_ms / 1000,
                         "Lock inactive, sending Unlock PDU"
-                    );
-                    expired_ids.push(*clip_data_id);
-                    continue;
-                }
-
-                // Rule 2: Force cleanup after max_lifetime since creation (2h)
-                if max_lifetime_ms <= total_lifetime_ms {
-                    warn!(
-                        clip_data_id,
-                        lifetime_secs = total_lifetime_ms / 1000,
-                        "Lock exceeded maximum lifetime, forcing cleanup"
                     );
                     expired_ids.push(*clip_data_id);
                     continue;
@@ -1384,31 +1519,6 @@ impl<R: Role> Cliprdr<R> {
             );
         }
 
-        // Cleanup locked file list snapshots with no recent FileContentsRequest
-        // activity. Notifies backend via on_unlock() for each removed entry so
-        // it can release associated file handles and resources.
-        let stale_lock_ids: Vec<u32> = self
-            .locked_file_list_activity
-            .iter()
-            .filter(|(_, last_activity)| transfer_timeout_ms <= now.saturating_sub(**last_activity))
-            .map(|(clip_data_id, _)| *clip_data_id)
-            .collect();
-
-        for clip_data_id in &stale_lock_ids {
-            self.locked_file_lists.remove(clip_data_id);
-            self.locked_file_list_activity.remove(clip_data_id);
-            warn!(
-                clip_data_id,
-                timeout_secs = transfer_timeout_ms / 1000,
-                "Locked file list timed out due to upload inactivity, sending unlock to backend"
-            );
-            self.backend.on_unlock(LockDataId(*clip_data_id));
-        }
-
-        if !stale_lock_ids.is_empty() {
-            debug!(count = stale_lock_ids.len(), "Upload inactivity cleanup completed");
-        }
-
         Ok(messages.into())
     }
 
@@ -1484,6 +1594,7 @@ impl<R: Role> Cliprdr<R> {
         if let Some(clip_data_id) = request.data_id {
             if let Some(lock) = self.outgoing_locks.get_mut(&clip_data_id) {
                 lock.last_used_at_ms = self.backend.now_ms();
+                lock.used = true;
                 trace!(
                     clip_data_id,
                     stream_id = request.stream_id,
@@ -1515,10 +1626,10 @@ impl<R: Role> Cliprdr<R> {
         // [MS-RDPECLIP] 3.1.5.4.6 - A request carrying a clipDataId is serviced
         // from the locked File Stream data, so it is validated against the list
         // that data came with rather than the current remote clipboard.
-        let file_list = request
-            .data_id
-            .and_then(|clip_data_id| self.locked_remote_file_lists.get(&clip_data_id))
-            .or(self.remote_file_list.as_ref());
+        let file_list = match request.data_id {
+            Some(id) => self.locked_remote_file_lists.get(&id),
+            None => self.remote_file_list.as_ref(),
+        };
 
         if let Some(file_list) = file_list {
             if file_list.files.len() <= validated_file_index {
@@ -1583,6 +1694,7 @@ impl<R: Role> Cliprdr<R> {
                 file_index: validated_file_index,
                 flags: request.flags,
                 sent_at_ms: self.backend.now_ms(),
+                clip_data_id: request.data_id,
             },
         );
 
@@ -1647,9 +1759,15 @@ impl<R: Role> Cliprdr<R> {
         // Reject the entire copy and clear the remote clipboard instead.
         let invalid = files.iter().any(|file| {
             let wire_len = file.name.encode_utf16().count()
-                + file.relative_path.as_ref().filter(|p| !p.is_empty())
+                + file
+                    .relative_path
+                    .as_ref()
+                    .filter(|p| !p.is_empty())
                     .map_or(0, |path| path.encode_utf16().count() + 1);
-            let first = file.relative_path.as_deref().filter(|p| !p.is_empty())
+            let first = file
+                .relative_path
+                .as_deref()
+                .filter(|p| !p.is_empty())
                 .unwrap_or(&file.name);
             file.name.is_empty()
                 || file.name.contains('\0')
@@ -1767,21 +1885,31 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                     return Ok(Vec::new());
                 }
 
-                // Defense-in-depth: Limit number of locked file lists to prevent memory exhaustion
-                // from malicious remotes sending unlimited Lock PDUs
-                if MAX_LOCKED_FILE_LISTS <= self.locked_file_lists.len() {
-                    warn!(
-                        clip_data_id = id.0,
-                        current_locks = self.locked_file_lists.len(),
-                        "Too many locked file lists, rejecting new lock request"
-                    );
-                    return Ok(Vec::new());
-                }
-
                 if let Some(ref file_list) = self.local_file_list {
+                    let snapshot = file_list.clone();
+                    if MAX_LOCKED_FILE_LISTS <= self.locked_file_lists.len() {
+                        // locked_file_list_order holds the exact keys of locked_file_lists.
+                        let evicted_id = self
+                            .locked_file_list_order
+                            .pop_front()
+                            .expect("locked_file_list_order is non-empty when locked_file_lists is at capacity");
+                        // Intentional bounded-memory deviation from [MS-RDPECLIP] 3.1.5.3.2:
+                        // when a peer exceeds MAX_LOCKED_FILE_LISTS without unlocking, evict
+                        // the oldest snapshot and notify the backend so later requests for
+                        // the evicted lock fail with CB_RESPONSE_FAIL per 3.1.5.4.6.
+                        self.locked_file_lists.remove(&evicted_id);
+                        warn!(
+                            evicted_clip_data_id = evicted_id,
+                            clip_data_id = id.0,
+                            max_locks = MAX_LOCKED_FILE_LISTS,
+                            "Too many locked file lists, evicting oldest lock"
+                        );
+                        self.backend.on_unlock(LockDataId(evicted_id));
+                    }
                     debug!(clip_data_id = id.0, "Locking clipboard with file list snapshot");
-                    self.locked_file_lists.insert(id.0, file_list.clone());
-                    self.locked_file_list_activity.insert(id.0, self.backend.now_ms());
+                    self.locked_file_lists.insert(id.0, snapshot);
+                    self.locked_file_list_order.push_back(id.0);
+                    debug_assert_eq!(self.locked_file_list_order.len(), self.locked_file_lists.len());
                 } else {
                     // This is expected when the local side has no file list (e.g., browser
                     // client with no pending upload). Per [MS-RDPECLIP] 3.1.5.3.2, the
@@ -1798,7 +1926,8 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                 // [MS-RDPECLIP] 3.1.5.3.4 - Processing an Unlock Clipboard Data PDU
                 // Release the file list snapshot associated with this clipDataId.
                 if self.locked_file_lists.remove(&id.0).is_some() {
-                    self.locked_file_list_activity.remove(&id.0);
+                    self.locked_file_list_order.retain(|&locked_id| locked_id != id.0);
+                    debug_assert_eq!(self.locked_file_list_order.len(), self.locked_file_lists.len());
                     debug!(
                         clip_data_id = id.0,
                         "Unlocking clipboard and releasing file list snapshot"
@@ -1836,6 +1965,13 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                 let is_file_list_response = pending.is_some_and(|request| request.is_file_list);
 
                 if is_file_list_response {
+                    // The original lock can expire while its unnumbered reply is
+                    // queued. Never recreate a released snapshot or hand it to a reader.
+                    if response_lock.is_some_and(|id| !self.outgoing_locks.contains_key(&id)) {
+                        self.backend
+                            .on_format_data_response(OwnedFormatDataResponse::new_error());
+                        return Ok(Vec::new());
+                    }
                     if response.is_error() {
                         warn!("FileGroupDescriptorW request failed");
                         self.backend.on_format_data_response(response);
@@ -1881,10 +2017,11 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                                     file_count = file_list.files.len(),
                                     "Received FileGroupDescriptorW from remote"
                                 );
-                                // Notify backend with file metadata and the current lock ID
-                                // (if locking was negotiated). The lock is already held at this point.
+                                // Lease the request's original lock before publishing the snapshot.
                                 if self.backend.retain_remote_file_lists() {
-                                    if let Some(id) = response_lock { self.retain_remote_lock(id); }
+                                    if let Some(id) = response_lock {
+                                        self.retain_remote_lock(id);
+                                    }
                                 }
                                 self.backend.on_remote_file_list(&file_list.files, response_lock);
 
@@ -1893,9 +2030,9 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                                 // validating against it after the clipboard changes.
                                 //
                                 // Defense-in-depth: `locked_remote_file_lists` keys are always a
-                                // subset of `outgoing_locks` keys (insertion requires
-                                // `current_lock_id`, which only exists for a live outgoing lock,
-                                // itself capped at `MAX_OUTGOING_LOCKS` by `send_lock`), so the
+                                // subset of `outgoing_locks` keys (the original request lock
+                                // was checked above, and `send_lock` bounds outstanding locks
+                                // at `MAX_OUTGOING_LOCKS`), so the
                                 // cap below cannot be reached by growth today. It guards against
                                 // that invariant drifting apart in the future. The existing-key
                                 // check keeps a re-snapshot of the still-current lock (e.g. a
@@ -1919,7 +2056,9 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                                 }
 
                                 // Store the remote file list for FileContentsRequest validation.
-                                if response_lock == self.current_lock_id { self.remote_file_list = Some(file_list); }
+                                if response_lock == self.current_lock_id {
+                                    self.remote_file_list = Some(file_list);
+                                }
 
                                 Ok(Vec::new())
                             }
@@ -1962,9 +2101,6 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                     // Use locked file list snapshot if clipDataId is present
                     match self.locked_file_lists.get(&clip_data_id) {
                         Some(locked_list) => {
-                            // Track activity to prevent inactivity timeout
-                            self.locked_file_list_activity
-                                .insert(clip_data_id, self.backend.now_ms());
                             debug!(
                                 stream_id = request.stream_id,
                                 clip_data_id, "Using locked file list snapshot for FileContentsRequest"
@@ -1972,9 +2108,11 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                             Some(locked_list)
                         }
                         None => {
-                            return Ok(vec![into_cliprdr_message(ClipboardPdu::FileContentsResponse(
-                                FileContentsResponse::new_error(request.stream_id).into_owned()
-                            ))]);
+                            warn!(
+                                stream_id = request.stream_id,
+                                clip_data_id, "Received FileContentsRequest for an unknown clipboard lock"
+                            );
+                            None
                         }
                     }
                 } else {
@@ -2029,6 +2167,15 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
 
                 // Validate this response matches a request we sent
                 if let Some(transfer_state) = self.sent_file_contents_requests.remove(&stream_id) {
+                    // A response is activity on its lock, as the request was: the next
+                    // request of a download follows it, not the previous request.
+                    if let Some(lock) = transfer_state
+                        .clip_data_id
+                        .and_then(|clip_data_id| self.outgoing_locks.get_mut(&clip_data_id))
+                    {
+                        lock.last_used_at_ms = self.backend.now_ms();
+                    }
+
                     debug!(
                         stream_id,
                         file_index = transfer_state.file_index,
@@ -2169,12 +2316,12 @@ impl<R: Role> Cliprdr<R> {
         &self.locked_file_lists
     }
 
-    pub fn __test_locked_file_lists_mut(&mut self) -> &mut HashMap<u32, PackedFileList> {
-        &mut self.locked_file_lists
+    pub fn __test_locked_file_list_order(&self) -> &VecDeque<u32> {
+        &self.locked_file_list_order
     }
 
-    pub fn __test_locked_file_list_activity(&self) -> &HashMap<u32, u64> {
-        &self.locked_file_list_activity
+    pub fn __test_locked_file_lists_mut(&mut self) -> &mut HashMap<u32, PackedFileList> {
+        &mut self.locked_file_lists
     }
 
     pub fn __test_local_file_list(&self) -> &Option<PackedFileList> {

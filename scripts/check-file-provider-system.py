@@ -20,7 +20,10 @@ def main(app,root):
             elif request['op']=='metadata':metadata+=1;body=dict(snapshots=current)
             elif request['op']=='range':
                 ranges+=1;target=next((s for s in current if all(request.get(k)==s[k] for k in ['session','copy','lock','index'])),None)
-                if not connected or target is None:code=503
+                # The broker remains available when a Windows session ends.
+                # An expired copy/lock is a stale item (409), not a domain
+                # outage (503), which can put all subsequent reads in backoff.
+                if not connected or target is None:code=409
                 else:
                     source=data if target['session']=='A' else fresh;offset=request['offset'];length=request['length']
                     body={**{k:target[k] for k in ['session','copy','lock','index']},'offset':offset,'bytes':base64.b64encode(source[offset:offset+min(length,16384)]).decode()}

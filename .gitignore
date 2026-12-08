@@ -19,3 +19,11 @@ Cargo.lock.bak
 
 # Soak run logs (scripts/soak-lossy.sh)
 /soak-lossy-*.log
+
+# Apple signing and notarization credentials
+*.p8
+*.p12
+*.pfx
+*.provisionprofile
+*.keychain-db
+camera-signing.env

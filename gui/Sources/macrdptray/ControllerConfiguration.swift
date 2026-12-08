@@ -35,10 +35,9 @@ extension AppController {
         guard cfg["STATS_ENDPOINT"] == "1" else {
             throw ConfigError.invalid("Display status unavailable: enable Live statistics endpoint in Advanced.")
         }
-        guard let port = UInt16(cfg["STATS_PORT"] ?? "40245"), port > 0 else {
-            throw ConfigError.invalid("Invalid statistics port.")
-        }
-        let (code, data) = try runConfigurationCommand("/usr/bin/nc", ["-w", "1", "127.0.0.1", String(port)], timeout: 2)
+        // Read the user-private socket directly, without passing the path through a shell.
+        let socket = configURL.deletingLastPathComponent().appendingPathComponent("stats.sock").path
+        let (code, data) = try runConfigurationCommand("/usr/bin/nc", ["-U", "-w", "1", socket], timeout: 2)
         guard code == 0 else { throw ConfigError.invalid("Display status unavailable: the local endpoint is not responding.") }
         return try DisplaySnapshot(data: data)
     }

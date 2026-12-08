@@ -23,7 +23,7 @@ class ReleaseTests(unittest.TestCase):
     def test_asset_checksum_commit_and_bundle_are_verified(self):
         data = io.BytesIO()
         with zipfile.ZipFile(data, 'w') as bundle:
-            for name in ['macrdp.app/Contents/MacOS/macrdp', 'macrdpController.app/Contents/MacOS/macrdptray',
+            for name in [*r.MEDIA_COMPONENTS, 'macrdp.app/Contents/MacOS/macrdp', 'macrdpController.app/Contents/MacOS/macrdptray',
                          'CAPABILITIES.json', 'README.md', 'README_CN.md',
                          'macrdp.app/Contents/Helpers/macrdpFiles.app/Contents/MacOS/macrdpFiles',
                          'macrdp.app/Contents/Helpers/macrdpFiles.app/Contents/PlugIns/macrdpFiles.appex/Contents/MacOS/macrdpFilesProvider']:
@@ -39,7 +39,7 @@ class ReleaseTests(unittest.TestCase):
     def test_missing_embedded_provider_executable_rejects_release(self):
         data = io.BytesIO()
         with zipfile.ZipFile(data, 'w') as bundle:
-            for name in ['macrdp.app/Contents/MacOS/macrdp', 'macrdpController.app/Contents/MacOS/macrdptray',
+            for name in [*r.MEDIA_COMPONENTS, 'macrdp.app/Contents/MacOS/macrdp', 'macrdpController.app/Contents/MacOS/macrdptray',
                          'CAPABILITIES.json', 'README.md', 'README_CN.md',
                          'macrdp.app/Contents/Helpers/macrdpFiles.app/Contents/MacOS/macrdpFiles']:
                 bundle.writestr(name, 'test')
@@ -84,6 +84,12 @@ class ReleaseTests(unittest.TestCase):
         self.assertIsNone(r.owner_sha(release('nightly', 1)))
         self.assertIsNone(r.owner_sha(release('v0.10.5', 1, owned=False)))
         self.assertEqual(r.owner_sha(release('v0.10.5-dev', 1)), SHA)
+
+    def test_only_dev_tags_can_stage_and_legacy_tags_can_still_be_cleaned(self):
+        self.assertEqual(r.owner_sha(release('v0.18.0', 1)), SHA)
+        for tag in ['v0.18.0', 'v0.18.0-dev.1', 'v0.18.0-beta', 'v0.18-dev', 'v0.18.0-dev-extra']:
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, 'unsupported version tag'):
+                r.stage('owner/repo', tag, SHA, 'unavailable')
 
     def test_notes_require_reviewed_changelog(self):
         template = '**{tag}**\n[Changes]({changelog_url})\nSource: {source_sha}\n'
@@ -272,6 +278,8 @@ class RepublishTests(unittest.TestCase):
         self.assertEqual(set(harness.records), {2})
         self.assertEqual(harness.records[2]['tag_name'], self.tag)
         self.assertFalse(harness.records[2]['draft'])
+        self.assertTrue(harness.records[2]['prerelease'])
+        self.assertEqual(harness.records[2]['make_latest'], 'false')
         self.assertEqual(r.owner_sha(harness.records[2]), self.new_sha)
 
     def test_failed_download_verification_keeps_old_release_and_assets_untouched(self):

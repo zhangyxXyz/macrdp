@@ -15,11 +15,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // path without touching the status bar (which needs a GUI app context).
     lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
-    /// The server's LaunchAgent label, derived from this controller's own bundle
-    /// id by stripping the ".controller" suffix — so whatever BUNDLE_PREFIX the
-    /// app was built with, the controller drives the matching agent. Falls back
-    /// to the default prefix for unbundled `swift run` during development.
+    /// The signed camera controller can use its team's bundle ID while managing
+    /// an existing server. Older bundles derive the label from the controller ID.
     let label: String = {
+        if let label = Bundle.main.object(forInfoDictionaryKey: "MacrdpServerLaunchAgentLabel") as? String,
+           !label.isEmpty { return label }
         if let bid = Bundle.main.bundleIdentifier, bid.hasSuffix(".controller") {
             return String(bid.dropLast(".controller".count))
         }
@@ -45,8 +45,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var timer: Timer?
 
     /// The tabbed Settings window (SettingsWindow.swift); nil while closed.
-    var settingsWindowController: SettingsWindowController?
-    var configurationIsApplying: Bool { settingsWindowController?.model.isApplying == true }
+    var settingsWindowController: SettingsWindowController? {
+        didSet { if startingAgent { settingsWindowController?.model.isApplying = true } }
+    }
+    private var startingAgent = false
+    var configurationIsApplying: Bool { startingAgent || settingsWindowController?.model.isApplying == true }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         configurationIsApplying ? .terminateCancel : .terminateNow
@@ -73,9 +76,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             self?.refreshGlyph()
         }
-        // After the status item is up, so the welcome's "Show Menu" can open it.
+        // Bring an installed agent's plist up to date (e.g. add ProcessType).
+        // No reload: that would end a connected session. launchd reads the new
+        // plist at the next login, or at the next Start/Restart.
+        if FileManager.default.fileExists(atPath: plistURL.path),
+           let serverApp = locateServerApp() {
+            _ = try? installLaunchAgent(serverApp: serverApp)
+        }
+                // After the status item is up, so the welcome's "Show Menu" can open it.
         DispatchQueue.main.async { [weak self] in
             self?.showFirstLaunchWelcomeIfNeeded()
+            self?.offerSmartcardHandlerUpdateIfNeeded()
         }
     }
 
@@ -86,12 +97,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func agentState() -> (loaded: Bool, pid: Int?) {
         let out = run("/bin/launchctl", ["print", service])
         guard out.code == 0 else { return (false, nil) }
-        if let r = out.stdout.range(of: #"pid = (\d+)"#, options: .regularExpression) {
-            let pid = out.stdout[r].split(separator: "=").last
-                .flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
-            return (true, pid)
-        }
-        return (true, nil)
+        return (true, LaunchAgentStartup.pid(in: out.stdout))
     }
 
     func refreshGlyph() {
@@ -240,11 +246,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         ensureConfigExists()
         let firstInstall = !FileManager.default.fileExists(atPath: plistURL.path)
-        if firstInstall { installLaunchAgent(serverApp: serverApp) }
-        ensureLoaded()
-        _ = run("/bin/launchctl", ["kickstart", "-k", service])
-        refreshGlyph()
-        if firstInstall { remindPermissions() }
+        // A launchd unload can wait for native display restoration. Keep the UI
+        // responsive while preventing concurrent restarts or settings transactions.
+        startingAgent = true
+        settingsWindowController?.model.isApplying = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try self.startLaunchAgent(serverApp: serverApp) }
+            DispatchQueue.main.async {
+                self.startingAgent = false
+                self.settingsWindowController?.model.isApplying = false
+                self.refreshGlyph()
+                switch result {
+                case .success: if firstInstall { self.remindPermissions() }
+                case .failure(let error):
+                    self.alert(style: .warning, "Could not start macrdp", error.localizedDescription)
+                }
+            }
+        }
     }
 
     @objc func stop() {
@@ -255,17 +273,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func restart() { if !configurationIsApplying { start() } }
 
-    func ensureLoaded() {
-        guard !agentState().loaded, FileManager.default.fileExists(atPath: plistURL.path) else { return }
-        // `launchctl bootstrap` intermittently fails with EIO ("Bootstrap
-        // failed: 5: Input/output error") right after a bootout; retry a few
-        // times until the service registers.
-        for _ in 0..<5 {
-            _ = run("/bin/launchctl", ["bootstrap", domain, plistURL.path])
-            if agentState().loaded { break }
-            Thread.sleep(forTimeInterval: 0.5)
+    private func startLaunchAgent(serverApp: URL) throws {
+        let changed = try installLaunchAgent(serverApp: serverApp)
+        try LaunchAgentStartup.start(domain: domain, label: label, plist: plistURL.path, changed: changed) { args in
+            let slow = args[0] == "bootout" || args[0] == "kickstart"
+            let (code, data) = try ConfigurationCommand.run("/bin/launchctl", args,
+                timeout: slow ? ServiceTiming.restartCommandTimeout : 8)
+            return (code, String(decoding: data, as: UTF8.self))
         }
-        _ = run("/bin/launchctl", ["enable", service])
     }
 
     // MARK: - Headless entry (scripted/MDM deploy + testing)
@@ -290,9 +305,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return 1
         }
         ensureConfigExists()
-        installLaunchAgent(serverApp: serverApp)
-        ensureLoaded()
-        _ = run("/bin/launchctl", ["kickstart", "-k", service])
+        do {
+            try startLaunchAgent(serverApp: serverApp)
+        } catch {
+            FileHandle.standardError.write(Data("error: \(error.localizedDescription)\n".utf8))
+            return 1
+        }
         print("installed: \(plistURL.path) -> \(serverApp.path)")
         if !hasKeychainPassword() {
             print("note: Keychain password not set — store it with:")
@@ -318,13 +336,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Write + register the LaunchAgent plist pointing at the located server's
-    /// SIGNED binary, run directly with `--config` (the binary reads config.env
+    /// Write the LaunchAgent plist pointing at the located server's SIGNED
+    /// binary, run directly with `--config` (the binary reads config.env
     /// itself). Mirrors packaging/install-launchagent.sh, in-process. Launching
     /// the signed Mach-O — not an unsigned wrapper script — gives macOS
     /// Background Task Management a stable identity to approve once.
-    func installLaunchAgent(serverApp: URL) {
+    ///
+    /// Writes only when the plist on disk differs, and returns whether it did.
+    /// launchd keeps using the copy it loaded until the agent is loaded again,
+    /// so a caller that wants the change now must reload the agent.
+    @discardableResult
+    func installLaunchAgent(serverApp: URL) throws -> Bool {
         let bin = serverApp.appendingPathComponent("Contents/MacOS/macrdp").path
+        let old = NSDictionary(contentsOf: plistURL)
+        // Keep the environment of an installed plist (a debug RUST_LOG, a
+        // MACRDP_* tunable): rewriting an older plist must not reset it.
+        let env = old?["EnvironmentVariables"] as? [String: String] ?? ["RUST_LOG": "info"]
         let dict: [String: Any] = [
             "Label": label,
             "ProgramArguments": [bin, "--config", configURL.path],
@@ -332,21 +359,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "KeepAlive": true,
             // Native display restoration may take several transactions before exit.
             "ExitTimeOut": ServiceTiming.agentExitTimeout,
+            // Without a ProcessType, launchd starts the agent as a background
+            // daemon (`launchctl print` shows `spawn type = daemon`), whose
+            // threads macOS caps below the QoS macrdp asks for and whose timers
+            // it coalesces. Interactive: the agent is what the remote user is
+            // looking at, like an app.
+            "ProcessType": "Interactive",
             // No StandardOutPath: the server writes + rotates macrdp.log itself
             // (a second writer would corrupt it / strand launchd on a rotated
             // inode). StandardErrorPath keeps panics + pre-logging stderr.
             "StandardErrorPath": errLogURL.path,
-            "EnvironmentVariables": ["RUST_LOG": "info"],
+            "EnvironmentVariables": env,
         ]
-        let fm = FileManager.default
-        try? fm.createDirectory(at: plistURL.deletingLastPathComponent(),
-                                withIntermediateDirectories: true)
-        try? fm.createDirectory(at: logURL.deletingLastPathComponent(),
-                                withIntermediateDirectories: true)
-        if let data = try? PropertyListSerialization.data(fromPropertyList: dict,
-                                                          format: .xml, options: 0) {
-            try? data.write(to: plistURL)
+        if let old, old.isEqual(to: dict) {
+            return false
         }
+        let fm = FileManager.default
+        try fm.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+        try data.write(to: plistURL, options: .atomic)
+        return true
     }
 
     // MARK: - Keychain password onboarding
@@ -562,6 +595,49 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // MARK: - Smart-card handler version
+
+    static let ifdInstalledPath = "/usr/local/libexec/SmartCardServices/drivers/ifd-macrdp.bundle"
+
+    enum SmartcardHandlerStatus { case notInstalled, installed, updateRequired }
+
+    /// How a handler bundle reaches macrdp (its MacrdpBridgeProtocol key; a
+    /// bundle without it predates the key and is 1), or nil if it isn't there.
+    private func ifdBridgeProtocol(at path: String) -> Int? {
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        let plist = URL(fileURLWithPath: path).appendingPathComponent("Contents/Info.plist")
+        return (NSDictionary(contentsOf: plist)?["MacrdpBridgeProtocol"] as? Int) ?? 1
+    }
+
+    /// Whether the handler is installed, and whether it speaks an older bridge
+    /// protocol than the one macrdp.app bundles. An outdated handler can't reach
+    /// macrdp at all, so smart cards silently stop working until it's updated.
+    func smartcardHandlerStatus() -> SmartcardHandlerStatus {
+        guard let installed = ifdBridgeProtocol(at: Self.ifdInstalledPath) else { return .notInstalled }
+        let bundled = locateServerApp()
+            .flatMap { ifdBridgeProtocol(at: $0.appendingPathComponent("Contents/Resources/ifd-macrdp.bundle").path) }
+        if let bundled, bundled > installed { return .updateRequired }
+        return .installed
+    }
+
+    /// At launch: if smart-card redirection is on but the installed handler is
+    /// too old to reach this macrdp, say so once and offer to update it.
+    func offerSmartcardHandlerUpdateIfNeeded() {
+        guard readConfig()["ENABLE_SMARTCARD_REDIRECTION"] == "1",
+              smartcardHandlerStatus() == .updateRequired else { return }
+        let a = NSAlert()
+        a.messageText = "Update the smart-card handler"
+        a.informativeText = "This version of macrdp talks to the smart-card handler in a new, "
+            + "more private way. The installed handler is older, so redirected smart cards won't "
+            + "work until it's updated (one admin prompt)."
+        a.addButton(withTitle: "Update…")
+        a.addButton(withTitle: "Later")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertFirstButtonReturn {
+            installSmartcardHandler()
+        }
+    }
+
     // MARK: - macrdp Microphone (Core Audio driver)
 
     static let micDriverInstalledPath = "/Library/Audio/Plug-Ins/HAL/macrdp-mic.driver"
@@ -577,24 +653,33 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return Int(build)
     }
 
-    private func bundledMicDriverPath() -> String? {
-        locateServerApp()?.appendingPathComponent("Contents/Resources/macrdp-mic.driver").path
+    /// Select the driver and installer as a pair. An older server may predate
+    /// renaming, and a controller without the camera still uses the server copy.
+    private func bundledMicDriver() -> (build: Int, installer: String)? {
+        let candidates = [Bundle.main.resourceURL, locateServerApp()?.appendingPathComponent("Contents/Resources")]
+        return candidates.compactMap { url -> (build: Int, installer: String)? in
+            guard let url, let build = micDriverBuild(at: url.appendingPathComponent("macrdp-mic.driver").path)
+            else { return nil }
+            let installer = url.appendingPathComponent("install-audio-plugin.sh").path
+            guard FileManager.default.fileExists(atPath: installer) else { return nil }
+            return (build, installer)
+        }.max { $0.build < $1.build }
     }
 
-    /// Whether the driver is installed, and whether macrdp.app bundles a newer one.
+    /// Whether the driver is installed, and whether a newer one is available.
     func micDriverStatus() -> MicDriverStatus {
         guard let installed = micDriverBuild(at: Self.micDriverInstalledPath) else { return .notInstalled }
-        if let bundled = bundledMicDriverPath().flatMap(micDriverBuild(at:)), bundled > installed {
+        if let bundled = bundledMicDriver(), bundled.build > installed {
             return .updateAvailable
         }
         return .installed
     }
 
-    /// Install (or update) the "macrdp Microphone" driver from the copy macrdp.app
-    /// bundles, via its embedded installer — one admin prompt, then Core Audio
+    /// Install (or update) the bundled "macrdp Microphone" driver
+    /// via its embedded installer — one admin prompt, then Core Audio
     /// restarts so the device appears.
     @objc func installMicDriver() {
-        runMicInstaller(args: [], done: "“macrdp Microphone” is installed",
+        runMicInstaller(args: [], done: "The macrdp microphone driver is installed",
                         info: "Turn on Microphone redirection and apply, then have the client redirect "
                             + "its mic (mstsc: Local Resources → Remote audio → Settings → Record from "
                             + "this computer; FreeRDP: /microphone).")
@@ -602,7 +687,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Remove the driver — one admin prompt; Core Audio restarts.
     @objc func removeMicDriver() {
-        runMicInstaller(args: ["--uninstall"], done: "“macrdp Microphone” is removed",
+        runMicInstaller(args: ["--uninstall"], done: "The macrdp microphone driver was removed",
                         info: "It no longer appears as an input device.")
     }
 
@@ -615,14 +700,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSApp.activate(ignoringOtherApps: true)
             _ = a.runModal()
         }
-        guard let app = locateServerApp() else {
-            say("macrdp.app not found", "Install macrdp.app first, then run this again.")
-            return
-        }
-        let installer = app.appendingPathComponent("Contents/Resources/install-audio-plugin.sh").path
-        guard FileManager.default.fileExists(atPath: installer) else {
+        guard let installer = bundledMicDriver()?.installer else {
             say("Installer not found",
-                "This macrdp.app build doesn't bundle the macrdp Microphone driver.")
+                "No bundled macrdp Microphone driver and installer were found.")
             return
         }
         let out = run("/bin/bash", [installer] + args)
@@ -725,7 +805,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let defaults = """
             BIND="127.0.0.1:3390"
             USE_KEYCHAIN=1
-            ENABLE_H264=0
+            ENABLE_H264=1
             AUDIO_REMOTE_ONLY=0
             ENABLE_AAC=0
             HIDPI=0
@@ -758,6 +838,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             p.environment = merged
         }
         let pipe = Pipe()
+        // No caller feeds a child input; never let one wait on ours.
+        p.standardInput = FileHandle.nullDevice
         p.standardOutput = pipe
         p.standardError = pipe
         do { try p.run() } catch { return (-1, "") }
@@ -769,8 +851,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 // Headless entry for scripted/MDM deploy + testing (no GUI, no status bar).
 let cliArgs = CommandLine.arguments
+if cliArgs.contains("--activate-camera") {
+    guard cliArgs.count == 2 else {
+        fputs("Run --activate-camera on its own.\n", stderr)
+        exit(1)
+    }
+    CameraExtensionManager.shared.activateFromCommandLine()
+}
 if cliArgs.contains("--install-agent") || cliArgs.contains("--print-paths") {
     exit(AppController().runHeadless(cliArgs))
+}
+// The user manual's screenshots (docs/user-manual.md), drawn offscreen.
+if let i = cliArgs.firstIndex(of: "--render-screenshots"), i + 1 < cliArgs.count {
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    exit(ScreenshotRenderer.run(dir: cliArgs[i + 1], controller: AppController()))
 }
 
 let app = NSApplication.shared

@@ -130,12 +130,29 @@ pub fn wake_after_configuration_error(id: u32, restoring: bool) -> bool {
     {
         return false;
     }
+    wake_display(Some(id))
+}
+
+/// Detach can only restore the physical displays after a confirmed lock.
+#[cfg(target_os = "macos")]
+pub fn wake_for_disconnect_lock() {
+    if display_asleep(None)
+        && crate::virtual_display::screen_authentication_is_required() != Some(true)
+    {
+        tracing::info!("Detach display asleep before confirming disconnect lock; requesting wake");
+        wake_display(None);
+    }
+}
+
+/// Blocking display coordinator and lock workers only.
+#[cfg(target_os = "macos")]
+fn wake_display(id: Option<u32>) -> bool {
     if let Err(error) = declare_display_activity() {
-        tracing::warn!(%error, "could not wake displays for reconfiguration");
+        tracing::warn!(%error, "could not wake displays");
         return false;
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while display_asleep(Some(id)) && std::time::Instant::now() < deadline {
+    while display_asleep(id) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
     true

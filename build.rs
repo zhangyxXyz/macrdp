@@ -10,41 +10,7 @@
 use std::process::Command;
 
 fn main() {
-    // Feature probing must identify the source commit even when package versions
-    // are unchanged between main-branch builds. The dirty suffix is diagnostic,
-    // never used as a replacement for capability negotiation.
-    let git_text = |args: &[&str]| {
-        Command::new("git")
-            .args(args)
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    };
-    for name in ["HEAD", "index", "packed-refs"] {
-        if let Some(path) = git_text(&["rev-parse", "--git-path", name]) {
-            println!("cargo:rerun-if-changed={path}");
-        }
-    }
-    if let Some(reference) = git_text(&["symbolic-ref", "-q", "HEAD"]) {
-        if let Some(path) = git_text(&["rev-parse", "--git-path", &reference]) {
-            println!("cargo:rerun-if-changed={path}");
-        }
-    }
-    // Re-evaluate the dirty marker after source edits, including new modules.
-    for path in ["src", "vendor", "Cargo.toml", "Cargo.lock", "build.rs"] {
-        println!("cargo:rerun-if-changed={path}");
-    }
-    let mut commit = git_text(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into());
-    if Command::new("git")
-        .args(["diff-index", "--quiet", "HEAD", "--"])
-        .status()
-        .is_ok_and(|status| !status.success())
-    {
-        commit.push_str("-dirty");
-    }
-    println!("cargo:rustc-env=MACRDP_BUILD_COMMIT={commit}");
-
+    git_describe();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -91,4 +57,52 @@ fn main() {
             format!("{xcode_dev_dir}/Toolchains/XcodeDefault.xctoolchain/usr/lib/{slice}/macosx");
         println!("cargo:rustc-link-arg=-Wl,-rpath,{path}");
     }
+}
+
+/// `MACRDP_GIT_DESCRIBE` for `--version` and the startup log (see
+/// `src/version.rs`): `git describe` output, or empty without git.
+fn git_describe() {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    // Rebuild when HEAD, the refs or the index change, so describe stays
+    // current. Asks git for the paths: in a worktree, `.git` is a file. Only
+    // paths that exist: a missing path would rebuild every time.
+    if let (Some(dir), Some(common)) = (
+        git(&["rev-parse", "--git-dir"]),
+        git(&["rev-parse", "--git-common-dir"]),
+    ) {
+        let paths = [
+            format!("{dir}/HEAD"),
+            format!("{dir}/index"),
+            format!("{common}/refs"),
+            format!("{common}/packed-refs"),
+        ];
+        for path in paths.iter().filter(|p| std::path::Path::new(p).exists()) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    // Keep the exact revision for controller feature probing and the tag-based
+    // description for the CLI. A dirty suffix is diagnostic only.
+    // Re-evaluate the dirty marker after source edits, including new modules.
+    for path in ["src", "vendor", "Cargo.toml", "Cargo.lock", "build.rs"] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    let mut commit = git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    if commit != "unknown"
+        && Command::new("git")
+            .args(["diff-index", "--quiet", "HEAD", "--"])
+            .status()
+            .is_ok_and(|status| !status.success())
+    {
+        commit.push_str("-dirty");
+    }
+    println!("cargo:rustc-env=MACRDP_BUILD_COMMIT={commit}");
+    let describe = git(&["describe", "--tags", "--always"]).unwrap_or_default();
+    println!("cargo:rustc-env=MACRDP_GIT_DESCRIBE={describe}");
 }

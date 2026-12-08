@@ -39,7 +39,7 @@ RESTART_COREAUDIO="launchctl kill SIGTERM system/com.apple.audio.coreaudiod 2>/d
 if [ "${1:-}" = "--uninstall" ]; then
     echo "==> removing $DEST + restarting coreaudiod"
     run_admin "rm -rf '$DEST'; $RESTART_COREAUDIO"
-    echo "    done — 'macrdp Microphone' will disappear from input pickers."
+    echo "    done — The virtual microphone will disappear from input pickers."
     exit 0
 fi
 
@@ -73,7 +73,7 @@ rm -rf "$STAGE_DIR"
 
 echo ""
 echo "==> installed $DEST"
-echo "    'macrdp Microphone' should now appear in Audio MIDI Setup and app input"
+echo "    The virtual microphone (default name: 'Remote Microphone') should now appear in Audio MIDI Setup and app input"
 echo "    pickers (Zoom / FaceTime / QuickTime). It is silent until macrdp is"
 echo "    running with --enable-microphone-redirection and a client is streaming"
 echo "    its mic; then it carries the client's audio."

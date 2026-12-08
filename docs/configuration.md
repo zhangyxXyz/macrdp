@@ -1,10 +1,37 @@
 # Configuration & CLI reference
 
-Every flag macrdp accepts, the auth-hardening environment variables, headless
-mode, and a set of ready-to-run examples. For the LaunchAgent / `config.env`
-packaging side, see [../packaging/README.md](../packaging/README.md).
+Use this guide for common settings, authentication, headless mode and examples.
+For the full command reference, see [CLI flags](cli.md). For the LaunchAgent
+and `config.env` location, see [packaging](../packaging/README.md).
 
-## Full flag reference
+## Fork defaults
+
+H.264 and RDP network auto-detection are on unless explicitly disabled.
+Use `ENABLE_H264=0` and `NETWORK_AUTODETECT=0` independently. A virtual display
+is created after authentication. See [display settings](display-settings.md)
+for fixed resolution, live resize, HiDPI and the optional statistics socket.
+The controller validates a draft before restarting the server.
+
+Use `macrdp --capabilities` to inspect the installed server’s supported keys
+and `macrdp --check-config PATH` to validate a candidate without starting a
+session. Resolve conflicts between dedicated keys and `EXTRA_FLAGS` before
+applying a draft.
+
+| Setting | Command-line option | Effect |
+| --- | --- | --- |
+| `RESOLUTION_POLICY=client` or `fixed` | `--resolution-policy client` or `fixed` | Follow the requested desktop size or keep the configured pixel dimensions. |
+| `LIVE_RESIZE=1` | `--live-resize true` | Accept later size requests under the client policy. |
+| `MULTI_MONITOR=1` | `--multi-monitor` | Experimental. Requires a virtual display, client resolution and no primary takeover. |
+| `MULTI_MONITOR_MAX` | `MACRDP_MULTI_MONITOR_MAX` environment variable | Limit the monitor count to a value from 1 to 16. |
+| `MAIN_DISPLAY_WHILE_CONNECTED=1` | `--main-display-while-connected` | Temporarily move the Dock and menu bar to the virtual display with the local screen on. |
+| `RESTORE_WINDOWS_ON_DISCONNECT=1` | `--restore-windows-on-disconnect` | Move windows to the remote desktop and return them on disconnect. |
+| `LOCK_ON_DISCONNECT=1` | `--lock-on-disconnect` | Request a lock on last disconnect in a headless takeover mode. Detach waits for confirmation before restoring physical displays. |
+| `AUTO_UNLOCK=1` | `--auto-unlock` | Opt in to password-based unlock after remote authentication. See the [security considerations](../README.md#locked-connections-and-disconnect-locking). |
+| `DISPLAY_WAKE_TIMEOUT_SECS=3` | `--display-wake-timeout-secs 3` | Wait 1–15 seconds for display wake during automatic unlock. |
+| `MODIFIER_LAYOUT=standard` | `--modifier-layout standard` | Also accepts `swap-left-win-alt` and `swap-win-alt`. Ctrl editing shortcuts remain independent. |
+| `AUDIO_REMOTE_ONLY=1` | `--audio-remote-only` | Experimental playback suppression during capture, requires macOS 14.2 or newer. |
+
+## Flag reference
 
 ```
 --bind 0.0.0.0:3390       Listen address (3390 by default; 3389 needs root)
@@ -19,14 +46,15 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
 --skip-auth               Bypass PAM (testing only)
 --keychain                Read password from macOS Keychain (service=macrdp)
 -v, --verbose             Show all the noisy logs the default filter hides
---allow-sleep             Allow system sleep (default: `caffeinate -ims`
-                          keeps the host awake; display sleep and screen
-                          locking follow macOS settings either way)
+--allow-sleep             Allow idle system and display sleep. By default,
+                          `caffeinate -ims` keeps the host awake and Detach
+                          prevents idle display sleep during the connection
+                          and display restoration.
 --width / --height        Override autodetected display size
 --hidpi                   Capture the primary display at backing (Retina) pixel
                           resolution instead of logical points (e.g. 3024×1964
                           vs 1512×982) for crisp native pixels. ~4× the pixels;
-                          best with --enable-h264. Ignored with --width/--height
+                          best with H.264. Ignored with --width/--height
                           or --virtual-display. See [video.md](video.md). macOS-only.
 --no-client-resolution    Serve the Mac's native size instead of adopting the
                           resolution the client requests at connect. By default,
@@ -45,10 +73,10 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
 --max-client-size WxH     Cap the resolution a client can request on the
                           auto-adopt path (e.g. 2560x1440). A request above the
                           cap is clamped per-dimension and the session is served
-                          at the clamped size. Defense-in-depth resource bound:
-                          without it an authenticated client can request up to
-                          the protocol maximum 8192x8192 — a ~256 MB framebuffer
-                          per frame. Each dimension must be in [200, 8192]. No
+                          at the clamped size. Default 4096x2304: a larger
+                          H.264 frame is above level 5.2, or wider/taller than
+                          mstsc shows (4096).
+                          Each dimension must be in [200, 8192]. No
                           effect with --no-client-resolution or an explicit
                           --width/--height/--hidpi/--virtual-display (those pin
                           the size). Config key: MAX_CLIENT_SIZE.
@@ -103,6 +131,10 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           scroll events too, and a local tool that un-reverses
                           the physical wheel (LinearMouse etc.) doesn't see
                           them. Off by default. macOS-only.
+--enable-mac-pointer-moves  Send the Mac pointer position to the client when the
+                          pointer moves on the Mac (a local mouse or trackpad,
+                          an app that warps it), not by the client's input.
+                          Off by default: tested with mstsc only. macOS-only.
 --keyboard-layout SPEC    Force a keyboard layout for non-US clients instead of
                           auto-detecting it from the client. By default the
                           layout is auto-detected from the client's announced
@@ -112,29 +144,40 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           `none` to disable translation. Keys are translated via
                           UCKeyTranslate and posted as Unicode; the Mac's own
                           input source is untouched. macOS-only.
---fps N                   Frame rate cap (default 15, or 60 with --enable-h264
+--fps N                   Frame rate cap (default 60, or 15 with --no-h264
                           — see [video.md](video.md) for why H.264 wants the higher rate)
---enable-h264             Stream the display as H.264 over EGFX (AVC420),
-                          hardware-encoded via VideoToolbox, instead of legacy
-                          bitmaps. Falls back to legacy automatically for
-                          clients that don't negotiate H.264. See [video.md](video.md).
+--no-h264                 Send legacy bitmaps only. By default the display is
+                          H.264 over EGFX (AVC420), hardware-encoded via
+                          VideoToolbox, and clients that don't negotiate H.264
+                          get legacy bitmaps. Config key: ENABLE_H264=0.
+                          --enable-h264 is still accepted and does nothing.
+                          See [video.md](video.md).
 --bitrate N               Target H.264 bitrate in Mbps (default 6; only with
-                          --enable-h264). Raise it (8–12) for sharper detail if
+                          H.264). Raise it (8–12) for sharper detail if
                           you have bandwidth headroom. With --adaptive-bitrate it
                           is the ceiling, not a fixed target. Config key: BITRATE
-                          (the menu-bar controller's Video tab sets it).
+                          (the menu-bar controller's Media section sets it).
 --keyframe-interval SECS  H.264 periodic keyframe (IDR) interval in seconds
-                          (default 2; only with --enable-h264). Safety net for
+                          (default 2; only with H.264). Safety net for
                           transient decode glitches; fractional values OK.
 --keyframe-on-change      Force on-change H.264 keyframes (OFF by default; only
-                          with --enable-h264): an IDR on large changes (window-
+                          with H.264): an IDR on large changes (window-
                           to-front, scroll, app launch) and briefly after a click.
                           The periodic interval + flush-burst already cover this,
                           so enable it only if big updates lag. See [video.md](video.md).
 --flush-frames N          Trailing frames re-sent after each change to drain
                           mstsc's presentation buffer (default 4; only with
-                          --enable-h264). Stops the last keystroke before a pause
+                          H.264). Stops the last keystroke before a pause
                           lagging until the next keyframe. 0 disables. See [video.md](video.md).
+--no-lossless-text        Do not send text losslessly (default ON; only with
+                          H.264). Each H.264 frame updates only the
+                          32-pixel tiles that changed, and 200 ms after the screen
+                          stops changing the changed tiles with few colors (text,
+                          UI) are sent again with ClearCodec, which is lossless:
+                          H.264 4:2:0 blurs colored text. Costs a burst of data and
+                          some CPU after each change. Single-monitor sessions only;
+                          off with --capture-nv12. Config: LOSSLESS_TEXT=0.
+                          See [video.md](video.md).
 --enable-aac              Compress system audio as AAC-LC over RDPSND
                           (WAVE_FORMAT_AAC_MS) instead of raw PCM — ~11x less
                           audio bandwidth. Clients that don't decode AAC fall
@@ -185,7 +228,7 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           classes are untested. macOS-only. See
                           [usb-redirection-feasibility.md](usb-redirection-feasibility.md).
 --enable-camera-redirection  Let the connecting client redirect its WEBCAM; macrdp
-                          presents it as a REAL macOS camera — "macrdp Camera"
+                          presents it as a macOS camera — "Remote Camera"
                           appears in Photo Booth / Zoom / FaceTime / Teams showing
                           the client's live video. Off by default (and the default
                           runtime path is byte-identical when off). **For a webcam,
@@ -212,7 +255,7 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           [camera-extension-setup.md](camera-extension-setup.md).
 --enable-microphone-redirection  EXPERIMENTAL. Let the connecting client redirect
                           its MICROPHONE; macrdp presents it as a real macOS input
-                          device — "macrdp Microphone" appears in System Settings →
+                          device — "Remote Microphone" appears in System Settings →
                           Sound → Input and in Zoom / FaceTime / QuickTime / Teams,
                           carrying the client's live audio. Off by default (and the
                           default runtime path is byte-identical when off).
@@ -221,7 +264,7 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           FreeRDP = /microphone.
                           REQUIRES the "macrdp Microphone" driver to be installed
                           ONCE — macrdp.app bundles it; open the controller →
-                          Settings → Redirection → Microphone → "Install macrdp
+                          Settings → Media → Microphone → "Install macrdp
                           Microphone…" (one admin prompt; Core Audio restarts,
                           briefly interrupting sound). The same place updates or
                           removes it. Without the driver macrdp still receives the
@@ -298,9 +341,12 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           like TCP — but an auto-recovery watchdog de-migrates
                           EGFX back to TCP on a wedge (no more freeze-until-
                           reconnect; audio always rode TCP). Off by default.
+                          With --enable-lossy-audio too, a second (reliable)
+                          tunnel carries the video next to the lossy one for
+                          audio (MACRDP_UDP_SECOND_TUNNEL=0 turns it off).
 --adaptive-bitrate        Opt-in. Congestion-responsive H.264 rate control on
                           both the UDP tunnel and the TCP path (only with
-                          --enable-h264): an AIMD controller reads the client's
+                          H.264): an AIMD controller reads the client's
                           frame-ack lag (EWMA-smoothed) + retransmits and live-
                           adjusts the encoder bitrate within [floor, --bitrate
                           ceiling] — backs off under congestion, climbs back when
@@ -308,7 +354,7 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           target: set it high (e.g. 8) and let it adapt. Off by
                           default.
 --enable-lossy-audio      Opt-in (implies --enable-udp-multitransport;
-                          needs --enable-aac + --enable-h264). Stream RDPSND audio
+                          needs --enable-aac + H.264). Stream RDPSND audio
                           over a LOSSY UDP/DTLS tunnel instead of TCP — the loss-
                           resilient audio path. AAC Wave2 data rides a lossy
                           RDPEUDP flow (deliver-on-arrival, no retransmit) and each
@@ -316,18 +362,24 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           dedups), so an independent-loss link of rate p drops a
                           payload only at p^2. Verified smooth on mstsc at
                           5/10/15% loss where single-send glitches. Off by default.
---stats-endpoint          Expose a loopback (127.0.0.1) READ-ONLY live-telemetry
+--no-network-autodetect   Disable RDP connection-quality reporting. It is enabled
+                          by default. Config key NETWORK_AUTODETECT=0. The old
+                          --network-autodetect switch remains accepted.
+--stats-endpoint          Expose a READ-ONLY live-telemetry
                           endpoint the menu-bar controller's Status pane reads:
                           current H.264 bitrate + ceiling, link RTT, standing
                           queue, fps, frames sent, session size. One JSON line per
                           connect, then closes — NO disk writes (the snapshot is
                           in-memory, updated in the encode path). Default OFF; the
                           runtime path is a byte-identical no-op when off. Carries
-                          no client IP/hostname. Port MACRDP_STATS_PORT (40245).
-                          Config keys: STATS_ENDPOINT, STATS_PORT.
+                          no client IP/hostname. A Unix socket next to config.env
+                          (stats.sock, mode 0600, this user only).
+                          Config key: STATS_ENDPOINT.
 ```
 
-`RUST_LOG=debug` for verbose logging.
+`RUST_LOG=debug` for verbose logging. Under `RUST_LOG`, `rustls=error` is added unless the value
+names `rustls` (mstsc sends the server IP as SNI, and rustls warns about it on each connect). An
+invalid `RUST_LOG` is not used: macrdp logs a warning at start and uses the default filter.
 
 ### Auth hardening (environment variables, on by default)
 
@@ -343,19 +395,20 @@ MACRDP_CONN_GUARD=1               # master switch (0/off = disable rate-limit + 
 MACRDP_AUDIT_LOG=1                # connection audit log (independent of the guard)          [AUDIT_LOG]
 MACRDP_GUARD_RL_MAX=10            # max attempts per window per IP (0 = no rate-limit)        [GUARD_RL_MAX]
 MACRDP_GUARD_RL_WINDOW_SECS=60    # rate-limit sliding window                                 [GUARD_RL_WINDOW_SECS]
-MACRDP_GUARD_FAIL_THRESHOLD=5     # consecutive failures before lockout (0 = no lockout)      [GUARD_FAIL_THRESHOLD]
-MACRDP_GUARD_FAILFAST_SECS=3      # only errored connections that fail this fast (pre-handshake) count toward lockout  [GUARD_FAILFAST_SECS]
+MACRDP_GUARD_FAIL_THRESHOLD=5     # consecutive refused logons before lockout (0 = no lockout) [GUARD_FAIL_THRESHOLD]
+MACRDP_GUARD_FAILFAST_SECS=3      # audit label only: unauthenticated errors this fast log as failures  [GUARD_FAILFAST_SECS]
 MACRDP_GUARD_COOLDOWN_BASE_SECS=30  # first lockout length, doubles per extra failure          [GUARD_COOLDOWN_BASE_SECS]
 MACRDP_GUARD_COOLDOWN_MAX_SECS=900  # lockout escalation cap (15 min)                          [GUARD_COOLDOWN_MAX_SECS]
+MACRDP_GUARD_MAX_PENDING=3        # connections per address awaiting a login verdict (0 = no cap)  [GUARD_MAX_PENDING]
+MACRDP_GUARD_EXEMPT_LOOPBACK=     # loopback bypasses the guard; default: only when BIND is loopback  [GUARD_EXEMPT_LOOPBACK]
 ```
 
 The lockout **escalates and auto-expires** (no manual unlock): with the defaults it triggers
 at the 5th consecutive failure, then 30s → 60 → 120 → 240 → 480 → 900s (cap) as the IP keeps
-failing past each cooldown; **a clean session — or any connection that got past the handshake
-— resets that IP to 0**. It's heuristic: only a connection that errored *and* failed within
-the fail-fast window (~3s, i.e. never authenticated) counts as a failure, so a reconnecting
-real client (mstsc reconnect-blank, flaky link) and a single benign disconnect (mstsc's
-first-connect cert-prompt "Broken pipe") never lock you out. Audit lines are
+failing past each cooldown. A failure is a **refused NLA logon** (including a takeover
+attempt while another session is live), and **only an accepted logon resets that IP to 0**;
+how an unauthenticated connection ends neither counts nor resets. A client that authenticated
+and then errored (mstsc reconnect-blank, flaky link) never counts. Audit lines are
 tagged `macrdp::audit`: `grep 'macrdp::audit' ~/Library/Logs/macrdp.log` shows
 `event="accept|reject|auth|disconnect"` with `src_ip`/`src_port`, and (for rejects) the reason
 and retry-after. The `auth` event is the explicit CredSSP/NLA login verdict
@@ -378,19 +431,15 @@ copy-paste collector configs: **`docs/siem-forwarding.md`**.
 `MACRDP_LOG_MAX_FILES` (default 5); see `--log-dir`. The audit file has its own
 `MACRDP_AUDIT_LOG_MAX_BYTES` / `MACRDP_AUDIT_LOG_MAX_FILES`.)
 
-### Blank recovery + auto-reconnect (on by default with `--enable-h264`)
+### Experimental blank recovery and auto-reconnect
 
-The mstsc reconnect-blank auto-heal: on a detected blank the server sends a bare
-core Deactivation–Reactivation that makes mstsc re-map its retained surface and
-present again **in place** (~1-2 s, no disconnect); a connection drop — healed by
-the client's auto-reconnect cookie — is only the fallback. Detection is
-**link-aware**: the server measures each connection's TCP RTT and, on slow links
-(≥ 80 ms) where the detection signal is unreliable, stands down instead of
-dropping a working session. The defaults are right for almost everyone; tune via
-`config.env` (keys shown) or the matching `MACRDP_*` env vars:
+The fork defaults to **blank recovery off**. A zero-millisecond QoE sample
+can occur while the desktop is visible. Enable the heuristic only for a
+specific experiment. It may reactivate a session or force a reconnect.
+Client auto-reconnect cookies have a separate control.
 
 ```
-BLANK_RECOVERY=1              # master switch (0 = disable the detector entirely)   [env: MACRDP_BLANK_RECOVERY]
+BLANK_RECOVERY=0              # opt in with 1                                    [env: MACRDP_BLANK_RECOVERY]
 BLANK_RECOVERY_REACTIVATE=1   # 1 = reactivate-in-place (heals mstsc); 0 = drop-only  [MACRDP_BLANK_RECOVERY_REACTIVATE]
 BLANK_RECOVERY_MAX_RTT_MS=80  # stand down at/above this link RTT (0 = always armed)  [MACRDP_BLANK_RECOVERY_MAX_RTT_MS]
 AUTO_RECONNECT=1              # 0 = don't provision the auto-reconnect cookie         [MACRDP_AUTO_RECONNECT]
@@ -457,10 +506,10 @@ Both restore the original layout when the last client disconnects, and both auto
 # Higher frame rate, custom cert dir.
 ./macrdp --fps 30 --cert-dir ~/.macrdp-certs
 
-# H.264 video over EGFX — much lower bandwidth AND crisper than legacy bitmaps.
-# Recommended for mstsc / Microsoft Remote Desktop / FreeRDP / Thincast: the
-# default legacy bitmap path looks grainy on those clients by comparison.
-./macrdp --enable-h264
+# Legacy bitmaps only, not H.264 (the default). H.264 has much lower bandwidth
+# and looks crisper on mstsc / Microsoft Remote Desktop / FreeRDP / Thincast;
+# use this only for a client that has trouble with it.
+./macrdp --no-h264
 
 # Make Windows shortcuts (Ctrl+C/V/X/…) drive macOS copy/paste; keep VSCode's
 # integrated terminal on real Ctrl.

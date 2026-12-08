@@ -1,6 +1,6 @@
 # Local CLIPRDR divergence / 本地剪贴板协议改动
 
-Based on IronRDP commit `e258f6a06b1fecfc3829a56928043bced1c8ba66`.
+Based on IronRDP commit `8bc276bb72ead2a8d7e4a11b8ed250e109a094dd`.
 Standalone manifest pins sibling crates to the same revision. Upstream MIT and
 Apache licenses are retained. This fork is patched from both crates.io and the
 git workspace to ensure a single shared CLIPRDR type.
@@ -10,7 +10,7 @@ git workspace to ensure a single shared CLIPRDR type.
 - Optional `retain_remote_file_lists` backend hook installs reference-counted
   leases before the callback can race a local file-copy event. Default is false.
 - `retain_remote_lock` / `release_remote_lock` preserve explicitly owned remote
-  readers across local file copies. Unleased locks retain their release behavior.
+  readers across local file copies. Upstream in-flight and recent requests also keep their locks during local copies.
 - Reject outgoing unknown explicit locks and incoming unknown locks without
   falling back to current clipboard file metadata/data.
 - Existing maintenance is driven by the vendored server every five seconds;

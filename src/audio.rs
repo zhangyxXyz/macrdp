@@ -135,11 +135,10 @@ pub struct MacRdpsnd {
     /// Dedicated bounded channel for Wave PDUs. Set by ironrdp-server
     /// via `set_audio_sender`. When present, the capture loop sends
     /// every Wave directly here, bypassing the unified `ServerEvent`
-    /// stream. The server's `dispatch_audio` task is the sole consumer,
-    /// independent of the inbound-PDU and outbound-event dispatch
-    /// branches that share `Mutex<Self>` — so a sustained inbound
-    /// cliprdr stream (e.g., large `--lazy-paste` Windows→Mac transfer)
-    /// no longer starves audio output.
+    /// stream. The server reads it in its own arm of the connection's
+    /// select loop, so a sustained inbound cliprdr stream (e.g., large
+    /// `--lazy-paste` Windows→Mac transfer) or a backlog of other server
+    /// events does not starve audio output.
     audio_sender: AudioSender,
     // Monotonic capture-loop generation, shared with every backend this
     // factory builds. mstsc's cert-prompt reconnect makes ironrdp build a
@@ -151,7 +150,7 @@ pub struct MacRdpsnd {
     /// Shared "client minimized / SuppressOutput" flag, same Arc the
     /// vendor server flips and capture.rs reads. `None` disables the
     /// audio mute (e.g., test/Linux-stub builds without server plumbing).
-    display_suppressed: Option<Arc<AtomicBool>>,
+    display_suppressed: Option<crate::capture::SuppressedFlag>,
     /// When true (default) and `display_suppressed` is set, the capture
     /// loop stops emitting Wave PDUs while the client is minimized so
     /// the client's audio renderer drains naturally. Pass
@@ -172,7 +171,7 @@ pub struct MacRdpsnd {
 
 impl MacRdpsnd {
     pub fn new(
-        display_suppressed: Option<Arc<AtomicBool>>,
+        display_suppressed: Option<crate::capture::SuppressedFlag>,
         mute_on_minimize: bool,
         remote_only: bool,
         enable_aac: bool,
@@ -279,7 +278,7 @@ struct MacRdpsndBackend {
     formats: Vec<AudioFormat>,
     /// Shared with the vendor server's SuppressOutput handler — see
     /// [`MacRdpsnd::display_suppressed`].
-    display_suppressed: Option<Arc<AtomicBool>>,
+    display_suppressed: Option<crate::capture::SuppressedFlag>,
     /// Default-on opt-out via `--no-mute-on-minimize`.
     mute_on_minimize: bool,
     remote_only: bool,
@@ -443,7 +442,6 @@ fn boost_audio_qos() {
         let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     }
 }
-
 #[cfg(target_os = "macos")]
 enum CaptureStream {
     Screen(screencapturekit::async_api::AsyncSCStream, bool),
@@ -567,7 +565,7 @@ async fn capture_loop(
     audio_sender: AudioSender,
     generation: Arc<AtomicU64>,
     my_gen: u64,
-    display_suppressed: Option<Arc<AtomicBool>>,
+    display_suppressed: Option<crate::capture::SuppressedFlag>,
     mute_on_minimize: bool,
     remote_only: bool,
     use_aac: bool,
@@ -577,11 +575,6 @@ async fn capture_loop(
     use anyhow::{anyhow, Context};
     use rubato::Resampler;
 
-    // SCK captures at 48 kHz; the optional tap reports its actual input rate.
-    // Both resample to the negotiated SAMPLE_RATE (44.1 kHz). Chunk size matches a typical SCK audio
-    // buffer (~21 ms at 48 kHz) — input is buffered until we have a full
-    // chunk, then fed to the resampler.
-    const RESAMPLE_CHUNK: usize = 1024;
     let mut input_buf: [Vec<f32>; 2] = [
         Vec::with_capacity(RESAMPLE_CHUNK * 2),
         Vec::with_capacity(RESAMPLE_CHUNK * 2),
@@ -663,6 +656,10 @@ async fn capture_loop(
     // roughly `--aac-bitrate` (~128). The clearest in-log proof `--enable-aac`
     // is doing what it claims.
     let mut bytes_emitted: u64 = 0;
+    // Resampled chunks not sent because they were digital silence (see
+    // `SilenceGate`), per rate-log window.
+    let mut silent_skipped: u64 = 0;
+    let mut silence_gate = SilenceGate::default();
 
     'reconnect: loop {
         if !capture_is_current(&generation, my_gen) {
@@ -679,6 +676,7 @@ async fn capture_loop(
                 (CaptureStream::Tap(tap), rate)
             })
         } else {
+            crate::AUDIO_STREAM_BUILDS.fetch_add(1, Ordering::Relaxed);
             open_screen_audio(virtual_display.as_ref(), || {
                 capture_is_current(&generation, my_gen)
             })
@@ -726,14 +724,7 @@ async fn capture_loop(
         if !capture_is_current(&generation, my_gen) {
             break 'reconnect;
         }
-        let mut resampler = rubato::FftFixedIn::<f32>::new(
-            input_rate,
-            SAMPLE_RATE as usize,
-            RESAMPLE_CHUNK,
-            1,
-            CHANNELS as usize,
-        )
-        .map_err(|e| anyhow!("rubato resampler init: {e}"))?;
+        let mut resampler = new_resampler(input_rate)?;
         debug!(my_gen, "audio capture started");
         // A fresh format line per (re)start doubles as a "stream healthy again"
         // marker in the log.
@@ -759,6 +750,19 @@ async fn capture_loop(
             // re-baselines the server-side wave timing — the same effect a
             // minimize→unminimize achieves. This is a deliberate resync, not a
             // failure, so reset the backoff and rebuild immediately.
+            // Started while the display setup re-moded or arranged the
+            // displays (crate::REBIND_AUDIO, set by capture.rs): a stream bound
+            // before that can go on delivering only zeros (live 2026-11-30),
+            // so bind again to the settled display.
+            if crate::REBIND_AUDIO.swap(false, Ordering::Relaxed) && !remote_only {
+                // The outer loop resolves a fresh filter from the owned display.
+                consecutive_failures = 0;
+                info!(
+                    my_gen,
+                    "audio started during the display setup: rebinding it to the settled display"
+                );
+                continue 'reconnect;
+            }
             if crate::RESYNC_AUDIO.swap(false, Ordering::Relaxed) {
                 stream.stop_capture();
                 consecutive_failures = 0;
@@ -872,7 +876,9 @@ async fn capture_loop(
                     avg_wave_samples,
                     avg_wave_ms,
                     wire_kbps,
+                    silent_skipped,
                     codec = if use_aac { "aac" } else { "pcm" },
+                    model_wave_ms = RESAMPLE_CHUNK as f64 * 1000.0 / expected_in,
                     "audio capture rates"
                 );
                 source_peak = 0.0;
@@ -880,6 +886,7 @@ async fn capture_loop(
                 output_samples = 0;
                 waves_emitted = 0;
                 bytes_emitted = 0;
+                silent_skipped = 0;
                 last_rate_log = std::time::Instant::now();
             }
 
@@ -904,7 +911,7 @@ async fn capture_loop(
                 // steady-`true` for >= 1 s.
                 if mute_on_minimize {
                     if let Some(flag) = display_suppressed.as_ref() {
-                        if flag.load(Ordering::Relaxed) {
+                        if flag.load() {
                             let started =
                                 *suppressed_since.get_or_insert_with(std::time::Instant::now);
                             if started.elapsed() >= SUPPRESS_DEBOUNCE {
@@ -932,6 +939,29 @@ async fn capture_loop(
                 let pcm = planar_f32_to_interleaved_i16(&resampled);
                 if pcm.is_empty() {
                     continue;
+                }
+
+                // SCK delivers buffers even when nothing plays. Sending digital
+                // silence as PCM costs ~1.4 Mbps on an idle session, so skip
+                // it. The resampler
+                // still sees every input chunk, so the sound that follows has no
+                // seam; its timestamp is wall-clock time, and the client plays
+                // it as soon as it arrives (its queue ran empty in the gap).
+                // Ported from macrdp-v1 2e842a7, relicensed by the author.
+                // The first `SILENCE_TAIL_CHUNKS` silent chunks after a sound
+                // still go out (see there).
+                match silence_gate.decide(is_silent(&pcm)) {
+                    GateDecision::Send => {}
+                    GateDecision::Resume => debug!("audio: sound again, waves resumed"),
+                    GateDecision::Pause => {
+                        debug!("audio: digital silence, waves paused");
+                        silent_skipped += 1;
+                        continue;
+                    }
+                    GateDecision::Skip => {
+                        silent_skipped += 1;
+                        continue;
+                    }
                 }
 
                 // The wave(s) to ship for this resampled chunk. PCM emits exactly
@@ -965,14 +995,14 @@ async fn capture_loop(
 
                     // Lazy resolve both senders on first need. If set_sender /
                     // set_audio_sender haven't populated their Mutexes yet, retry
-                    // next iteration — at 48 kHz / 1024 samples this is ~21 ms
+                    // next iteration — at 48 kHz / 960 samples this is 20 ms
                     // later.
                     if audio_s.is_none() {
                         audio_s = audio_sender.lock().unwrap().clone();
                     }
                     if let Some(audio_ref) = audio_s.as_ref() {
                         // Bounded channel: send().await applies backpressure if
-                        // the dispatch_audio task is behind, but if we're at
+                        // the server's audio arm is behind, but if we're at
                         // capacity we'd rather drop this wave at the SCK level
                         // than block the capture loop (which would back up the
                         // SCK ring buffer and lose newer audio anyway). Use
@@ -980,7 +1010,9 @@ async fn capture_loop(
                         match audio_ref.try_send((data, ts_ms, duration_ms)) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
-                                debug!("audio channel full; dropping wave (dispatch_audio behind)");
+                                debug!(
+                                    "audio channel full; dropping wave (server audio arm behind)"
+                                );
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
                         }
@@ -1017,7 +1049,7 @@ async fn capture_loop(
     _audio_sender: AudioSender,
     _generation: Arc<AtomicU64>,
     _my_gen: u64,
-    _display_suppressed: Option<Arc<AtomicBool>>,
+    _display_suppressed: Option<crate::capture::SuppressedFlag>,
     _mute_on_minimize: bool,
     _remote_only: bool,
     _use_aac: bool,
@@ -1103,6 +1135,108 @@ fn planar_f32_to_interleaved_i16(planar: &[Vec<f32>]) -> Vec<u8> {
     out
 }
 
+/// Resampler input chunk in frames at 48 kHz: one SCK audio buffer (960
+/// frames, 20 ms). A chunk waits until its last frame has arrived, so a chunk
+/// larger than the SCK buffer holds part of a buffer back until the next one
+/// (it was 1024: up to one more 20 ms buffer).
+#[cfg(any(target_os = "macos", test))]
+const RESAMPLE_CHUNK: usize = 960;
+
+/// FFT sub-chunks per chunk. The FFT resampler delays its output by about half
+/// a sub-chunk: 1 sub-chunk of 1024 frames gave 514 output frames (11.7 ms);
+/// 3 sub-chunks of 320 give 147 (3.3 ms). Measured with rubato 0.16.2.
+#[cfg(any(target_os = "macos", test))]
+const RESAMPLE_SUB_CHUNKS: usize = 3;
+
+/// Convert SCK or Core Audio tap samples to the negotiated rate.
+#[cfg(any(target_os = "macos", test))]
+fn new_resampler(input_rate: usize) -> anyhow::Result<rubato::FftFixedIn<f32>> {
+    rubato::FftFixedIn::<f32>::new(
+        input_rate,
+        SAMPLE_RATE as usize,
+        RESAMPLE_CHUNK,
+        RESAMPLE_SUB_CHUNKS,
+        CHANNELS as usize,
+    )
+    .map_err(|e| anyhow::anyhow!("rubato resampler init: {e}"))
+}
+
+/// Silent chunks (20 ms each: `RESAMPLE_CHUNK` frames in at 48 kHz) still sent
+/// after a sound ends, before the waves pause (180 ms; it was 8 chunks of
+/// 21.3 ms, ~171 ms, before the chunk became 960 frames). Without them the client's
+/// queue runs empty right after the last sound: FreeRDP 3.30 (ALSA) then cut
+/// the end of the sound at a non-zero sample, a click, in 6 of 20 tries (0 of
+/// 12 with 8 chunks; 2026-10-21, 3 s tone recorded at the client). Costs
+/// ~30 KB per sound end.
+#[cfg(any(target_os = "macos", test))]
+const SILENCE_TAIL_CHUNKS: u32 = 9;
+
+/// What `SilenceGate::decide` does with one resampled chunk.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateDecision {
+    /// Send it.
+    Send,
+    /// Send it: the first sound after a pause.
+    Resume,
+    /// Do not send it: the first chunk of a pause.
+    Pause,
+    /// Do not send it: the pause goes on.
+    Skip,
+}
+
+/// Decides which resampled chunks go to the client: digital silence is not
+/// sent, except the first `SILENCE_TAIL_CHUNKS` silent chunks after a sound.
+/// No tail at the stream start (the run starts as "long silent").
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug)]
+struct SilenceGate {
+    /// Silent chunks in a row.
+    run: u32,
+    /// The last chunk was not sent.
+    paused: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Default for SilenceGate {
+    fn default() -> Self {
+        Self {
+            run: SILENCE_TAIL_CHUNKS,
+            paused: false,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl SilenceGate {
+    fn decide(&mut self, silent: bool) -> GateDecision {
+        if !silent {
+            self.run = 0;
+            return if std::mem::replace(&mut self.paused, false) {
+                GateDecision::Resume
+            } else {
+                GateDecision::Send
+            };
+        }
+        self.run = self.run.saturating_add(1);
+        if self.run <= SILENCE_TAIL_CHUNKS {
+            return GateDecision::Send;
+        }
+        if std::mem::replace(&mut self.paused, true) {
+            GateDecision::Skip
+        } else {
+            GateDecision::Pause
+        }
+    }
+}
+
+/// True when every S16LE sample in the chunk is zero.
+/// Ported from macrdp-v1 2e842a7, relicensed by the author.
+#[cfg(any(target_os = "macos", test))]
+fn is_silent(wave_data: &[u8]) -> bool {
+    wave_data.iter().all(|&b| b == 0)
+}
+
 #[cfg(target_os = "macos")]
 fn float_to_i16(v: f32) -> i16 {
     let clamped = v.clamp(-1.0, 1.0);
@@ -1111,7 +1245,78 @@ fn float_to_i16(v: f32) -> i16 {
 
 #[cfg(test)]
 mod tests {
+    use rubato::Resampler;
+
+    /// The resampler takes one SCK buffer per chunk and delays its output by
+    /// less than 4 ms (1024 frames and 1 sub-chunk: 11.7 ms).
+    #[test]
+    fn the_resampler_adds_little_delay() {
+        let r = new_resampler(SCK_SAMPLE_RATE as usize).unwrap();
+        assert_eq!(r.input_frames_next(), 960);
+        let delay_ms = r.output_delay() as f64 * 1000.0 / f64::from(SAMPLE_RATE);
+        assert!(delay_ms < 4.0, "{delay_ms} ms");
+    }
+
     use super::*;
+
+    #[test]
+    fn silent_chunk_detected() {
+        assert!(is_silent(&[0u8; 8]));
+        assert!(!is_silent(&[0, 0, 1, 0]));
+        // One non-zero sample at the very end.
+        let mut last = vec![0u8; 4096];
+        *last.last_mut().unwrap() = 0x80;
+        assert!(!is_silent(&last));
+        // +1 / -1 LSB (dither level) is sound, not silence.
+        assert!(!is_silent(&[1, 0, 0xFF, 0xFF]));
+    }
+
+    fn sends(d: GateDecision) -> bool {
+        matches!(d, GateDecision::Send | GateDecision::Resume)
+    }
+
+    /// Silence before any sound sends nothing (no tail at the stream start).
+    #[test]
+    fn silence_gate_sends_nothing_before_the_first_sound() {
+        let mut g = SilenceGate::default();
+        assert_eq!(g.decide(true), GateDecision::Pause);
+        for _ in 0..100 {
+            assert_eq!(g.decide(true), GateDecision::Skip);
+        }
+        assert_eq!(g.decide(false), GateDecision::Resume);
+    }
+
+    /// Sound, then silence: exactly `SILENCE_TAIL_CHUNKS` silent chunks go
+    /// out, then none, also after a long silence; sound again resumes.
+    #[test]
+    fn silence_gate_sends_the_tail_then_stops() {
+        let mut g = SilenceGate::default();
+        assert_eq!(g.decide(false), GateDecision::Send);
+        assert_eq!(g.decide(false), GateDecision::Send);
+        let tail: Vec<_> = (0..SILENCE_TAIL_CHUNKS).map(|_| g.decide(true)).collect();
+        assert_eq!(tail, vec![GateDecision::Send; SILENCE_TAIL_CHUNKS as usize]);
+        assert_eq!(g.decide(true), GateDecision::Pause);
+        let sent = (0..10_000).filter(|_| sends(g.decide(true))).count();
+        assert_eq!(sent, 0, "a long silence after the tail stays at zero");
+        assert_eq!(g.decide(false), GateDecision::Resume);
+        assert_eq!(g.decide(false), GateDecision::Send);
+    }
+
+    /// Sound during the tail starts a new full tail after it.
+    #[test]
+    fn silence_gate_sound_during_the_tail_resets_it() {
+        let mut g = SilenceGate::default();
+        assert_eq!(g.decide(false), GateDecision::Send);
+        for _ in 0..SILENCE_TAIL_CHUNKS - 1 {
+            assert_eq!(g.decide(true), GateDecision::Send);
+        }
+        assert_eq!(g.decide(false), GateDecision::Send, "no pause happened");
+        let sent = (0..SILENCE_TAIL_CHUNKS * 3)
+            .map(|_| g.decide(true))
+            .take_while(|d| sends(*d))
+            .count();
+        assert_eq!(sent, SILENCE_TAIL_CHUNKS as usize);
+    }
 
     #[test]
     fn server_formats_prefer_aac_ahead_of_pcm() {
@@ -1265,16 +1470,19 @@ mod tests {
     fn tap_rates_resample_to_the_negotiated_pcm_rate() {
         use rubato::Resampler;
         for rate in [44100, 48000, 96000, 192000] {
-            let mut resampler = rubato::FftFixedIn::<f32>::new(rate, 44100, 1024, 1, 2).unwrap();
+            let mut resampler = new_resampler(rate).unwrap();
             let mut total = 0;
             for _ in 0..100 {
                 let output = resampler
-                    .process(&[vec![0.25; 1024], vec![-0.25; 1024]], None)
+                    .process(
+                        &[vec![0.25; RESAMPLE_CHUNK], vec![-0.25; RESAMPLE_CHUNK]],
+                        None,
+                    )
                     .unwrap();
                 assert_eq!(output[0].len(), output[1].len());
                 total += output[0].len();
             }
-            let expected = 102400.0 * 44100.0 / rate as f64;
+            let expected = 100.0 * RESAMPLE_CHUNK as f64 * 44100.0 / rate as f64;
             assert!((total as f64 - expected).abs() < 2048.0);
         }
     }

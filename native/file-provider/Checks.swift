@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 private struct Input: Decodable {
@@ -19,6 +20,13 @@ struct Checks {
       try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
       var result: [String: Any] = [:]
       if input.operation == "model" {
+        guard DownloadQuarantine.valid("0086;6752ab18;macrdpFilesProvider;"),
+          DownloadQuarantine.valid("0081;6752ab18;macrdp;"),
+          !DownloadQuarantine.valid("0000;6752ab18;unknown;"),
+          !DownloadQuarantine.valid("0086;invalid;unknown;"),
+          !DownloadQuarantine.valid("0086;;"),
+          !DownloadQuarantine.valid("")
+        else { throw FilesError.invalid }
         let valid = FileSnapshot(
           session: "session-A", copy: "copy-A", lock: 7, index: 0, name: "same.bin", size: 0)
         try valid.validate()
@@ -106,6 +114,13 @@ struct Checks {
             task.cancel()
           }
           let path = try await task.value
+          var attribute = [UInt8](repeating: 0, count: 256)
+          let count = attribute.withUnsafeMutableBytes { bytes in
+            getxattr(path.path, "com.apple.quarantine", bytes.baseAddress, bytes.count, 0, 0)
+          }
+          guard count > 0, let marker = String(bytes: attribute.prefix(count), encoding: .utf8),
+            marker.hasPrefix("0081;"), marker.hasSuffix(";macrdp;")
+          else { throw FilesError.invalid }
           let bytes = try Data(contentsOf: path, options: .mappedIfSafe)
           result = [
             "ok": true, "size": bytes.count, "path": path.path,

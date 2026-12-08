@@ -48,6 +48,35 @@ final class CameraExtensionManager: NSObject, OSSystemExtensionRequestDelegate {
         OSSystemExtensionManager.shared.submitRequest(req)
     }
 
+    /// Keep this process alive while macOS waits for the user's approval.
+    /// A pending activation is cancelled if its requesting process exits.
+    func activateFromCommandLine() -> Never {
+        let bundle = Bundle.main.bundleURL
+        let path = bundle.appendingPathComponent("Contents/Library/SystemExtensions")
+            .appendingPathComponent(extensionIdentifier + ".systemextension")
+        guard FileManager.default.fileExists(atPath: path.path) else {
+            fputs("No embedded camera extension in \(bundle.path)\n", stderr)
+            exit(1)
+        }
+        activate { result in
+            switch result {
+            case .success("needs-approval"):
+                fputs("Waiting for approval of macrdp Camera in System Settings. Keep this process running.\n", stderr)
+            case .success("active"):
+                print("macrdp Camera activated")
+                exit(0)
+            case .success:
+                fputs("Restart macOS to finish camera activation.\n", stderr)
+                exit(2)
+            case .failure(let error):
+                let e = error as NSError
+                fputs("Camera activation failed for \(bundle.path) (\(e.domain) \(e.code)): \(e.localizedDescription)\n", stderr)
+                exit(1)
+            }
+        }
+        dispatchMain()
+    }
+
     func deactivate(_ completion: @escaping (Result<String, Error>) -> Void) {
         onResult = completion
         os_log(.info, log: camLog, "requesting deactivation of %{public}@", extensionIdentifier)
@@ -73,8 +102,8 @@ final class CameraExtensionManager: NSObject, OSSystemExtensionRequestDelegate {
 
     func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
         os_log(.info, log: camLog, "activation needs user approval")
+        // Approval is an intermediate event. The final result arrives later.
         onResult?(.success("needs-approval"))
-        onResult = nil
     }
 
     func request(
@@ -135,7 +164,7 @@ extension AppController {
         case .success:
             alert.messageText = "macrdp Camera enabled"
             alert.informativeText =
-                "“macrdp Camera” is now available in Photo Booth / Zoom / FaceTime. It shows a "
+                "The camera appears as “Remote Camera” by default in Photo Booth, Zoom and FaceTime. It shows a "
                 + "test pattern until a client redirects a webcam."
             alert.runModal()
         case .failure(let error):

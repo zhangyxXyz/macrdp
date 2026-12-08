@@ -45,11 +45,13 @@ def is_macho(path):
         return stream.read(4) in MACHO_MAGICS
 
 
-def verify(app_root, source_sha):
+def verify(app_root, source_sha, team_id=None):
     if not re.fullmatch(r'[0-9a-f]{40}', source_sha):
         raise ValueError('source SHA must be a full lowercase commit SHA')
     if output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD']) != source_sha:
         raise ValueError('checked-out source does not match the expected SHA')
+    if team_id and not re.fullmatch(r'[A-Z0-9]{10}', team_id):
+        raise ValueError('invalid signing team ID')
     app_root = Path(app_root).resolve()
     for name in APPS:
         app = app_root / name
@@ -69,6 +71,11 @@ def verify(app_root, source_sha):
         if not path.is_file() or not is_macho(path):
             raise ValueError(f'missing required Mach-O component: {relative}')
     version = re.search(r'^version = "([^"]+)"', (ROOT / 'Cargo.toml').read_text(), re.M)[1]
+    # Apple requires numeric bundle versions. Preserve the complete release
+    # version independently so a stable app cannot pass as its -dev counterpart.
+    short_version = version.removesuffix('-dev')
+    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', short_version):
+        raise ValueError('invalid application version')
     for relative, executable in SOURCE_BUNDLES.items():
         with (app_root / relative / 'Contents/Info.plist').open('rb') as stream:
             info = plistlib.load(stream)
@@ -76,7 +83,7 @@ def verify(app_root, source_sha):
             raise ValueError(f'bundle source SHA mismatch: {relative}')
         if info.get('CFBundleExecutable') != executable:
             raise ValueError(f'bundle executable mismatch: {relative}')
-        if info.get('CFBundleShortVersionString') != version:
+        if info.get('CFBundleShortVersionString') != short_version or info.get('MacrdpReleaseVersion') != version:
             raise ValueError(f'bundle version mismatch: {relative}')
     verified = {}
     seen = set()
@@ -90,6 +97,11 @@ def verify(app_root, source_sha):
                 architectures = output(['/usr/bin/lipo', '-archs', str(path)]).split()
                 if 'arm64' not in architectures:
                     raise ValueError(f'ARM64 slice missing: {path}: {architectures}')
+                if team_id:
+                    requirement = ('anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+                                   f' and certificate leaf[subject.OU] = "{team_id}"')
+                    subprocess.run(['/usr/bin/codesign', '--verify', '--strict', '--all-architectures',
+                                    '-R=' + requirement, str(path)], check=True)
                 verified[str(path.relative_to(app_root))] = architectures
         # Do not weaken signature verification for Intel runners. codesign and
         # lipo inspect ARM64 files without executing the packaged applications.
@@ -102,5 +114,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--app-root', type=Path, required=True)
     parser.add_argument('--source-sha', required=True)
+    parser.add_argument("--team-id", help="Require this Developer ID team on every executable and driver")
     args = parser.parse_args()
-    print(json.dumps(verify(args.app_root, args.source_sha), indent=2))
+    print(json.dumps(verify(args.app_root, args.source_sha, args.team_id), indent=2))

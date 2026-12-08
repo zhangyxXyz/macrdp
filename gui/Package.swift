@@ -24,16 +24,18 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "macrdptray",
-            dependencies: ["ConfigSupport"],
+            dependencies: ["ConfigSupport", "DeviceNameSupport"],
             path: "Sources/macrdptray",
             linkerSettings: [.linkedFramework("SystemExtensions")]
         ),
         .target(name: "ConfigSupport"),
-        .executableTarget(name: "ConfigSupportTests", dependencies: ["ConfigSupport"], path: "Tests/ConfigSupportTests"),
+        .target(name: "DeviceNameSupport"),
+        .executableTarget(name: "ConfigSupportTests", dependencies: ["ConfigSupport", "DeviceNameSupport"], path: "Tests/ConfigSupportTests"),
         .executableTarget(name: "macrdphud", path: "Sources/macrdphud"),
         .executableTarget(name: "macrdpshield", path: "Sources/macrdpshield"),
         .executableTarget(
             name: "macrdpcamera",
+            dependencies: ["DeviceNameSupport"],
             path: "Sources/macrdpcamera",
             linkerSettings: [
                 .linkedFramework("CoreMediaIO"),

@@ -38,11 +38,14 @@ public struct ConfigDocument {
     /// Only changed keys are normalized; comments and unrelated/unknown keys stay intact.
     /// All occurrences of a changed key are replaced by one authoritative assignment.
     public func replacing(_ changes: [String: String]) throws -> Data {
+        // Check scalars, not Character boundaries: Swift treats CRLF as one grapheme.
+        let forbidden = CharacterSet.controlCharacters.union(.newlines)
         for (key, value) in changes {
             guard !key.isEmpty, !key.contains("="),
                   !key.contains(where: { $0.isWhitespace }),
-                  !value.contains("\n"), !value.contains("\r") else {
-                throw ConfigError.invalid("Invalid key or multiline value: \(key)")
+                  key.rangeOfCharacter(from: forbidden) == nil,
+                  value.rangeOfCharacter(from: forbidden) == nil else {
+                throw ConfigError.invalid("Invalid key or control character in setting: \(key)")
             }
         }
         var written = Set<String>()

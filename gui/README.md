@@ -30,11 +30,11 @@ Built with plain SwiftPM (no `.xcodeproj`): `swift build -c release` produces
 the executable, `make-tray-app.sh` wraps it into a signed `LSUIElement` bundle
 in `target/` and installs it.
 
-The bundle-ID prefix is configurable with `BUNDLE_PREFIX` (default `com.clintcan`)
-— the controller becomes `$BUNDLE_PREFIX.macrdp.controller` and derives the
-server's LaunchAgent label by stripping `.controller` at runtime. **Use the same
-`BUNDLE_PREFIX` here as in `../packaging/`**, or the controller drives the wrong
-agent.
+Use the server's `BUNDLE_PREFIX` (default `com.clintcan`) when packaging the
+controller. The controller's Info.plist records `$BUNDLE_PREFIX.macrdp` as the
+LaunchAgent it manages. Its own bundle ID defaults to `$BUNDLE_PREFIX.macrdp.controller`.
+Set `CONTROLLER_BUNDLE_PREFIX` to sign the controller and its embedded camera under
+your own identifiers while keeping the same server. See the [camera build guide](../docs/camera-extension-setup.md).
 
 ## First-run self-install
 
@@ -57,12 +57,52 @@ headless equivalent:
 ```bash
 macrdpController.app/Contents/MacOS/macrdptray --install-agent   # locate + write + load agent
 macrdpController.app/Contents/MacOS/macrdptray --print-paths      # diagnose resolved paths (no side effects)
+/Applications/macrdpController.app/Contents/MacOS/macrdptray --activate-camera
 ```
 (`--install-agent` assumes the Keychain password is set separately.)
 
+`--activate-camera` requests activation of the installed controller's embedded
+camera extension. Keep it running until macOS approval completes. It exits with
+0 on activation, 1 on error and 2 if macOS requires a reboot. This leaves the
+server and its redirection settings untouched.
+
 ## Settings and display behavior
 
-Open **Show macrdp… → Display**. Changes stay in a draft until **Save** (server
+### Camera and microphone names
+
+In **Settings → Media**, edit **Camera name** or **Microphone name** and
+click **Save name**. **Reset to default** restores **Remote Camera** or **Remote Microphone**. The
+refresh button reloads that device's actual name and discards edits in that
+field. These controls work even without an RDP session and leave unrelated
+settings drafts and the running RDP server alone.
+
+Install the updated camera extension and microphone driver once. A controller
+built with `CAMERA_EXTENSION=1` carries both, so updating an older installation
+does not require replacing the RDP server. The driver installer restarts Core
+Audio during installation. Later renames require no rebuild, signing or admin
+prompt. Close apps using the camera and stop any incoming webcam stream before
+renaming it. Reopen apps that cache a device list. An older server that has
+already redirected video may need a restart after renaming the camera. Update
+the server as well to refresh the video queue automatically.
+
+Names apply to all users of this Mac. Use a single line of up to 64 UTF-16
+units without control characters. The camera extension stores its display name
+in its own preferences and publishes a replacement device with the same UID.
+The microphone driver saves its name in Core Audio host storage and notifies
+listeners. These are local device properties. Other local processes with write
+access to those properties can also rename the devices. The names do not
+change signing identities, the RDP protocol, or which devices the server feeds.
+
+### Server settings
+
+Choose **Show macrdp…** in the menu bar. The sidebar groups settings into
+**Status**, **Connection**, **Display**, **Media** and **Advanced**. Use ⌘1
+through ⌘5 to switch sections. **Connection** controls network access and
+connection quality reporting. **Media** contains H.264, audio and device
+redirection. New configurations enable H.264 and network quality reporting by
+default. Existing explicit settings remain in effect.
+
+Open **Display** for the options below. Changes stay in a draft until **Save** (server
 stopped) or **Apply & restart**. Applying while running disconnects remote
 sessions. **Reload** discards the draft and reads external edits.
 Double-clicking the running controller app also opens Settings, or brings its
@@ -80,9 +120,17 @@ existing window forward without interrupting an Apply operation.
   (experimental). 3840 × 2160 with 200% requests a 1920 × 1080 point workspace
   rendered at 4K. Auto selects supported Mac scaling; arbitrary Windows scale
   factors are not promised.
-- **Primary screen:** keep on, detach, or blank. The existing takeover and lock
-  controls remain available. Physical-display HiDPI capture is shown in Video
-  only when virtual display is off.
+- **Primary screen** supports keeping the physical panel on, detaching it or
+  blanking it. **Media** shows physical-display HiDPI capture when the virtual
+  display is off.
+- **Move windows to the remote session while connected** moves windows to the
+  virtual display and restores them on disconnect. With the local screen on,
+  **Make the remote display the main one while connected** also moves the Dock,
+  menu bar and new windows to the remote display.
+- **Use all of the client's monitors** is experimental. Enable the virtual
+  display, follow the client's resolution and choose **Keep local screen on**.
+  Enable multiple monitors in the RDP client too. Multi-monitor sessions run
+  at 1× scale.
 
 The controller probes `--capabilities` on the LaunchAgent's server executable.
 New display controls require advertised key support, and saving requires
@@ -96,21 +144,26 @@ fields stay **Unknown**. Display phase is independent of server startup and
 H.264. Fallback details are shown only when the server reports a degraded display.
 The current session state comes from the server; TCP observations are labeled
 separately and do not prove a negotiated client capability. Historical log
-fingerprints are not presented as current client identity. The Permissions pane
-shows the current server’s startup checks, explicitly not live TCC status.
+fingerprints are not presented as current client identity. **Advanced → Permissions**
+shows the current server’s startup checks. Restart the server after changing
+Screen Recording or Accessibility, then click **Refresh status**.
 
 Enable **Advanced → Live statistics endpoint** to obtain schema 2 display and
-startup status over loopback. The controller does not enable it automatically.
-With it off, Apply reports only a saved file and a stable restarted process;
-it explicitly leaves runtime display status unverified. When enabled, startup
-verification requires the new process ID, matching configuration revision and
+startup status through the per-user Unix socket at
+`~/Library/Application Support/macrdp/stats.sock`. The controller never connects
+to the legacy TCP statistics port. Upgrade the server together with the controller
+if you use this opt-in feature. With it off, Apply checks that the file was saved
+and the restarted process is stable. Runtime display status stays unverified.
+When enabled, startup verification requires the new process ID, matching
+configuration revision and
 startup phase. No RDP login or display session is required to apply settings.
 
 Restart commands have a separate 75-second limit so native shutdown cleanup can
 finish before the 12-second startup check begins. Other configuration commands
-keep their 8-second limit. New LaunchAgents use `ExitTimeOut=60`; reinstalling the
-agent applies that value to an existing setup. Timeouts are finite, and an actual
-failure still offers configuration recovery rather than claiming success.
+keep their 8-second limit. The LaunchAgent uses `ExitTimeOut=60` and
+`ProcessType=Interactive`. Opening the controller updates an existing plist
+and preserves its environment variables. The new launchd settings take effect
+when the agent is reloaded or at the next login.
 
 ## Reliable configuration saving
 
@@ -121,7 +174,9 @@ a key is edited, its occurrences become one canonical assignment. Unrelated
 keys, comments and `EXTRA_FLAGS` are preserved. Validation conflicts must be
 resolved explicitly; validation warnings are presented for review before saving.
 
-A private candidate is validated without side effects, then atomically replaces
+The controller rejects control characters and line breaks in changed settings.
+App exclusions accept only bundle identifiers with ASCII letters, digits, dots
+and hyphens. A private candidate is validated without side effects, then atomically replaces
 the whole file once. External edits detected since loading or during validation
 abort the save. Sensitive temporary and recovery files are created with owner-only
 permissions from the first byte (preserving stricter existing owner permissions).
@@ -165,23 +220,26 @@ restart a service. Full interactive testing still requires launching a staged
 controller against a disposable test service; compilation alone does not verify
 macOS virtual display or real Windows client negotiation.
 
-## Distribution (paid product)
+## Distribution
 
-Ad-hoc signing is local-only. For a shippable build, sign with a Developer ID
-and notarize (same env contract as `packaging/`):
+Use ad-hoc signing for local development only. For distribution, sign with a
+Developer ID Application certificate and notarize. The following example builds
+the controller alone. Enter the requested credentials at the interactive
+prompt so the password stays out of shell history.
 
 ```bash
-xcrun notarytool store-credentials macrdp-notary \
-  --apple-id you@example.com --team-id TEAMID --password <app-specific-pw>
+xcrun notarytool store-credentials macrdp-notary
 
 CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
   NOTARIZE=1 NOTARY_PROFILE=macrdp-notary ./make-tray-app.sh
 ```
 
-This is MIT-licensed; selling a productized, notarized build + support is fully
-compatible with that (you're selling the product, not a license exemption).
-The Mac App Store is not viable for the server it controls (private
-`CGVirtualDisplay` API + system-wide input/capture) — ship a direct download.
+For camera support, also set `CAMERA_EXTENSION=1`, `CONTROLLER_BUNDLE_PREFIX`,
+`TEAM_ID` and `PROVISION_PROFILE` as described in the
+[camera build guide](../docs/camera-extension-setup.md). The server’s launch
+label follows `BUNDLE_PREFIX` independently of the controller’s signing identity.
+Keep the certificate’s private key and notarization credentials out of release
+archives and source control.
 
 ## Notes
 - To auto-launch the controller at login: System Settings → General →
@@ -190,7 +248,7 @@ The Mac App Store is not viable for the server it controls (private
 
 ## Remote modifier positions
 
-Input now separates modifier positions (`MODIFIER_LAYOUT`) from the existing
+**Advanced → Modifier key positions** separates modifier positions (`MODIFIER_LAYOUT`) from
 Ctrl editing compatibility (`MAP_CTRL_TO_CMD`). Standard, left Win/Alt swap,
 and both-side swap are available when the server advertises `modifier_layout`.
 The left-only swap leaves right Alt unchanged; both-side swap may affect AltGr.

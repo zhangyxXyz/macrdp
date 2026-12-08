@@ -1,7 +1,7 @@
 # Stable RSA adapters / RSA 稳定版适配
 
-The pinned IronRDP revision uses picky `7.0.0-rc.25`, sspi `0.21.3` and
-winscard `0.3.3`. Each published manifest requires exactly `rsa 0.10.0-rc.18`.
+The pinned IronRDP revision uses picky `7.0.0-rc.27`, sspi `0.23.1` and
+winscard `0.4.1`. Each published manifest requires exactly `rsa 0.10.0-rc.18`.
 The [RustSec Marvin advisory](https://rustsec.org/advisories/RUSTSEC-2023-0071.html)
 lists `rsa >= 0.10.0` as patched. Updating only the lockfile cannot satisfy those
 exact prerelease constraints.

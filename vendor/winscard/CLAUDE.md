@@ -1,9 +1,9 @@
 # RSA stable compatibility / RSA 稳定版兼容补丁
 
-Source: crates.io `winscard 0.3.3` (published source copied without Cargo cache metadata or its standalone lockfile).
-Upstream commit: `fb5ce085e48c337b03968349f5e2e85c83959754`; repository path: `crates/winscard`.
-Crates.io archive SHA-256: `12dafb3c1468d0a3f5440e21e51614b53d1fdc62c9f82cc861c447906d09c69a`.
-The crate archive omitted license files; `LICENSE-MIT` and `LICENSE-APACHE` were copied from the upstream repository root at the commit above (byte-identical to the sspi 0.21.3 archive licenses). Package version is unchanged; this is a local compatibility patch, not an upstream release.
+Source: crates.io `winscard 0.4.1` (published source copied without Cargo cache metadata or its standalone lockfile).
+Upstream commit: `c18aa7c01f746533cf1c4e9b41cd1440d8712b88`; repository path: `crates/winscard`.
+Crates.io archive SHA-256: `0d8812a45e99e652100e89a19fb464ff607b35ec49ad723f59a9e83863906365`.
+The crate archive omitted license files; `LICENSE-MIT` and `LICENSE-APACHE` were copied from the upstream repository root at the commit above (byte-identical to the sspi 0.23.1 archive licenses). Package version is unchanged; this is a local compatibility patch, not an upstream release.
 
 ## Local changes
 

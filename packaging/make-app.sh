@@ -73,14 +73,15 @@ echo "==> staging bundle at $STAGE"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 
-sed -e "s/__VERSION__/$VERSION/g" -e "s#__BUNDLE_ID__#$BUNDLE_ID#g" \
+sed -e "s/__VERSION__/${VERSION%-dev}/g" -e "s#__BUNDLE_ID__#$BUNDLE_ID#g" \
     "$PKG_DIR/Info.plist" > "$STAGE/Contents/Info.plist"
 SOURCE_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD)"
-python3 - "$STAGE/Contents/Info.plist" "$SOURCE_COMMIT" <<'PY'
+python3 - "$STAGE/Contents/Info.plist" "$SOURCE_COMMIT" "$VERSION" <<'PY'
 import pathlib, plistlib, sys
 path = pathlib.Path(sys.argv[1])
 info = plistlib.loads(path.read_bytes())
 info['MacrdpSourceCommit'] = sys.argv[2]
+info['MacrdpReleaseVersion'] = sys.argv[3]
 path.write_bytes(plistlib.dumps(info))
 PY
 cp "$BIN" "$STAGE/Contents/MacOS/macrdp"
@@ -140,7 +141,7 @@ IFD_DYLIB="$REPO_ROOT/ifd-handler/target/${TARGET_SUBDIR}release/libifd_macrdp.d
 if [ -f "$IFD_DYLIB" ]; then
     IFD_BUNDLE="$STAGE/Contents/Resources/ifd-macrdp.bundle"
     mkdir -p "$IFD_BUNDLE/Contents/MacOS"
-    sed -e "s/__VERSION__/$VERSION/g" -e "s#__BUNDLE_ID__#$BUNDLE_ID.ifd#g" \
+    sed -e "s/__VERSION__/${VERSION%-dev}/g" -e "s#__BUNDLE_ID__#$BUNDLE_ID.ifd#g" \
         "$PKG_DIR/ifd-Info.plist" > "$IFD_BUNDLE/Contents/Info.plist"
     cp "$IFD_DYLIB" "$IFD_BUNDLE/Contents/MacOS/libifd_macrdp.dylib"
     # Sign the loadable dylib then the nested bundle with the app's identity +

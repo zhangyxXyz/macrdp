@@ -169,8 +169,18 @@ mod tests {
         );
     }
     #[test]
-    fn unleased_locks_are_released_on_local_file_copy() {
+    fn unused_unleased_locks_are_released_on_local_file_copy() {
         let (mut client, _, _) = ready();
+        let lock = announce(&mut client).unwrap();
+        list(&mut client, 20);
+        client
+            .initiate_file_copy(vec![FileDescriptor::new("local.txt")])
+            .unwrap();
+        assert!(!client.__test_outgoing_locks().contains_key(&lock));
+    }
+    #[test]
+    fn local_file_copy_keeps_in_flight_download_until_its_last_reply_goes_idle() {
+        let (mut client, clock, _) = ready();
         let lock = announce(&mut client).unwrap();
         list(&mut client, 20);
         client
@@ -180,10 +190,19 @@ mod tests {
         client
             .initiate_file_copy(vec![FileDescriptor::new("local.txt")])
             .unwrap();
-        assert!(
-            client.__test_outgoing_locks().is_empty(),
-            "pin changed; re-evaluate local-copy gap"
-        );
+        clock.store(15_000, Ordering::Relaxed);
+        client.drive_timeouts().unwrap();
+        assert!(client.__test_outgoing_locks().contains_key(&lock));
+        client
+            .process(&encoded(ClipboardPdu::FileContentsResponse(
+                FileContentsResponse::new_data_response(1, vec![42]),
+            )))
+            .unwrap();
+        client.drive_timeouts().unwrap();
+        assert!(client.__test_outgoing_locks().contains_key(&lock));
+        clock.store(26_000, Ordering::Relaxed);
+        client.drive_timeouts().unwrap();
+        assert!(!client.__test_outgoing_locks().contains_key(&lock));
     }
     #[test]
     fn without_timer_lock_capacity_is_bounded() {
@@ -294,6 +313,37 @@ mod tests {
             .into();
         assert_eq!(sent_lock(&explicit[0]), Some(first));
     }
+    #[test]
+    fn a_late_file_list_cannot_recreate_an_expired_snapshot() {
+        let backend = Backend {
+            retain: true,
+            ..Backend::default()
+        };
+        let clock = backend.clock.clone();
+        let callbacks = backend.lists.clone();
+        let mut client = CliprdrClient::new(Box::new(backend));
+        *client.__test_state_mut() = CliprdrState::Ready;
+        *client.__test_capabilities_mut() =
+            Capabilities::new(ClipboardProtocolVersion::V2, flags());
+        let expired = announce(&mut client).unwrap();
+        client.initiate_paste(ClipboardFormatId(49171)).unwrap();
+        clock.store(7_201_000, Ordering::Relaxed);
+        client.drive_timeouts().unwrap();
+        assert!(!client.__test_outgoing_locks().contains_key(&expired));
+        let current = announce(&mut client).unwrap();
+        let files = PackedFileList {
+            files: vec![FileDescriptor::new("expired.bin")],
+        };
+        client
+            .process(&encoded(ClipboardPdu::FormatDataResponse(
+                FormatDataResponse::new_file_list(&files).unwrap(),
+            )))
+            .unwrap();
+        assert!(callbacks.lock().unwrap().is_empty());
+        list(&mut client, 20);
+        assert_eq!(*callbacks.lock().unwrap(), vec![Some(current)]);
+    }
+
     #[test]
     fn backend_leases_are_installed_before_local_copy_can_release_locks() {
         let backend = Backend {

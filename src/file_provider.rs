@@ -32,6 +32,8 @@ struct Copy {
     born: Instant,
     touched: Instant,
     current: bool,
+    // Finder can enumerate a copy during resolve, before its URLs are published.
+    quarantined: bool,
 }
 #[derive(Default)]
 struct State {
@@ -193,6 +195,7 @@ pub async fn offer(
                 born: Instant::now(),
                 touched: Instant::now(),
                 current: true,
+                quarantined: false,
             },
         );
     }
@@ -200,32 +203,73 @@ pub async fn offer(
         .iter()
         .map(|entry| format!("{session}/{id}/{}", entry.index))
         .collect();
-    let result = bridge
-        .command("resolve", json!({"instance":bridge.instance,"items":items}))
-        .await;
-    match result {
-        Ok(value) => {
-            *bridge.last_error.lock().unwrap() = None;
-            let paths = value["paths"]
-                .as_array()
-                .context("missing provider paths")?;
-            ensure!(paths.len() == entries.len(), "incomplete provider URLs");
-            paths
-                .iter()
-                .map(|path| {
-                    path.as_str()
-                        .filter(|p| Path::new(p).is_absolute())
-                        .map(PathBuf::from)
-                        .context("invalid provider URL")
+    let result = async {
+        let value = bridge
+            .command("resolve", json!({"instance":bridge.instance,"items":items}))
+            .await?;
+        let paths = value["paths"]
+            .as_array()
+            .context("missing provider paths")?;
+        ensure!(paths.len() == entries.len(), "incomplete provider URLs");
+        let mut resolved = Vec::with_capacity(entries.len());
+        for (path, entry) in paths.iter().zip(entries) {
+            let path = PathBuf::from(path.as_str().context("invalid provider URL")?);
+            ensure!(
+                path.is_absolute()
+                    && path.parent().and_then(Path::file_name) == Some(id.as_ref())
+                    && path.file_name() == Some(entry.name.as_ref()),
+                "unexpected provider copy or filename"
+            );
+            resolved.push((path, entry.size.context("missing file size")?));
+        }
+        let paths = tokio::task::spawn_blocking(move || {
+            resolved
+                .into_iter()
+                .map(|(path, size)| {
+                    quarantine_placeholder(&path, size)?;
+                    Ok(path)
                 })
-                .collect()
-        }
-        Err(error) => {
-            *bridge.last_error.lock().unwrap() = Some(error.to_string());
-            bridge.state.lock().unwrap().copies.remove(&id);
-            Err(error)
-        }
+                .collect::<Result<Vec<_>>>()
+        })
+        .await??;
+        let mut state = bridge.state.lock().unwrap();
+        ensure!(
+            state.active.as_deref() == Some(session),
+            "clipboard changed while resolving files"
+        );
+        let copy = state.copies.get_mut(&id).context("expired provider copy")?;
+        ensure!(
+            copy.current && copy.router.is_connected(),
+            "stale provider copy"
+        );
+        copy.quarantined = true;
+        Ok::<_, anyhow::Error>(paths)
     }
+    .await;
+    *bridge.last_error.lock().unwrap() = result.as_ref().err().map(ToString::to_string);
+    if result.is_err() {
+        // Publication falls back to the complete-file path. Revoke this copy
+        // even if an error occurred after successfully resolving its URLs.
+        bridge.state.lock().unwrap().copies.remove(&id);
+    }
+    result
+}
+
+/// File Provider does not propagate the sandbox staging file's attributes.
+/// Mark the actual placeholder before publishing it. O_EVTONLY lets us use
+/// descriptor metadata without fetching the remote contents.
+fn quarantine_placeholder(path: &Path, size: u64) -> Result<()> {
+    use std::os::unix::{fs::MetadataExt, fs::OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_EVTONLY | libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.nlink() == 1 && meta.len() == size,
+        "unexpected provider item"
+    );
+    crate::file_promise::quarantine(&file).context("quarantine provider item")
 }
 fn validate(entries: &[RemoteEntry]) -> Result<()> {
     ensure!(
@@ -375,7 +419,8 @@ impl FilesBridge {
             let mut state = self.state.lock().unwrap();
             let copy = state.copies.get_mut(id).context("stale")?;
             ensure!(
-                copy.session == session
+                copy.quarantined
+                    && copy.session == session
                     && copy.router.is_connected()
                     && request["lock"].as_u64() == copy.router.lock_id().map(u64::from),
                 "stale"
@@ -521,6 +566,29 @@ mod tests {
         }
     }
     #[test]
+    fn quarantine_only_marks_the_expected_regular_file() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(random_id());
+        std::fs::create_dir(&root).unwrap();
+        let original = root.join("original");
+        let hard = root.join("hard");
+        let alias = root.join("alias");
+        std::fs::write(&original, b"abc").unwrap();
+        symlink(&original, &alias).unwrap();
+        assert!(quarantine_placeholder(&alias, 3).is_err());
+        assert!(quarantine_placeholder(&original, 4).is_err());
+        std::fs::hard_link(&original, &hard).unwrap();
+        assert!(quarantine_placeholder(&hard, 3).is_err());
+        std::fs::remove_file(hard).unwrap();
+        quarantine_placeholder(&original, 3).unwrap();
+        assert!(quarantine_placeholder(&original, 3).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn flat_copy_validation_rejects_unsupported_or_ambiguous_items() {
         assert!(validate(&[entry("file.bin")]).is_ok());
         for name in ["", ".", "..", "../file", "a\\b", "a/b", "a\0b"] {
@@ -556,9 +624,23 @@ mod tests {
                 born: Instant::now(),
                 touched: Instant::now(),
                 current: false,
+                quarantined: false,
             },
         );
         let request = json!({"session":"A","copy":"old","lock":7,"index":0,"offset":0,"length":16});
+        // A metadata observer must not fetch bytes while the server is still
+        // marking the user-visible placeholders.
+        assert!(bridge.range(&request).await.is_err());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(bridge.ranges.load(Ordering::Relaxed), 0);
+        bridge
+            .state
+            .lock()
+            .unwrap()
+            .copies
+            .get_mut("old")
+            .unwrap()
+            .quarantined = true;
         let task = {
             let bridge = bridge.clone();
             tokio::spawn(async move { bridge.range(&request).await })
@@ -602,6 +684,7 @@ mod tests {
                 born: Instant::now(),
                 touched: Instant::now(),
                 current: false,
+                quarantined: true,
             },
         );
         let wrong = json!({"session":"A","copy":"old","lock":8,"index":0,"offset":0,"length":16});
@@ -664,6 +747,14 @@ mod tests {
                 "metadata unexpectedly read contents"
             );
             use std::os::macos::fs::MetadataExt;
+            let marked = || -> Result<bool> {
+                let attr = std::process::Command::new("/usr/bin/xattr")
+                    .args(["-p", "com.apple.quarantine"])
+                    .arg(&paths[0])
+                    .output()?;
+                Ok(attr.status.success() && attr.stdout.starts_with(b"0081;"))
+            };
+            ensure!(marked()?, "missing quarantine on placeholder");
             ensure!(
                 std::fs::metadata(&paths[0])?.st_flags() & 0x40000000 != 0,
                 "expected a system dataless file"
@@ -679,6 +770,7 @@ mod tests {
                 result.status.success() && result.stdout == bytes,
                 "direct OS read did not match remote bytes"
             );
+            ensure!(marked()?, "quarantine lost during materialization");
             ensure!(
                 bridge.ranges.load(Ordering::Relaxed) > 0,
                 "missing real broker RANGE"

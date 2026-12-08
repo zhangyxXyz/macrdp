@@ -1,8 +1,8 @@
 # RSA stable compatibility / RSA 稳定版兼容补丁
 
-Source: crates.io `sspi 0.21.3` (published source copied without Cargo cache metadata or its standalone lockfile).
-Upstream commit: `09088ac49cf13449656dca94b68f5228919a4d95`; repository path: ``.
-Crates.io archive SHA-256: `5c3bd2a45e7e24fd72eba100ced3fd847e05fe4657d7f067eb06d1a894f0d4e5`.
+Source: crates.io `sspi 0.23.1` (published source copied without Cargo cache metadata or its standalone lockfile).
+Upstream commit: `c18aa7c01f746533cf1c4e9b41cd1440d8712b88`; repository path: ``.
+Crates.io archive SHA-256: `3d3fa5e1405884e88be309bd801760caa84c654be746fe4261ab407496263692`.
 Upstream license files are retained. Package version is unchanged; this is a local compatibility patch, not an upstream release.
 
 ## Local changes

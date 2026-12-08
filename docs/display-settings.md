@@ -81,8 +81,9 @@ overwritten by rollback.
 
 ## Requested versus measured state
 
-`STATS_ENDPOINT=1` enables the existing read-only loopback endpoint (default
-port 40245, configurable with `STATS_PORT`). It is optional. Schema version 2
+`STATS_ENDPOINT=1` enables the read-only Unix socket at
+`~/Library/Application Support/macrdp/stats.sock`. Access is limited to the
+server account. The controller has no TCP fallback. Schema version 2
 adds process/config identity, startup state, and display state for both bitmap
 and H.264 sessions. Display measurements that are unavailable are `null`.
 

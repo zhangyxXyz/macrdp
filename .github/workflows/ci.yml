@@ -31,7 +31,7 @@ jobs:
   test-linux:
     name: test (linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
@@ -48,6 +48,9 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
         with:
           toolchain: '1.95.0'
+          # The pinned rust-cache step below owns restore and save. Running both
+          # caches can time out after all tests pass on a cold Intel runner.
+          cache: false
           components: rustfmt
 
       - name: Cache cargo build
@@ -88,25 +91,34 @@ jobs:
           cargo fmt --manifest-path vendor/macrdp-rdpeudp/Cargo.toml -- --check
           cargo test --manifest-path vendor/macrdp-rdpeudp/Cargo.toml
 
-      # vendor/ironrdp-server is a [patch.crates-io] path crate, not a workspace
-      # member, and its manifest sets `[lib] test = false`, so the root
-      # `cargo test` never runs its unit tests (the divergence tests, e.g. the
-      # surface command per codec of divergence (34)). `--lib` runs them; the
-      # crate resolves its IronRDP siblings via its own [patch.crates-io].
-      # Platform-independent, so Linux is enough. `egfx` as macrdp builds it;
-      # `multitransport` (BoringSSL from source) is left out to keep the job
-      # fast. No --locked: vendor/*/Cargo.lock is not committed (as for rdpeudp).
-      - name: Test ironrdp-server (vendored crate, unit tests)
+      # The deployed server extends the pinned source. Its own dev dependencies
+      # (including the TLS provider fixture) require the standalone manifest.
+      # Seed with the production lock and allow Cargo to add test-only packages.
+      - name: Test the vendored IronRDP server and TLS provider
         env:
           RUSTFLAGS: ''
-        run: cargo test --manifest-path vendor/ironrdp-server/Cargo.toml --lib --features egfx
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          cp Cargo.lock vendor/ironrdp-server/Cargo.lock
+          cargo test --manifest-path vendor/ironrdp-server/Cargo.toml \
+            --lib --test tls_provider --features egfx,multitransport,nscodec,helper
+
+      # Also test the reviewed baseline with its committed lockfile. This
+      # detects regressions in the code we rebase the local extensions onto.
+      - name: Verify IronRDP pins and test the pinned server baseline
+        env:
+          RUSTFLAGS: ''
+        run: |
+          dir="$RUNNER_TEMP/ironrdp"
+          scripts/check-ironrdp-pin.sh --checkout "$dir"
+          cargo test --locked --manifest-path "$dir/crates/ironrdp-server/Cargo.toml" --lib --features egfx,multitransport
 
   test-macos:
     name: test (macos)
     runs-on: ${{ vars.MACOS_RUNNER || 'macos-26' }}
     # Share one hosted Mac between pure tests, configuration and audit gates.
     # The old three-job fan-out required three separate ARM64 allocations.
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       # Bound monitoring startup separately so a stalled agent fails before
       # consuming the time reserved for builds and tests.
@@ -135,6 +147,9 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
         with:
           toolchain: '1.95.0'
+          # The pinned rust-cache step below owns restore and save. Running both
+          # caches can time out after all tests pass on a cold Intel runner.
+          cache: false
           target: aarch64-apple-darwin
           components: clippy
 
@@ -177,6 +192,12 @@ jobs:
 
       - name: Controller configuration tests
         run: swift run --package-path gui --scratch-path gui/.build ConfigSupportTests
+
+      - name: Microphone display name tests
+        run: |
+          clang -Wall -Wextra -Werror -framework CoreAudio -framework CoreFoundation \
+            audioplugin/mic_name_test.c -o "$RUNNER_TEMP/mic_name_test"
+          "$RUNNER_TEMP/mic_name_test"
 
       - name: Workflow maintenance tests
         run: python3 -m unittest discover -s scripts/tests

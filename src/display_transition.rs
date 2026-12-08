@@ -350,6 +350,24 @@ mod tests {
         let epoch = std::cell::Cell::new(7);
         assert_eq!(
             complete_disconnect(
+                || {
+                    if epoch.get() != 7 {
+                        return None;
+                    }
+                    // A reconnect can supersede the disconnect while the
+                    // worker holds the serial gate and waits for display wake.
+                    epoch.set(8);
+                    Some(())
+                },
+                || epoch.get() == 7,
+                || panic!("must recheck the disconnect after display wake"),
+                || panic!("must not restore during the newer session"),
+            ),
+            DisconnectCompletion::Cancelled,
+        );
+        epoch.set(7);
+        assert_eq!(
+            complete_disconnect(
                 || (epoch.get() == 7).then_some(()),
                 || epoch.get() == 7,
                 || {
