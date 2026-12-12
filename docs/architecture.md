@@ -8,6 +8,9 @@ last session, but fixed resolution always uses the configured size. See
 ```
 src/main.rs       CLI, TCC preflight, TLS cert mgmt, RdpServer assembly
 src/auth.rs       Startup PAM auth against the macOS account (libpam FFI)
+src/relay_socket.rs  Optional local Unix listener alongside IronRDP's TCP source.
+src/proxy_v2.rs   Read the original client address only on the local relay socket.
+src/relay_limit.rs  Bound refused relayed logons across all client addresses.
 src/auth_guard.rs Connection-level auth hardening (Tier 1.2): per-source-IP
                   rate-limiting + escalating auto-expiring lockout + a greppable
                   `macrdp::audit` log, in front of the NLA/CredSSP gate. Pure,
@@ -173,6 +176,8 @@ src/audio.rs      RDPSND ← second SCK stream with system-audio capture,
                   backoff resets on the first delivered sample. The 'reconnect
                   outer loop preserves my_gen, so the generation guard still
                   retires it on client reconnect (no double-capture).
+src/audio_stale.rs  Detect prolonged zero samples during system playback and
+                  request a bounded ScreenCaptureKit restart with backoff.
 src/audio_tap/    Optional remote-only Core Audio process tap. native.m owns the
                   private tap/aggregate/IOProc and a bounded stereo ring; realtime
                   callbacks neither allocate nor wait for the reader. mod.rs owns

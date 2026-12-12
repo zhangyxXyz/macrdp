@@ -57,6 +57,13 @@ with tempfile.TemporaryDirectory(prefix="macrdp-config-smoke-") as temporary:
     validate("MAIN_DISPLAY_WHILE_CONNECTED=1\n", valid=False)
     validate("NETWORK_AUTODETECT=1\nEXTRA_FLAGS=--no-network-autodetect\n", valid=False)
     validate("GUARD_MAX_PENDING=0\n", valid=False)
+    assert {"RELAY_SOCKET", "RELAY_MAX_FAILURES", "RELAY_FAILURE_WINDOW_SECS"} <= set(caps["supported_config_keys"])
+    assert defaults["relay_socket"] is False
+    relay = validate("RELAY_SOCKET=1\nRELAY_MAX_FAILURES=0\nRELAY_FAILURE_WINDOW_SECS=60\n")
+    assert relay["effective"]["relay_socket"] and not relay["warnings"]
+    for invalid in ["RELAY_SOCKET=yes", "RELAY_MAX_FAILURES=-1", "RELAY_FAILURE_WINDOW_SECS=0",
+                    "RELAY_SOCKET=0\nEXTRA_FLAGS=--relay-socket"]:
+        validate(invalid, valid=False)
 
     fixed = validate(base + "RESOLUTION_POLICY=fixed\nLIVE_RESIZE=0\n")
     assert fixed["effective"]["resolution_policy"] == "fixed"

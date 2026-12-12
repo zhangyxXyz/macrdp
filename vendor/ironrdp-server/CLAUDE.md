@@ -1,12 +1,12 @@
 # Local server changes
 
 This is ironrdp-server 0.14.0 from clintcan/IronRDP commit
-`8bc276bb72ead2a8d7e4a11b8ed250e109a094dd`. Shared changes are documented in
+`1977020023ba4ce8cbfb9322d1b56bc78cee983d`. Shared changes are documented in
 `../../docs/ironrdp-divergences.md`. The local manifest uses adjacent copies of
 ironrdp-acceptor, ironrdp-cliprdr and macrdp-rdpeudp. For standalone authentication
 patches see `../AUTH-SECURITY.md`.
 
-- Notify the connection handler once the TCP listener is ready. When capture
+- Notify the connection handler once the TCP or combined source is ready. When capture
   deliberately ends, send the disconnect reason to clients supporting error info.
 - Use the upstream connection-scoped channel state, network detection hooks and
   five-second clipboard maintenance. Legacy surface markers bracket changed

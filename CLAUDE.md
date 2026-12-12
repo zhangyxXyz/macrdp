@@ -26,7 +26,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-**Fork v0.18.0-dev** integrates upstream through `7d7468e`.
+**Fork v0.18.1-dev** integrates upstream through `6dea66e`.
 Keep virtual display creation behind authentication. This fork does not enable
 upstream `deferred_setup`. Configuration validation, display recovery and
 device naming have fork-specific tests and UI paths. The service

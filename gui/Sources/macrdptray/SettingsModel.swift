@@ -52,7 +52,8 @@ final class SettingsModel: ObservableObject {
         capabilities = try? ServerCapabilities(data: Data("""
         {"schema_version":1,"features":["config_validation","modifier_layout"],
          "supported_config_keys":["NETWORK_AUTODETECT","MODIFIER_LAYOUT","RESOLUTION_POLICY",
-         "LIVE_RESIZE","VD_HIDPI","DISPLAY_WAKE_TIMEOUT_SECS","MAIN_DISPLAY_WHILE_CONNECTED","MULTI_MONITOR"]}
+         "LIVE_RESIZE","VD_HIDPI","DISPLAY_WAKE_TIMEOUT_SECS","MAIN_DISPLAY_WHILE_CONNECTED","MULTI_MONITOR",
+         "RELAY_SOCKET"]}
         """.utf8))
     }
 

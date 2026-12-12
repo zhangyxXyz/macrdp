@@ -375,6 +375,9 @@ applying a draft.
                           no client IP/hostname. A Unix socket next to config.env
                           (stats.sock, mode 0600, this user only).
                           Config key: STATS_ENDPOINT.
+--relay-socket            Enable relay.sock for a same-user proxy that supplies
+                          the original client address using PROXY protocol v2.
+                          Disabled by default. Set RELAY_SOCKET=1 to enable.
 ```
 
 `RUST_LOG=debug` for verbose logging. Under `RUST_LOG`, `rustls=error` is added unless the value
@@ -384,9 +387,10 @@ invalid `RUST_LOG` is not used: macrdp logs a warning at start and uses the defa
 ### Auth hardening (environment variables, on by default)
 
 In front of the NLA/CredSSP gate, macrdp rate-limits and (briefly, escalating) locks out
-source IPs that hammer the port, and writes a per-connection audit line. **Loopback
-(`127.0.0.1`/`::1`) is always exempt**, so this only bites when `--bind` exposes the server
-to other hosts — you can't lock yourself out locally. The defaults are conservative; these
+source IPs that hammer the port, and writes a per-connection audit line. Loopback
+is exempt by default when the server binds to loopback. The optional
+[local relay](relay-socket.md) also limits refused logons across all relayed
+addresses. The defaults are conservative; these
 are env-only (no CLI flags) and can be set via `config.env` (the matching keys are shown) or
 the LaunchAgent plist's `EnvironmentVariables`:
 
@@ -401,6 +405,8 @@ MACRDP_GUARD_COOLDOWN_BASE_SECS=30  # first lockout length, doubles per extra fa
 MACRDP_GUARD_COOLDOWN_MAX_SECS=900  # lockout escalation cap (15 min)                          [GUARD_COOLDOWN_MAX_SECS]
 MACRDP_GUARD_MAX_PENDING=3        # connections per address awaiting a login verdict (0 = no cap)  [GUARD_MAX_PENDING]
 MACRDP_GUARD_EXEMPT_LOOPBACK=     # loopback bypasses the guard; default: only when BIND is loopback  [GUARD_EXEMPT_LOOPBACK]
+MACRDP_RELAY_MAX_FAILURES=20      # combined relay refusal limit (0 disables it)               [RELAY_MAX_FAILURES]
+MACRDP_RELAY_FAILURE_WINDOW_SECS=3600  # sliding window in seconds, greater than zero            [RELAY_FAILURE_WINDOW_SECS]
 ```
 
 The lockout **escalates and auto-expires** (no manual unlock): with the defaults it triggers

@@ -44,7 +44,7 @@ enum ScreenshotRenderer {
     static func height(for section: SettingsSection) -> CGFloat {
         switch section {
         case .media: return 1600
-        case .advanced: return 1940
+        case .advanced: return 2160
         case .display: return 1370
         case .connection: return 620
         default: return 560

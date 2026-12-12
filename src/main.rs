@@ -11,6 +11,7 @@
 mod aac;
 mod audin;
 mod audio;
+mod audio_stale;
 #[cfg(target_os = "macos")]
 mod audio_tap;
 mod auth;
@@ -57,9 +58,12 @@ mod main_display;
 mod monitor_layout;
 mod multi_monitor;
 mod multitransport;
+mod proxy_v2;
 mod rdpdr;
 mod reaper;
 mod refine;
+mod relay_limit;
+mod relay_socket;
 #[cfg(target_os = "macos")]
 mod runloop_thread;
 mod session_lock;
@@ -510,6 +514,16 @@ struct Args {
     /// a private Unix socket (stats.sock) for this user. Disabled by default.
     #[arg(long)]
     stats_endpoint: bool,
+
+    /// Also accept connections from a relay on this Mac (a tunnel or reverse
+    /// proxy) through a private Unix socket, `relay.sock` next to config.env.
+    /// Each connection must start with a PROXY protocol v2 header naming the
+    /// client, which macrdp then treats as the connection's address (login
+    /// lockout, rate limit, audit log). Only the user macrdp runs as can
+    /// connect; the TCP listener never reads a PROXY header. Default off.
+    /// Config key: RELAY_SOCKET.
+    #[arg(long)]
+    relay_socket: bool,
 
     /// Don't report network characteristics to the client. By default macrdp
     /// does (MS-RDPBCGR 2.2.14 auto-detect): a 256 KiB bandwidth burst and an
@@ -3207,6 +3221,7 @@ fn effective_config(args: &Args) -> serde_json::Value {
         "capture_nv12": args.capture_nv12 && args.enable_h264,
         "max_client_size": format!("{max_width}x{max_height}"),
         "stats_endpoint": args.stats_endpoint,
+        "relay_socket": args.relay_socket,
         "network_autodetect": !args.no_network_autodetect,
         "multi_monitor": args.multi_monitor, "main_display_while_connected": args.main_display_while_connected,
         "lossless_text": args.enable_h264 && !args.no_lossless_text && !args.capture_nv12,
@@ -3383,6 +3398,9 @@ fn args_from_config_values(path: &Path, document: &config::Document) -> Result<A
     }
     if on("STATS_ENDPOINT", false) {
         argv.push("--stats-endpoint".into());
+    }
+    if on("RELAY_SOCKET", false) {
+        argv.push("--relay-socket".into());
     }
     if !on("NETWORK_AUTODETECT", true) {
         argv.push("--no-network-autodetect".into());
@@ -4613,6 +4631,13 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         args.bind.ip().is_loopback(),
     ));
     hooks.push(Box::new(conn_hooks::FingerprintLogHook));
+    // --relay-socket: refused relayed logons are capped across all addresses.
+    let relay_limit = relay_limit::RelayLimit::from_env();
+    if args.relay_socket {
+        hooks.push(Box::new(relay_limit::RelayLimitHook(Arc::clone(
+            &relay_limit,
+        ))));
+    }
     hooks.push(Box::new(display_awake::AwakeHook));
     hooks.push(Box::new(conn_hooks::DisplaySessionHook(display_lifecycle)));
     #[cfg(target_os = "macos")]
@@ -4897,6 +4922,12 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         args.bind.port(),
         username,
     );
+    if args.relay_socket {
+        let path = local_socket::app_support_path(relay_socket::SOCKET_NAME)
+            .context("--relay-socket: no home directory for the socket")?;
+        let mut source = relay_socket::RelaySource::bind(args.bind, &path, relay_limit)?;
+        return Ok(server.serve(&mut source).await?);
+    }
     Ok(server.run().await?)
 }
 

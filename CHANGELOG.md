@@ -5,11 +5,20 @@ This fork uses `v0.x.y-dev` for development releases. Older packages may omit
 
 本仓库的开发版统一使用 `v0.x.y-dev`。部分旧包未带 `-dev` 后缀，可通过包内的 `SOURCE_COMMIT` 确认具体构建。
 
+## v0.18.1-dev
+
+| Area / 模块 | English | 简体中文 |
+| --- | --- | --- |
+| Audio / 音频 | Reopen ScreenCaptureKit when it returns only silence while the Mac is playing audio after a display resize. Remote-only playback uses its own recovery logic. | 调整分辨率后，如果 Mac 正在播放而屏幕音频捕获持续无声，服务会自动重建音频流。「仅远端播放」沿用独立的恢复逻辑。 |
+| Video / 视频 | With adaptive H.264 bitrate enabled, restore picture quality faster after temporary congestion. | 开启 H.264 自适应码率时，短暂拥塞过后画面能更快恢复清晰。 |
+| Relay / 中继 | Enable a private socket in Advanced for a local tunnel or reverse proxy that sends PROXY v2. Login limits and logs use the original client address. Disabled by default. | 高级设置中可开启本机中继套接字，供支持 PROXY v2 的隧道或反向代理使用。登录限流和审计按客户端原始地址记录，默认关闭。 |
+| Dependencies / 依赖 | Update `p521` to 0.14.1, `ecdsa` to 0.17.1 and `elliptic-curve` to 0.14.3 for RUSTSEC-2026-0662. | 更新认证相关的密码学依赖，修复 RUSTSEC-2026-0662 涉及的依赖版本。 |
+
 ## v0.18.0-dev
 
-**Upgrading from v0.18.0?** Download the [development release](https://github.com/zhangyxXyz/macrdp/releases/tag/v0.18.0-dev) and replace both apps together. Update the smart-card handler if prompted.
+**Upgrading from v0.18.0?** Download the [development release](https://github.com/zhangyxXyz/macrdp/releases) and replace both apps together. Update the smart-card handler if prompted.
 
-**从 v0.18.0 升级时**，请下载[开发版](https://github.com/zhangyxXyz/macrdp/releases/tag/v0.18.0-dev)，同时替换服务端和控制器。使用智能卡时按提示更新处理程序。
+**从 v0.18.0 升级时**，请下载[开发版](https://github.com/zhangyxXyz/macrdp/releases)，同时替换服务端和控制器。使用智能卡时按提示更新处理程序。
 
 | Area / 模块 | English | 简体中文 |
 | --- | --- | --- |

@@ -177,6 +177,19 @@ impl Document {
                     .push("GUARD_MAX_PENDING must be a positive integer".into());
             }
         }
+        if let Some(value) = self.values.get("RELAY_MAX_FAILURES") {
+            if !value.is_empty() && value.parse::<usize>().is_err() {
+                self.errors.push(
+                    "RELAY_MAX_FAILURES must be a non-negative integer (0 disables the cap)".into(),
+                );
+            }
+        }
+        if let Some(value) = self.values.get("RELAY_FAILURE_WINDOW_SECS") {
+            if !value.is_empty() && !value.parse::<u64>().is_ok_and(|v| v > 0) {
+                self.errors
+                    .push("RELAY_FAILURE_WINDOW_SECS must be a positive integer".into());
+            }
+        }
         if let Some(value) = self.values.get("STATS_PORT") {
             self.warnings.push(
                 "STATS_PORT is ignored because statistics now use a per-user Unix socket".into(),
@@ -215,6 +228,7 @@ impl Document {
             ("NETWORK_AUTODETECT", "--network-autodetect"),
             ("NETWORK_AUTODETECT", "--no-network-autodetect"),
             ("LOSSLESS_TEXT", "--no-lossless-text"),
+            ("RELAY_SOCKET", "--relay-socket"),
             ("MULTI_MONITOR", "--multi-monitor"),
             (
                 "MAIN_DISPLAY_WHILE_CONNECTED",
@@ -444,6 +458,9 @@ pub const SUPPORTED_KEYS: &[&str] = &[
     "NO_REMAP_APPS",
     "PASSWORD_FILE",
     "PRIMARY_MODE",
+    "RELAY_FAILURE_WINDOW_SECS",
+    "RELAY_MAX_FAILURES",
+    "RELAY_SOCKET",
     "RESOLUTION_POLICY",
     "RESTORE_WINDOWS_ON_DISCONNECT",
     "REVERSE_SCROLL",
@@ -492,6 +509,7 @@ const BOOL_KEYS: &[&str] = &[
     "MAIN_DISPLAY_WHILE_CONNECTED",
     "MULTI_MONITOR",
     "NETWORK_AUTODETECT",
+    "RELAY_SOCKET",
     "RESTORE_WINDOWS_ON_DISCONNECT",
     "REVERSE_SCROLL",
     "RICH_CLIPBOARD",
@@ -517,6 +535,11 @@ const ENV_BRIDGE: &[(&str, &str)] = &[
         "MACRDP_GUARD_COOLDOWN_BASE_SECS",
     ),
     ("GUARD_COOLDOWN_MAX_SECS", "MACRDP_GUARD_COOLDOWN_MAX_SECS"),
+    ("RELAY_MAX_FAILURES", "MACRDP_RELAY_MAX_FAILURES"),
+    (
+        "RELAY_FAILURE_WINDOW_SECS",
+        "MACRDP_RELAY_FAILURE_WINDOW_SECS",
+    ),
     // Health-check watchdog (env-driven like the auth guard; on by default
     // when headless). See src/health.rs.
     ("HEALTH_CHECK", "MACRDP_HEALTHCHECK"),

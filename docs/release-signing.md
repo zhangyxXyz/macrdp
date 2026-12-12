@@ -59,7 +59,7 @@ password as independent credentials and rotate each if exposed.
 
 1. Run the regressions on `dev` and review the exact revision to be tagged.
    Match the `v` tag to the version in `Cargo.toml` and add a standalone
-   changelog heading such as `## v0.18.0-dev`.
+   changelog heading such as `## v0.18.1-dev`.
 2. Push the reviewed version tag. The release job checks the source revision
    and packages the signed apps. Signing or notarization failures must be
    resolved before publishing. An ad-hoc build cannot activate this camera
@@ -69,12 +69,12 @@ password as independent credentials and rotate each if exposed.
    The apps keep a numeric Apple bundle version and record the full development
    version in `MacrdpReleaseVersion`. Download the ZIP and `SHA256SUMS` from
    the same release. Run the following
-   in the download directory for v0.18.0-dev, using a fresh destination.
+   in the download directory for v0.18.1-dev, using a fresh destination.
 
 ```sh
 shasum -a 256 -c SHA256SUMS
 out="$(mktemp -d)"
-ditto -x -k macrdp-v0.18.0-dev-aarch64-apple-darwin-app.zip "$out"
+ditto -x -k macrdp-v0.18.1-dev-aarch64-apple-darwin-app.zip "$out"
 for app in "$out/macrdp.app" "$out/macrdpController.app"; do
   codesign --verify --deep --strict --verbose=2 "$app" || exit 1
   spctl --assess --type execute --verbose=2 "$app" || exit 1

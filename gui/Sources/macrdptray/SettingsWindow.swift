@@ -784,6 +784,21 @@ private struct AdvancedTab: View {
                     + "Only this Mac account can read the server’s local Unix socket. Takes effect after Apply.")
                     .font(.caption).foregroundColor(.secondary)
             }
+            if model.capabilities?.keys.contains("RELAY_SOCKET") == true {
+                Section("Local relay") {
+                    let flags = try? ExtraFlags(model.string("EXTRA_FLAGS"))
+                    let overridden = flags?.contains("--relay-socket") == true
+                    Toggle("Accept connections from a local relay",
+                           isOn: overridden ? .constant(true) : model.boolBinding("RELAY_SOCKET"))
+                        .disabled(overridden)
+                    Text(overridden
+                        ? "Remove --relay-socket from Extra flags to edit this setting here."
+                        : "A tunnel or reverse proxy running under your account can forward connections "
+                        + "through a private socket. It supplies each client’s address for sign-in limits "
+                        + "and the audit log using PROXY protocol v2. Takes effect after Apply.")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            }
             Section("Extra flags") {
                 TextField("Extra flags", text: model.stringBinding("EXTRA_FLAGS"), prompt: Text("e.g. --bitrate 6"))
                 Text("Passed verbatim to the server for anything not covered above.")

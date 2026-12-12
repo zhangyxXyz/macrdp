@@ -22,9 +22,9 @@ test = false
 __test = ["dep:visibility"]
 
 [dependencies]
-ironrdp-core = { git = "https://github.com/clintcan/IronRDP.git", rev = "8bc276bb72ead2a8d7e4a11b8ed250e109a094dd", version = "0.3" } # public
-ironrdp-pdu = { git = "https://github.com/clintcan/IronRDP.git", rev = "8bc276bb72ead2a8d7e4a11b8ed250e109a094dd", version = "0.11" } # public
-ironrdp-svc = { git = "https://github.com/clintcan/IronRDP.git", rev = "8bc276bb72ead2a8d7e4a11b8ed250e109a094dd", version = "0.10" } # public
+ironrdp-core = { git = "https://github.com/clintcan/IronRDP.git", rev = "1977020023ba4ce8cbfb9322d1b56bc78cee983d", version = "0.3" } # public
+ironrdp-pdu = { git = "https://github.com/clintcan/IronRDP.git", rev = "1977020023ba4ce8cbfb9322d1b56bc78cee983d", version = "0.11" } # public
+ironrdp-svc = { git = "https://github.com/clintcan/IronRDP.git", rev = "1977020023ba4ce8cbfb9322d1b56bc78cee983d", version = "0.10" } # public
 tracing = { version = "0.1", features = ["log"] }
 bitflags = "2.11"
 visibility = { version = "0.1", optional = true }

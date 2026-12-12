@@ -660,6 +660,10 @@ async fn capture_loop(
     // `SilenceGate`), per rate-log window.
     let mut silent_skipped: u64 = 0;
     let mut silence_gate = SilenceGate::default();
+    // A stream that delivers only zeros while the Mac plays sound is stale
+    // (see `audio_stale`); kept across rebuilds so the backoff holds.
+    let mut stale = crate::audio_stale::StaleSilence::default();
+    let mut first_audible_logged = false;
 
     'reconnect: loop {
         if !capture_is_current(&generation, my_gen) {
@@ -832,6 +836,33 @@ async fn capture_loop(
                 if value.is_finite() {
                     source_peak = source_peak.max(value.abs());
                 }
+            }
+            let all_zero = in_left.iter().chain(in_right.iter()).all(|&s| s == 0.0);
+            if !all_zero && !first_audible_logged {
+                first_audible_logged = true;
+                info!(
+                    my_gen,
+                    after_ms = start_instant.elapsed().as_millis() as u64,
+                    stale_rebuilds = stale.rebuilds(),
+                    "audio: first audible samples from the capture stream"
+                );
+            }
+            // Only ScreenCaptureKit binds to a display. Reopening a private
+            // tap on silence would briefly release its local mute.
+            if !remote_only
+                && stale.observe(
+                    std::time::Instant::now(),
+                    all_zero,
+                    crate::audio_stale::output_playing,
+                )
+            {
+                warn!(
+                    my_gen,
+                    attempt = stale.rebuilds(),
+                    "audio capture delivered only silence while the Mac is playing sound; \
+                     rebinding the capture stream"
+                );
+                continue 'reconnect;
             }
             input_buf[0].extend_from_slice(&in_left);
             input_buf[1].extend_from_slice(&in_right);

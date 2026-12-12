@@ -215,6 +215,11 @@ the Mac can use the desktop while it is unlocked.
 - **Live statistics endpoint** is off by default. It makes runtime information
   available to the server account via `~/Library/Application Support/macrdp/stats.sock`.
   Upgrade both apps together when switching from the older TCP endpoint.
+- **Accept connections from a local relay**: for a tunnel or reverse proxy running on this Mac. It
+  forwards connections through a private socket and tells macrdp each client's real address, so
+  sign-in limits and the audit log see the actual client rather than the Mac itself. Leave it off
+  unless your relay's instructions ask for it. Setting one up, with an HAProxy example:
+  [The local relay socket](relay-socket.md).
 - **Extra flags**, **Edit config.env directly…**, **Open Logs**: for settings not in the window,
   and for troubleshooting (see [Configuration](configuration.md) for every option).
 - **Permissions** shows the server’s startup checks for Screen Recording and
@@ -315,6 +320,10 @@ client.
 
 **Video is choppy or slow.** Over a VPN, lower the bitrate (Media) or turn off the client's
 Retina option. Heavy work on the Mac itself (a big compile, for instance) also slows the session.
+
+**Sessions get choppier over days on a Mac whose monitor is switched off.** A monitor that is off but
+still plugged in can leave macOS's color service busy around the clock. Unplug the monitor (or keep
+it on), then see [this note](macos-gotchas.md) for the one-time cleanup.
 
 **The sound stopped, or lags behind the picture.** Press **Ctrl+Alt+Shift+R**.
 
