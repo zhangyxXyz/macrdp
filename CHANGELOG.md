@@ -14,6 +14,7 @@ Install both apps together. In **Media**, update the microphone driver once to u
 | Area / 模块 | English | 简体中文 |
 | --- | --- | --- |
 | Controller / 控制器 | Switch between English, Simplified Chinese, Traditional Chinese and Japanese. Use the setup guide to check Screen Recording and Accessibility. The service can apply grants when idle. | 支持英语、简体中文、繁体中文和日语切换。设置向导可检查屏幕录制和辅助功能权限，服务可在空闲时重启以应用新权限。 |
+| Microphone / 麦克风 | Restore voice pitch and timing when a Windows client sends 22.05 kHz mono audio after negotiating 44.1 kHz. No driver update is needed for this fix. | 修复部分 Windows 客户端协商 44.1 kHz 却发送 22.05 kHz 单声道音频时的变调和断续问题。此项修复无需更新驱动。 |
 | Media / 音视频 | Optionally hide the microphone when no client is sending audio and no app is recording. Rename it even while hidden. Reduce ScreenCaptureKit overhead during audio capture. | 可选择在客户端停止转发且本机应用结束录音后隐藏麦克风。隐藏时仍可改名。降低 ScreenCaptureKit 采集音频时的开销。 |
 | Display and input / 显示与输入 | Adjust cursor size, switch apps with the mouse and get sharper text on small bitmap clients. Adaptive H.264 resets its bitrate estimate after a live resize. | 支持调节鼠标指针大小、用鼠标选择切换目标，改善小屏位图客户端的文字清晰度。动态调整分辨率时重新估算 H.264 自适应码率。 |
 | Reliability / 稳定性 | Monitor the RDP main thread for stalls, isolate slow shortcut handling and log unresponsive clipboard requests. | 检测 RDP 主线程卡死，避免快捷键处理阻塞会话，并在客户端剪贴板请求无响应时记录警告。 |
