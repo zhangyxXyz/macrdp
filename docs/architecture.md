@@ -322,10 +322,13 @@ src/camera/       Camera redirection (MS-RDPECAM) — presents the CLIENT's webc
                   loop can leave the next session feeding a stale, full queue.
 src/audin/        Microphone redirection (MS-RDPEAI) — presents the CLIENT's mic as a
   mod.rs          real macOS input device (--enable-microphone-redirection,
-  shm_sink.rs     EXPERIMENTAL, opt-in, default OFF). mod.rs is the MacAudin factory
-  wav_dump.rs     (cross-platform) that picks the sink behind the vendored
-                  AudinSampleSink seam: SharedMemSink on macOS, or WavDumpSink with
-                  MACRDP_MIC_DUMP=1. shm_sink.rs writes the client's PCM (16-bit, mono
+  capture_rate.rs EXPERIMENTAL, opt-in, default OFF). mod.rs is the MacAudin factory
+  shm_sink.rs     (cross-platform) that picks the sink behind the vendored
+  wav_dump.rs     AudinSampleSink seam: SharedMemSink on macOS, or WavDumpSink with
+                  MACRDP_MIC_DUMP=1. capture_rate.rs detects 22.05 kHz mono arriving
+                  under a 44.1 kHz negotiation by packet size and cadence. It interpolates
+                  only on the device path, leaving diagnostic dumps unchanged.
+                  shm_sink.rs writes the client's PCM (16-bit, mono
                   upmixed) into a POSIX shared-memory ring — created only once the
                   mic is negotiated, exclusively, mode 0644, with a random session id,
                   and wiped + unlinked at session end. Its tests parse the C header

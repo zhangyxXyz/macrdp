@@ -433,16 +433,17 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   redirects its MIC and macrdp presents it as a real macOS
                           #   input device, "Remote Microphone". The client opts in too
                           #   (mstsc: Remote audio → Settings → Record from this
-                          #   computer; FreeRDP: /microphone).
+                          #   computer, 1Remote: Advanced Settings → Resources →
+                          #   Audio Capture, FreeRDP: /microphone).
                           #   Pipeline: PCM over AUDIO_INPUT → a shared-memory ring
                           #   (src/audin/shm_sink.rs, created only once the mic is
                           #   negotiated, 0644, wiped + unlinked at session end) → a
                           #   CoreAudio AudioServerPlugIn inside coreaudiod
                           #   (audioplugin/macrdp_mic.c) that reads it read-only.
                           #   Float32 stereo 44.1 kHz; ~100 ms latency bound; silence
-                          #   when idle. Only 16-bit PCM 44.1 kHz is accepted (no
-                          #   resampler); a client that can't offer it gets no mic
-                          #   (logged) — mstsc offers it.
+                          #   when idle. The client must offer 16-bit PCM 44.1 kHz.
+                          #   If a mono stream delivers 22.05 kHz despite that
+                          #   negotiation, the server resamples it to 44.1 kHz.
                           #   REQUIRES the driver installed once in
                           #   /Library/Audio/Plug-Ins/HAL (admin prompt + coreaudiod
                           #   restart): the controller's Settings → Media →

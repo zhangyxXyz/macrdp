@@ -22,17 +22,19 @@
 //! `docs/macos-gotchas.md`.
 //!
 //! Converts 16-bit PCM (mono → upmixed stereo, or stereo) at the ring rate
-//! (44.1 kHz). There is no resampler, so the protocol layer accepts only that
-//! format; the rate check in `on_format` is a backstop.
+//! (44.1 kHz). Correct a measured half-rate mono stream before upmixing.
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_void;
 use std::ptr::addr_of_mut;
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
 
 use ironrdp_rdpsnd::pdu::AudioFormat;
 use ironrdp_server::AudinSampleSink;
 use tracing::{info, warn};
+
+use super::capture_rate::CaptureRate;
 
 /// POSIX shm object name — must equal `MACRDP_MIC_SHM_NAME` in the C header.
 const SHM_NAME: &CStr = c"/macrdp_mic_ring";
@@ -262,6 +264,7 @@ pub struct SharedMemSink {
     src_channels: u16,
     src_bits: u16,
     src_rate: u32,
+    capture_rate: CaptureRate,
     logged_unsupported: bool,
 }
 
@@ -283,6 +286,7 @@ impl SharedMemSink {
             src_channels: 1,
             src_bits: 16,
             src_rate: RING_RATE,
+            capture_rate: CaptureRate::default(),
             logged_unsupported: false,
         }
     }
@@ -293,6 +297,7 @@ impl AudinSampleSink for SharedMemSink {
         self.src_channels = format.n_channels.max(1);
         self.src_bits = format.bits_per_sample;
         self.src_rate = format.n_samples_per_sec;
+        self.capture_rate = CaptureRate::default();
         self.logged_unsupported = false;
         if self.segment.is_none() {
             self.segment = Segment::create(&self.name);
@@ -314,6 +319,12 @@ impl AudinSampleSink for SharedMemSink {
     }
 
     fn on_data(&mut self, data: &[u8]) {
+        self.on_data_at(data, Instant::now());
+    }
+}
+
+impl SharedMemSink {
+    fn on_data_at(&mut self, data: &[u8], now: Instant) {
         let Some(segment) = &self.segment else {
             return;
         };
@@ -335,6 +346,11 @@ impl AudinSampleSink for SharedMemSink {
             return;
         }
 
+        let mut converter = if src_ch == 1 && self.src_rate == RING_RATE {
+            self.capture_rate.observe(frames, now)
+        } else {
+            None
+        };
         let ring = segment.ring;
         // SAFETY: `ring` is a live MAP_SHARED mapping for the segment's lifetime;
         // `samples` is written only here (sole producer) via a raw pointer (no
@@ -345,20 +361,24 @@ impl AudinSampleSink for SharedMemSink {
             let samples = addr_of_mut!((*ring).samples) as *mut f32;
             let wf = &(*ring).write_frames;
             let mut w = wf.load(Ordering::Relaxed); // sole writer owns it
-            for f in 0..frames {
-                let base = f * bytes_per_frame;
-                let (l, r) = if src_ch == 1 {
-                    let s = i16::from_le_bytes([data[base], data[base + 1]]) as f32 / 32768.0;
-                    (s, s)
-                } else {
-                    let l = i16::from_le_bytes([data[base], data[base + 1]]) as f32 / 32768.0;
-                    let r = i16::from_le_bytes([data[base + 2], data[base + 3]]) as f32 / 32768.0;
-                    (l, r)
-                };
+            let mut write = |l, r| {
                 let idx = ((w % cap) as usize) * 2;
                 *samples.add(idx) = l;
                 *samples.add(idx + 1) = r;
                 w += 1;
+            };
+            for frame in data.chunks_exact(bytes_per_frame) {
+                let left = i16::from_le_bytes([frame[0], frame[1]]) as f32 / 32768.0;
+                if let Some(filter) = converter.as_deref_mut() {
+                    for sample in filter.push(left) {
+                        write(sample, sample);
+                    }
+                } else if src_ch == 1 {
+                    write(left, left);
+                } else {
+                    let right = i16::from_le_bytes([frame[2], frame[3]]) as f32 / 32768.0;
+                    write(left, right);
+                }
             }
             wf.store(w, Ordering::Release);
         }
@@ -444,6 +464,71 @@ mod tests {
             n_block_align: 2,
             bits_per_sample: 16,
             data: None,
+        }
+    }
+
+    #[test]
+    fn half_rate_mono_reaches_the_ring_at_device_rate_with_original_pitch() {
+        use std::time::Duration;
+
+        let mut sink = SharedMemSink::with_name(&test_name("rate"));
+        sink.on_format(&pcm_mono_44k());
+        let ring = sink.segment.as_ref().unwrap().ring;
+        // SAFETY: this test owns the segment and reads only between writes.
+        let written = || unsafe { (*ring).write_frames.load(Ordering::Acquire) };
+        let start = Instant::now();
+        let tone = |i: usize| (std::f64::consts::TAU * 721.0 * i as f64 / 44_100.0).sin() * 0.5;
+        let mut offset = 0;
+        let mut before = 0;
+        for n in 0..200 {
+            if n == 100 {
+                before = written();
+            }
+            let frames = 220 + n % 2;
+            let pcm: Vec<_> = (offset..offset + frames)
+                .flat_map(|i| ((tone(2 * i) * 32768.0) as i16).to_le_bytes())
+                .collect();
+            sink.on_data_at(&pcm, start + Duration::from_millis(n as u64 * 10));
+            offset += frames;
+        }
+        // Check a full second after rate detection, including a ring wrap.
+        assert_eq!(written() - before, 44_100);
+        for i in 0..44_100 {
+            let idx = ((before as usize + i) % RING_FRAMES as usize) * 2;
+            let (l, r) = unsafe { ((*ring).samples[idx], (*ring).samples[idx + 1]) };
+            assert_eq!(l, r);
+            assert!((f64::from(l) - tone(44_100 + i - 16)).abs() < 0.001);
+        }
+
+        // Renegotiation must start without the previous stream's correction.
+        let before = written();
+        sink.on_format(&pcm_mono_44k());
+        sink.on_data_at(&[0; 440], start + Duration::from_secs(2));
+        assert_eq!(written() - before, 220);
+    }
+
+    #[test]
+    fn stereo_is_never_rate_corrected_or_upmixed() {
+        let mut sink = SharedMemSink::with_name(&test_name("stereo"));
+        sink.on_format(&AudioFormat {
+            n_channels: 2,
+            n_block_align: 4,
+            n_avg_bytes_per_sec: 4 * RING_RATE,
+            ..pcm_mono_44k()
+        });
+        let start = Instant::now();
+        for n in 0..100 {
+            let pcm = [0, 64, 0, 192].repeat(220 + n % 2);
+            sink.on_data_at(
+                &pcm,
+                start + std::time::Duration::from_millis(n as u64 * 10),
+            );
+        }
+        let ring = sink.segment.as_ref().unwrap().ring;
+        unsafe {
+            assert_eq!((*ring).write_frames.load(Ordering::Acquire), 22_050);
+            assert_eq!((*ring).samples[0], 0.5);
+            assert_eq!((*ring).samples[1], -0.5);
         }
     }
 

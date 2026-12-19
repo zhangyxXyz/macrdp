@@ -21,6 +21,9 @@ use wav_dump::WavDumpSink;
 #[cfg(target_os = "macos")]
 mod shm_sink;
 
+#[cfg(any(target_os = "macos", test))]
+mod capture_rate;
+
 /// The macrdp MS-RDPEAI factory. Cross-platform; the virtual-mic sink it builds is
 /// macOS-only.
 pub struct MacAudin;
@@ -186,6 +189,17 @@ mod tests {
             assert_eq!(f.n_samples_per_sec, 44_100);
             assert_eq!(f.bits_per_sample, 16);
         }
+    }
+
+    #[test]
+    fn mono_open_requests_441_pcm_frames_per_packet() {
+        let (mut server, _) = server();
+        let format = pcm(1, 44_100, 16);
+        let reply = feed(&mut server, &formats_message(std::slice::from_ref(&format)));
+        let open = &reply[0];
+        assert_eq!(open_index(open), 0);
+        assert_eq!(u32::from_le_bytes(open[1..5].try_into().unwrap()), 441);
+        assert_eq!(&open[9..], ironrdp_core::encode_vec(&format).unwrap());
     }
 
     /// A client may list formats the server didn't advertise, in any order. The
