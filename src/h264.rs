@@ -2092,6 +2092,10 @@ struct RefineJob {
     /// Surface and reset count when the frame was taken: it is dropped when
     /// they changed (live resize, new surface, RESET_GRAPHICS)
     tag: refine::JobTag,
+    /// ClearCodec sequence number of its first bitmap, and its bitmap count:
+    /// the sequence moves on by `count` when it is sent
+    first_seq: u8,
+    count: usize,
 }
 
 /// A ZGFX-wrapped EGFX PDU, as bytes.
@@ -3483,7 +3487,7 @@ impl Gfx {
         refine
             .lock()
             .unwrap()
-            .on_chunk_queued(frame_id, count, Instant::now());
+            .on_chunk_queued(frame_id, Instant::now());
         debug!(
             frame_id,
             tiles = chunk.total,
@@ -3505,6 +3509,8 @@ impl Gfx {
             cancel: cancel.clone(),
             started: Instant::now(),
             tag,
+            first_seq,
+            count,
         });
         // ZGFX takes 10-30 ms per chunk: off the capture loop, so that a new
         // frame does not wait for it.
@@ -3553,9 +3559,9 @@ impl Gfx {
             let tag = c
                 .surface_id
                 .map(|sid| c.refine.lock().unwrap().job_tag(sid));
-            (c.server_handle.clone(), tag)
+            (c.server_handle.clone(), tag, c.refine.clone())
         });
-        let Some((handle, tag)) = current else {
+        let Some((handle, tag, refine)) = current else {
             return;
         };
         if !Arc::ptr_eq(&handle, &job.handle) {
@@ -3604,6 +3610,12 @@ impl Gfx {
                     .map_err(|_| anyhow!("ServerEvent send failed"))
             });
         drop(server);
+        if sent.is_ok() {
+            refine
+                .lock()
+                .unwrap()
+                .on_chunk_sent(job.first_seq, job.count);
+        }
         match sent {
             Ok(()) => debug!(
                 frame_id = job.frame_id,
@@ -3994,7 +4006,8 @@ impl Gfx {
                 }],
             };
             server.resize_with_monitors(width, height, monitors);
-            // RESET_GRAPHICS: the client's ClearCodec sequence starts at 0 again.
+            // RESET_GRAPHICS: a refinement taken before it must not go out
+            // after it. The ClearCodec sequence goes on (see `Refine::seq`).
             ctx.refine.lock().unwrap().on_reset_graphics();
             // --multi-monitor: one surface per monitor, each mapped at its
             // monitor's desktop position (as xrdp does): mstsc never splits a
@@ -4925,6 +4938,8 @@ impl GraphicsPipelineHandler for GfxHandler {
                     // monitor layout, CreateSurface + MapSurfaceToOutput for
                     // each monitor, then the keyframe requested below.
                     ctx.surface_id = None;
+                    // A new pipeline: its ClearCodec decoder starts over.
+                    ctx.refine.lock().unwrap().on_pipeline_restart();
                     info!(
                         "EGFX: the client re-advertised its capabilities — recreating the surfaces"
                     );
@@ -8972,7 +8987,7 @@ mod tests {
             .refine
             .lock()
             .unwrap()
-            .on_chunk_queued(7, 1, Instant::now());
+            .on_chunk_queued(7, Instant::now());
         let mut handler = GfxHandler {
             ctx: gfx.ctx.clone(),
         };
