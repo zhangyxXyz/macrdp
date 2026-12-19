@@ -32,7 +32,7 @@ extension AppController {
 
     func displaySnapshot(config: [String: String]? = nil) throws -> DisplaySnapshot {
         let cfg = config ?? readConfig()
-        guard cfg["STATS_ENDPOINT"] == "1" else {
+        guard parseConfigBool(cfg["STATS_ENDPOINT"] ?? "") == true else {
             throw ConfigError.invalid("Display status unavailable: enable Live statistics endpoint in Advanced.")
         }
         // Read the user-private socket directly, without passing the path through a shell.
@@ -59,7 +59,7 @@ extension AppController {
             let pid = agentState().pid
             if let pid = pid, pid != oldPID {
                 if stablePID != pid { stablePID = pid; stableSince = Date() }
-                if cfg["STATS_ENDPOINT"] == "1" {
+                if parseConfigBool(cfg["STATS_ENDPOINT"] ?? "") == true {
                     if let snapshot = try? displaySnapshot(config: cfg), snapshot.pid == pid,
                        snapshot.revision == expected.revision {
                         switch snapshot.startup["phase"] as? String {

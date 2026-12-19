@@ -48,24 +48,41 @@ microphone driver installer. No additional RDP package is needed.
 
 ## First start
 
-1. Open **macrdpController** from Applications. It's a menu-bar app, so nothing appears in the
-   Dock; look for a small **display icon** in the menu bar (dimmed while the server is stopped).
-   If you can't see it, it may be hidden behind the notch or by the menu bar settings in
-   System Settings.
-2. Click the icon and choose **Start (first run sets up)**. macrdp asks for your Mac password,
-   keeps it in your login Keychain, and sets itself to start when you log in.
-3. macOS asks for two permissions. Turn on **macrdp** under both, in
-   **System Settings › Privacy & Security**:
-   - **Screen Recording**: to show your screen to the client;
-   - **Accessibility**: to pass on the client's keyboard and mouse.
+Open **macrdpController** from Applications. The guide opens on first use and when
+permissions go missing. With access ready, reopening the app opens Connection settings.
+Select **Don’t show the setup guide automatically** to hide reminders without disabling
+checks. **Setup Guide…** remains available from the menu bar.
 
-   The controller offers to open the right page. After granting them, choose **Restart** in the
-   controller's menu.
-4. To accept connections from other computers, open **Show macrdp…**, go to **Connection**, turn
-   on **Allow connections from the network**, and click **Apply & restart**. (Off, only this Mac itself can
-   connect.)
+![Setup guide with Screen Recording allowed and Accessibility still needed](images/manual/setup-permissions.png)
 
-The server now starts by itself whenever you log in.
+1. Click **Start Server**. The controller saves your Mac password in your login Keychain and
+   sets the server to start whenever you log in.
+2. Click **Open Settings** beside **Screen Recording** to share the desktop. Turn on **macrdp**.
+   If it's missing, drag **macrdp.app** from the guide into the list or use **+** to add it.
+   **Show in Finder** reveals the server app. The controller itself needs neither permission.
+3. Repeat for **Accessibility** so you can use the remote keyboard and mouse.
+4. Return to the guide or click **Recheck**. This checks both permissions without requesting
+   access or interrupting a connection. **Ask Again** requests one missing permission and opens
+   its settings pane even if macOS no longer shows a prompt.
+5. **Allowed, restart required** means macOS has recorded the grant but the running server
+   may still lack access. Keep the controller running. When both permissions are granted,
+   it asks the server to restart if needed after connections and pending display work end.
+   **Manual restarts disconnect active clients.**
+6. To accept connections from other computers, click **Connection Settings…**, turn on
+   **Allow connections from the network**, and click **Apply & restart**. With this option off, only
+   this Mac can connect.
+
+**Unchecked** means the controller has no report from the running server. **Unconfirmed**
+can mean a check failed or the next connection needs to verify capture. Follow the hint
+in the guide. A passive check never starts a capture.
+
+During a one-time Screen Recording recovery attempt, audio capture stays off until
+the server receives a fresh video frame. If you see the desktop but hear no sound,
+reconnect once after the picture appears.
+
+In mirror mode the server can listen without Screen Recording. If authentication succeeds
+but the client reports insufficient privileges, check Screen Recording for **macrdp.app**.
+The message in mstsc may look like an account login restriction.
 
 > **After a reboot, someone has to log in before you can connect.** macrdp runs inside your user
 > session, which only exists once you've logged in. To get in remotely after a reboot, log in
@@ -107,10 +124,19 @@ Click the menu-bar icon for the controller's menu:
 | Item | What it does |
 |---|---|
 | *macrdp — running (pid …)* | The server's state; a warning appears below it if the server can't start. |
-| **Show macrdp…** | Opens the settings window. |
+| **Show macrdp…** | Opens Connection settings or the guide if access is missing and reminders are enabled. |
+| **Language** | Changes the controller language immediately, even during a remote session. |
+| **Setup Guide…** | Reopens the [guide](#first-start) to manage permissions. |
 | **Start** / **Stop** / **Restart** | Starts or stops the server. The first Start sets everything up. |
 | **Re-enter Password…** | Shown if the stored password no longer works (for example after you changed it). |
 | **Quit Controller** | Closes the controller; the server keeps running. |
+
+Choose **Language** from the menu bar or use the globe in the settings sidebar.
+**System Default** follows your Mac’s preferred languages and falls back to English.
+You can also select **English**, **简体中文**, **繁體中文** or **日本語**.
+The controller remembers your choice and updates open windows, including the
+setup guide, without losing unsaved edits or changing your remote keyboard layout.
+macOS controls the language of system dialogs.
 
 The settings window has five sections. Edit a draft, then choose **Save** when
 the server is stopped or **Apply & restart** when it is running. Restarting drops
@@ -169,6 +195,12 @@ whether authentication succeeded. Missing measurements appear as unknown.
   *Blank (lockable)* hides the local screen quickly. *Detach* can take around
   10 seconds per transition on some Macs. Allow the displays to finish restoring
   before diagnosing a failed reconnect.
+
+  These modes cover the screen only while someone is connected. When the last client leaves, the
+  screen comes back, and it can show windows from the session: on a MacBook with no external
+  monitor the remote display *is* the Mac's desktop, and elsewhere the windows come back if *Move
+  windows to the remote session* is on. If nobody at the Mac should see them, turn on **Lock while
+  away** below.
 - **Lock while away (experimental)**: lock the Mac when the last client leaves, and optionally
   unlock it automatically when you reconnect. Needs one of the Detach or Blank modes, and
   "Require password" set to *Immediately* in macOS's Lock Screen settings.
@@ -207,6 +239,8 @@ the Mac can use the desktop while it is unlocked.
   Terminals are left alone, so Ctrl+C still stops a program there; add apps with an embedded
   terminal (such as VS Code) to the exception list.
 - **Reverse scroll direction**: if scrolling comes out backwards.
+- **Cursor pointer scale**: enlarges the forwarded cursor (with an exact hotspot) when a client
+  upscales a fixed desktop resolution while drawing the pointer at 1:1 device pixels.
 - **App switching**: Option+Tab to switch apps (for clients that don't pass the Windows key), Option+Q
   to quit, an on-screen app switcher, and un-minimizing with Cmd+Tab.
 - **UDP multitransport**: lets mstsc on the same network use a UDP connection for sound, which
@@ -222,8 +256,9 @@ the Mac can use the desktop while it is unlocked.
   [The local relay socket](relay-socket.md).
 - **Extra flags**, **Edit config.env directly…**, **Open Logs**: for settings not in the window,
   and for troubleshooting (see [Configuration](configuration.md) for every option).
-- **Permissions** shows the server’s startup checks for Screen Recording and
-  Accessibility. Restart after changing the grants, then choose **Refresh status**.
+- **Permissions** shows the server's Screen Recording and Accessibility status.
+  **Refresh status** checks again without prompting. **Setup Guide…** opens the
+  [step-by-step instructions](#first-start) and the app icon you can drag into System Settings.
   Full Disk Access is optional for sharing protected files from the Mac.
 
 ## Common setups
@@ -269,6 +304,11 @@ Notes:
   [FreeRDP#14489](https://github.com/FreeRDP/FreeRDP/issues/14489), fixed in FreeRDP releases after
   3.34.1; with such a release plain `/microphone` works). macOS also asks once whether
   the app that started FreeRDP (e.g. Terminal) may use the microphone.
+  Install the current driver to use **Show only during a session** in **Media**.
+  When enabled, Remote Microphone appears while the client shares its microphone
+  or a Mac app still records from it. It disappears a few seconds after both stop.
+  You can change its name even while it is hidden. Reopen an app if it caches
+  the list of devices.
 - **Webcam** needs one-time approval for the controller’s camera extension.
   Open **System Settings › General › Login Items & Extensions** and find
   **macrdpController** under camera or media extensions. Approve it when macOS
@@ -367,6 +407,6 @@ camera extension or driver update before testing a new RDP connection.
 
 ---
 
-*The screenshots are drawn by the controller itself:
-`macrdptray --render-screenshots docs/images/manual` (from `gui/.build/release/`) regenerates them
-after a change to the settings window.*
+*To regenerate the screenshots, run `macrdptray --render-screenshots docs/images/manual`
+for the settings window. For the guide, run the packaged controller's
+`macrdptray --render-setup docs/images/manual` with the server app alongside the controller.*

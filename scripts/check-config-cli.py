@@ -61,7 +61,8 @@ with tempfile.TemporaryDirectory(prefix="macrdp-config-smoke-") as temporary:
     assert defaults["relay_socket"] is False
     relay = validate("RELAY_SOCKET=1\nRELAY_MAX_FAILURES=0\nRELAY_FAILURE_WINDOW_SECS=60\n")
     assert relay["effective"]["relay_socket"] and not relay["warnings"]
-    for invalid in ["RELAY_SOCKET=yes", "RELAY_MAX_FAILURES=-1", "RELAY_FAILURE_WINDOW_SECS=0",
+    assert validate("RELAY_SOCKET=yes")["effective"]["relay_socket"]
+    for invalid in ["RELAY_SOCKET=maybe", "RELAY_MAX_FAILURES=-1", "RELAY_FAILURE_WINDOW_SECS=0",
                     "RELAY_SOCKET=0\nEXTRA_FLAGS=--relay-socket"]:
         validate(invalid, valid=False)
 
@@ -104,7 +105,8 @@ with tempfile.TemporaryDirectory(prefix="macrdp-config-smoke-") as temporary:
             assert not report["warnings"], report["warnings"]
             assert report["effective"]["capture_nv12_requested"] is bool(nv12)
             assert report["effective"]["capture_nv12"] is bool(nv12 and codec)
-    validate("CAPTURE_NV12=yes\n", valid=False)
+    assert validate("CAPTURE_NV12=yes\n")["effective"]["capture_nv12"]
+    validate("CAPTURE_NV12=invalid\n", valid=False)
     validate('CAPTURE_NV12=0\nEXTRA_FLAGS="--capture-nv12"\n', valid=False)
     mixed = validate(base + "ENABLE_H264=1\nCAPTURE_NV12=1\nAUTO_UNLOCK=1\nLOCK_ON_DISCONNECT=1\nMODIFIER_LAYOUT=swap-left-win-alt\nMAP_CTRL_TO_CMD=0\n")
     assert mixed["effective"]["capture_nv12"] is True
@@ -146,12 +148,28 @@ with tempfile.TemporaryDirectory(prefix="macrdp-config-smoke-") as temporary:
         base + 'RESOLUTION_POLICY=client\nEXTRA_FLAGS="--no-client-resolution"\n',
         base + "VD_WIDTH=1920\n",
         base.replace("3840", "0"),
-        base.replace("VIRTUAL_DISPLAY=1", "VIRTUAL_DISPLAY=yes"),
+        base.replace("VIRTUAL_DISPLAY=1", "VIRTUAL_DISPLAY=maybe"),
+        "BIND=127.0.0.1:3390\nEXTRA_FLAGS=--bind=0.0.0.0:3390\n",
+        "VIRTUAL_DISPLAY=1\nPRIMARY_MODE=sheild\n",
         base + "LIVE_RESIZE=maybe\n",
         "TLS_CERT=/not-read-by-validation\n",
         'EXTRA_FLAGS="--help"\n',
     ]:
         validate(invalid, valid=False)
+
+    # Upstream spellings, line endings and comments use the same preflight as startup.
+    assert {"CURSOR_SCALE", "MACRDP_AUDIT_JSON", "MACRDP_AUDIT_LOG_MAX_BYTES",
+            "MACRDP_AUDIT_LOG_MAX_FILES"} <= set(caps["supported_config_keys"])
+    combined = validate("\ufeffVIRTUAL_DISPLAY=yes  # comment\rPRIMARY_MODE=Shield\r\n"
+                        "LIVE_RESIZE=off\nVD_HIDPI=true\nAUDIO_REMOTE_ONLY=ON\n"
+                        "CURSOR_SCALE=1.75\nMACRDP_AUDIT_JSON=YES\n"
+                        "EXTRA_FLAGS=--username 'example # user' --cursor-scale=1.25 --fps 15 --fps 30 # note")
+    assert not combined["warnings"]
+    effective = combined["effective"]
+    assert effective["virtual_display"] and effective["primary_mode"] == "shield"
+    assert effective["cursor_scale"] == 1.75 and effective["fps"] == 30
+    assert effective["vd_hidpi"] == "1" and not effective["live_resize"]
+    assert effective["audio_remote_only"]
 
     # Neither referenced credential files nor output paths should be touched.
     validate("USE_KEYCHAIN=0\nPASSWORD_FILE=/file-that-does-not-exist/macrdp\n")

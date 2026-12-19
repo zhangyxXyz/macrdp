@@ -26,7 +26,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-**Fork v0.18.1-dev** integrates upstream through `6dea66e`.
+**Fork v0.20.0-dev** integrates upstream through `9b8dd79`.
 Keep virtual display creation behind authentication. This fork does not enable
 upstream `deferred_setup`. Configuration validation, display recovery and
 device naming have fork-specific tests and UI paths. The service
@@ -50,8 +50,7 @@ upstream `-usb` DMG instructions apply to upstream packages only.
 
 - **`/Applications/macrdp.app` is not `target/release/macrdp`.** Restarting the LaunchAgent
   re-launches the *installed* bundle; it never rebuilds. And a quiet startup proves
-  nothing, because `config.env` silently ignores unknown keys, so a stale binary just
-  drops a new setting. Rebuild, verify and watch the log using the steps in `docs/cli.md`
+  nothing, because a stale binary may ignore unknown keys in `config.env`. Rebuild, verify and watch the log using the steps in `docs/cli.md`
   ("Deploying a change to the installed bundle").
 - **Synthetic-input bugs: ask the user what they *saw*.** The log often records only a
   pass/fail outcome. Five different auto-unlock failures logged identically; "the field

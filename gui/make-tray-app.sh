@@ -57,6 +57,7 @@ cat > "$STAGE/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
     <key>CFBundleName</key><string>macrdp Controller</string>
     <key>CFBundleDisplayName</key><string>macrdp Controller</string>
     <key>CFBundleIdentifier</key><string>$CONTROLLER_ID</string>
@@ -74,6 +75,7 @@ cat > "$STAGE/Contents/Info.plist" <<PLIST
 PLIST
 
 cp "$BIN" "$STAGE/Contents/MacOS/macrdptray"
+cp -R "$GUI_DIR/Sources/macrdptray/Localizations/"*.lproj "$STAGE/Contents/Resources/"
 chmod +x "$STAGE/Contents/MacOS/macrdptray"
 
 # App icon (optional): packaging/macrdpController.png or packaging/icon.png.
@@ -82,10 +84,7 @@ for c in "$REPO_ROOT/packaging/macrdpController.png" "$REPO_ROOT/packaging/icon.
     [ -f "$c" ] && { ICON_SRC="$c"; break; }
 done
 if [ -n "$ICON_SRC" ]; then
-    "$REPO_ROOT/packaging/make-icns.sh" "$ICON_SRC" "$STAGE/Contents/Resources/AppIcon.icns"
-    /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string AppIcon' "$STAGE/Contents/Info.plist" \
-        2>/dev/null || /usr/libexec/PlistBuddy -c 'Set :CFBundleIconFile AppIcon' "$STAGE/Contents/Info.plist"
-    echo "==> app icon: $(basename "$ICON_SRC")"
+    "$REPO_ROOT/packaging/make-bundle-icon.sh" "$STAGE" "$ICON_SRC"
 fi
 
 # Ad-hoc ("-") can't use a secure timestamp; a real Developer ID must

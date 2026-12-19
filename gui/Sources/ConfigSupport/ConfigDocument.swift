@@ -5,34 +5,20 @@ public struct ConfigDocument {
     public let data: Data
     public let values: [String: String]
     private let lines: [String]
+    private let endings: [Character]
 
     public init(data: Data) throws {
         guard let text = String(data: data, encoding: .utf8) else {
             throw ConfigError.invalid("Configuration must be UTF-8.")
         }
         self.data = data
-        self.lines = text.components(separatedBy: "\n")
+        self.lines = configLines(text)
+        self.endings = text.filter { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }.map { $0 }
         var values: [String: String] = [:]
         for line in lines {
-            if let (key, value) = Self.assignment(line) { values[key] = value }
+            if let (key, raw) = configKeyValue(line) { values[key] = configTextValue(raw) }
         }
         self.values = values
-    }
-
-    private static func assignment(_ raw: String) -> (String, String)? {
-        var line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !line.isEmpty, !line.hasPrefix("#") else { return nil }
-        if line.hasPrefix("export"), line.dropFirst(6).first?.isWhitespace == true {
-            line = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
-        }
-        guard let eq = line.firstIndex(of: "=") else { return nil }
-        let key = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
-        var value = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-        if value.count >= 2, let first = value.first,
-           (first == "\"" || first == "'"), value.last == first {
-            value = String(value.dropFirst().dropLast())
-        }
-        return (key, value)
     }
 
     /// Only changed keys are normalized; comments and unrelated/unknown keys stay intact.
@@ -48,18 +34,25 @@ public struct ConfigDocument {
                 throw ConfigError.invalid("Invalid key or control character in setting: \(key)")
             }
         }
-        var written = Set<String>()
-        var result: [String] = []
-        for raw in lines {
-            if let (key, _) = Self.assignment(raw), let value = changes[key] {
-                if written.insert(key).inserted { result.append("\(key)=\(value)") }
-            } else { result.append(raw) }
+        // Replace the effective (last) assignment, removing duplicates of changed
+        // keys. Preserve unrelated lines, including their original line endings.
+        var result = ""
+        var last: [String: Int] = [:]
+        for (i, raw) in lines.enumerated() {
+            if let (key, _) = configKeyValue(raw) { last[key] = i }
         }
-        while result.last == "" { result.removeLast() }
-        for key in changes.keys.sorted() where !written.contains(key) {
-            result.append("\(key)=\(changes[key]!)")
+        for (i, raw) in lines.enumerated() {
+            if let (key, _) = configKeyValue(raw), let value = changes[key] {
+                guard last[key] == i else { continue }
+                result += "\(key)=\(value)"
+            } else { result += raw }
+            if i < endings.count { result.append(endings[i]) }
         }
-        return Data((result.joined(separator: "\n") + "\n").utf8)
+        if let end = result.last, !end.isNewline { result.append("\n") }
+        for key in changes.keys.sorted() where last[key] == nil {
+            result += "\(key)=\(changes[key]!)\n"
+        }
+        return Data(result.utf8)
     }
 }
 

@@ -54,17 +54,52 @@ impl std::fmt::Display for ScreenRecordingDenied {
 /// permission. `preflight()` alone is not enough: after the permission is
 /// removed from a running macrdp it still returns true (seen on macOS 15.7),
 /// while ScreenCaptureKit fails with "The user declined TCCs for application,
-/// window, display capture". screencapturekit gives only that text, no code.
+/// window, display capture". NoShareableContent can carry only localized text.
 #[cfg(target_os = "macos")]
-fn screen_recording_denied(error: anyhow::Error) -> anyhow::Error {
-    use core_graphics::access::ScreenCaptureAccess;
-    let granted = ScreenCaptureAccess.preflight() && !declined_tcc(&error);
-    with_start_reason(error, granted)
+pub(crate) fn screen_recording_denied(error: anyhow::Error) -> anyhow::Error {
+    if let Some(definite) = declined_tcc(&error) {
+        crate::permissions::record_capture_rejection(definite);
+    }
+    with_start_reason(error, crate::permissions::screen_allowed())
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn declined_tcc(error: &anyhow::Error) -> bool {
-    format!("{error:#}").contains("declined TCC")
+fn declined_tcc(error: &anyhow::Error) -> Option<bool> {
+    // A domain-qualified code takes precedence over localized wrapper text.
+    for cause in error.chain() {
+        let text = cause.to_string();
+        // SCStreamErrorUserDeclined, when the underlying NSError survives.
+        // Never interpret another domain's code or a generic SCK failure as a denial.
+        for prefix in [
+            "Domain=com.apple.ScreenCaptureKit.SCStreamErrorDomain Code=",
+            "Domain=SCStreamErrorDomain Code=",
+        ] {
+            if let Some((_, code)) = text.split_once(prefix) {
+                return (code.split_whitespace().next() == Some("-3801")).then_some(true);
+            }
+        }
+    }
+    error
+        .chain()
+        .any(|cause| {
+            let text = cause.to_string();
+            // macOS localizes SCK messages independently of the controller language.
+            // Match the user declining TCC in the same cause, not our outer hint
+            // about a possible permission issue or an unrelated capture failure.
+            text.contains("TCC")
+                && (text.contains("declined TCC")
+                    || text.contains("denied TCC")
+                    || text.contains("用户拒绝")
+                    || text.contains("用户已拒绝")
+                    || text.contains("使用者拒絕")
+                    || text.contains("使用者已拒絕")
+                    || text.contains("用戶拒絕")
+                    || text.contains("用戶已拒絕")
+                    || text.contains("TCCを拒否")
+                    || text.contains("TCCが拒否")
+                    || text.contains("ユーザによって拒否"))
+        })
+        .then_some(false)
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -432,6 +467,8 @@ impl SharedDesktopSize {
 pub struct SessionTracker {
     /// Incremented on every capture entry, including reconnects entirely between watcher polls.
     pub connection_epoch: Arc<AtomicU64>,
+    /// Read leases span overlay work, including pending disconnect locks.
+    pub overlay_work: Arc<tokio::sync::RwLock<()>>,
     pub count: Arc<AtomicUsize>,
     /// Notified whenever `count` changes. `tokio::sync::Notify` is
     /// edge-triggered; we wake one waiter per state transition, which
@@ -478,7 +515,7 @@ impl SessionTracker {
 
     fn take_hold(&self) -> bool {
         self.holds
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |h| h.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |h| h.checked_sub(1))
             .is_ok()
     }
 
@@ -757,6 +794,7 @@ fn mirror_display_index(display_ids: &[u32], main_id: u32) -> Option<usize> {
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureStop {
+    PermissionDenied,
     MissingSource,
     Other,
 }
@@ -768,6 +806,7 @@ const CAPTURE_RECOVERY_WINDOW: Duration = Duration::from_secs(3);
 #[derive(Debug, PartialEq, Eq)]
 enum CaptureRecovery<T> {
     Restored(T),
+    PermissionDenied,
     LockedDisplaySleep,
     TimedOut,
 }
@@ -785,6 +824,9 @@ where
 {
     tokio::time::timeout(CAPTURE_RECOVERY_WINDOW, async {
         loop {
+            if stop == CaptureStop::PermissionDenied {
+                return CaptureRecovery::PermissionDenied;
+            }
             if stop == CaptureStop::MissingSource && locked_and_asleep() {
                 return CaptureRecovery::LockedDisplaySleep;
             }
@@ -836,19 +878,34 @@ impl std::error::Error for DisplayMissing {}
 
 /// Look up the primary display's pixel dimensions via ScreenCaptureKit.
 ///
-/// Returns `None` on non-macOS targets so the caller can fall back to a stub
-/// default. On macOS, failures surface as `Err` because they almost always
-/// mean Screen Recording permission is missing — that's a setup problem the
-/// user needs to see, not silently paper over.
+/// Without Screen Recording, use the main display's logical bounds. Querying
+/// SCK here could trigger another prompt and make launchd restart the server
+/// on denial, before the controller could even finish guiding the user.
 pub async fn primary_display_size() -> Result<Option<(u16, u16)>> {
     #[cfg(target_os = "macos")]
     {
         use anyhow::{anyhow, Context};
         use screencapturekit::async_api::AsyncSCShareableContent;
 
-        let content = AsyncSCShareableContent::get().await.map_err(|e| {
-            anyhow!("AsyncSCShareableContent::get failed (Screen Recording permission?): {e:?}")
-        })?;
+        let fallback = || {
+            let size = core_graphics::display::CGDisplay::main().bounds().size;
+            (size.width > 0.0 && size.height > 0.0)
+                .then_some((size.width as u16, size.height as u16))
+        };
+        if !crate::permissions::screen_allowed() {
+            return Ok(fallback());
+        }
+        let content = match AsyncSCShareableContent::get().await {
+            Ok(content) => content,
+            Err(e) => {
+                let error =
+                    screen_recording_denied(anyhow!("AsyncSCShareableContent::get failed: {e:?}"));
+                if error.is::<ScreenRecordingDenied>() {
+                    return Ok(fallback());
+                }
+                return Err(error);
+            }
+        };
         let displays = content.displays();
         let ids: Vec<u32> = displays.iter().map(|d| d.display_id()).collect();
         let main_id = core_graphics::display::CGDisplay::main().id;
@@ -1251,6 +1308,11 @@ impl RdpServerDisplay for CaptureDisplay {
         // display for loginwindow before password input, but still starts no
         // screen capture/input-size commit until preparation succeeds.
         let result = async {
+            // Before waking or acquiring the virtual display, reject missing
+            // Screen Recording access and gate any one-shot recovery trial.
+            #[cfg(target_os = "macos")]
+            let trial = crate::permissions::Trial::begin()
+                .map_err(|_| anyhow::anyhow!(ScreenRecordingDenied))?;
             // An Esc-sleep reconnect must wake the display before waiting on
             // topology, virtual display acquisition, or the unlock surface.
             let wake = crate::session_lock::wake_for_capture(self.display_wake_timeout, self.virtual_display.is_some()).await;
@@ -1298,7 +1360,12 @@ impl RdpServerDisplay for CaptureDisplay {
             if unlocked && lease.is_none() {
                 crate::session_lock::wait_for_display(self.display_id).await?;
             }
-            let inner = self.build_updates(width, height).await?;
+            let inner = self.build_updates(
+                width,
+                height,
+                #[cfg(target_os = "macos")]
+                trial,
+            ).await?;
             if let Some(vd) = &self.virtual_display {
                 vd.lock().unwrap().mark_ready();
             }
@@ -1835,6 +1902,7 @@ impl CaptureDisplay {
     #[cfg(target_os = "macos")]
     async fn build_multi_updates(
         &mut self,
+        trial: &mut Option<crate::permissions::Trial>,
     ) -> Result<Option<Box<dyn RdpServerDisplayUpdates + Send>>> {
         let layout = self
             .session_layout
@@ -1870,7 +1938,7 @@ impl CaptureDisplay {
             .active_monitors
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some((layout.clone(), ids.clone()));
-        let updates = crate::capture_multi::MultiCaptureUpdates::start(
+        let mut updates = crate::capture_multi::MultiCaptureUpdates::start(
             &layout,
             &ids,
             self.fps,
@@ -1891,6 +1959,7 @@ impl CaptureDisplay {
         )
         .await
         .map_err(screen_recording_denied)?;
+        updates.trial = trial.take();
         Ok(Some(Box::new(updates)))
     }
 
@@ -1898,6 +1967,7 @@ impl CaptureDisplay {
         &mut self,
         width: u16,
         height: u16,
+        #[cfg(target_os = "macos")] mut trial: Option<crate::permissions::Trial>,
     ) -> Result<Box<dyn RdpServerDisplayUpdates + Send>> {
         // --multi-monitor with an adopted layout: one stream per monitor,
         // composited (src/capture_multi.rs).
@@ -1906,15 +1976,15 @@ impl CaptureDisplay {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         #[cfg(target_os = "macos")]
-        if let Some(inner) = self.build_multi_updates().await? {
+        if let Some(inner) = self.build_multi_updates(&mut trial).await? {
             return Ok(match self.session_tracker.clone() {
                 Some(tracker) => Box::new(CountedUpdates::new(inner, tracker)),
                 None => inner,
             });
         }
         #[cfg(target_os = "macos")]
-        let inner: Box<dyn RdpServerDisplayUpdates + Send> = Box::new(
-            macos::ScreenCaptureUpdates::start(
+        let inner: Box<dyn RdpServerDisplayUpdates + Send> = {
+            let mut updates = macos::ScreenCaptureUpdates::start(
                 width,
                 height,
                 self.fps,
@@ -1935,8 +2005,10 @@ impl CaptureDisplay {
                 self.live_pointer_scale(),
             )
             .await
-            .map_err(screen_recording_denied)?,
-        );
+            .map_err(screen_recording_denied)?;
+            updates.trial = trial;
+            Box::new(updates)
+        };
         #[cfg(not(target_os = "macos"))]
         let inner: Box<dyn RdpServerDisplayUpdates + Send> =
             Box::new(stub::StubUpdates::new(width, height)?);
@@ -2248,12 +2320,14 @@ pub(crate) mod macos {
                 config,
                 ErrorHandler::new(move |error| {
                     tracing::warn!(%error, "SCK stopped the capture");
-                    let reason =
-                        if error.stream_error_code() == Some(SCStreamErrorCode::NoCaptureSource) {
-                            CaptureStop::MissingSource
-                        } else {
-                            CaptureStop::Other
-                        };
+                    let reason = match error.stream_error_code() {
+                        Some(SCStreamErrorCode::NoCaptureSource) => CaptureStop::MissingSource,
+                        Some(SCStreamErrorCode::UserDeclined) => {
+                            crate::permissions::record_capture_rejection(true);
+                            CaptureStop::PermissionDenied
+                        }
+                        _ => CaptureStop::Other,
+                    };
                     on_stop.queue.lock().unwrap().stopped.get_or_insert(reason);
                     on_stop.ready.notify_one();
                 }),
@@ -2489,6 +2563,7 @@ pub(crate) mod macos {
     }
 
     pub struct ScreenCaptureUpdates {
+        pub(super) trial: Option<crate::permissions::Trial>,
         stream: DisplayStream,
         /// What `stream` captures, kept to reopen it after SCK stops it.
         display_id: u32,
@@ -2575,6 +2650,9 @@ pub(crate) mod macos {
         /// ship as legacy bitmaps (before EGFX is ready, or a client without
         /// AVC) are converted back to BGRA on the CPU.
         nv12: bool,
+        /// Do not repeatedly start replacement streams if SCK is unavailable
+        /// or the connection cancels the update future before the first frame.
+        last_bgra_attempt: Option<Instant>,
         /// BGRA converted from an NV12 frame for the legacy bitmap path.
         /// Reused across frames; stays empty unless that path runs.
         nv12_bgra: Vec<u8>,
@@ -2959,7 +3037,9 @@ pub(crate) mod macos {
                 );
             }
 
-            let nv12 = gfx.is_some() && capture_nv12;
+            // A connection whose client already declined EGFX (a resize
+            // rebuilds this) gets every frame as a bitmap: see `leave_nv12`.
+            let nv12 = capture_nv12 && gfx.as_ref().is_some_and(|g| !g.egfx_declined());
             if nv12 {
                 tracing::info!(
                     "capture: ScreenCaptureKit delivers full-range BT.709 NV12 to the \
@@ -3064,6 +3144,7 @@ pub(crate) mod macos {
             }
 
             Ok(Self {
+                trial: None,
                 stream,
                 display_id: display.display_id(),
                 virtual_display,
@@ -3086,6 +3167,7 @@ pub(crate) mod macos {
                 egfx_pending_frame: false,
                 started_at: Instant::now(),
                 nv12,
+                last_bgra_attempt: None,
                 nv12_bgra: Vec::new(),
                 display_suppressed,
                 was_suppressed: false,
@@ -3104,13 +3186,93 @@ pub(crate) mod macos {
             })
         }
 
+        /// The iOS Windows App can decline AVC420 after capture has started.
+        /// Keep sending converted bitmaps until a full-colour stream on the
+        /// same owned display has delivered a real frame. A cancelled update
+        /// must not leave the old stream's NV12 buffers interpreted as BGRA.
+        async fn leave_nv12(&mut self) -> Result<()> {
+            if !self.nv12
+                || self.trial.is_some()
+                || !self.gfx.as_ref().is_some_and(|g| g.egfx_declined())
+                || self.stream.stop_reason().is_some()
+                || self
+                    .last_bgra_attempt
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            {
+                return Ok(());
+            }
+            self.last_bgra_attempt = Some(Instant::now());
+            let config = bitmap_config(&self.stream_config);
+            match tokio::time::timeout(
+                CAPTURE_RECOVERY_WINDOW,
+                Self::try_reopen_stream(
+                    self.display_id,
+                    self.virtual_display.as_ref(),
+                    config.clone(),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(Some((id, stream, first)))) => {
+                    self.stream_config = config;
+                    self.nv12 = false;
+                    self.nv12_bgra = Vec::new();
+                    self.replace_stream(id, stream);
+                    self.requeue_seed(first);
+                    tracing::info!(
+                        display_id = id,
+                        "capture: client declined H.264, capturing full-colour BGRA bitmaps"
+                    );
+                }
+                Ok(Err(CaptureStop::PermissionDenied)) => {
+                    return Err(anyhow!(ScreenRecordingDenied))
+                }
+                _ => tracing::debug!("capture: can't switch to BGRA yet"),
+            }
+            Ok(())
+        }
+
+        fn requeue_seed(&self, first: CMSampleBuffer) {
+            let mut queue = self.stream.samples.queue.lock().unwrap();
+            queue.samples.truncate(SAMPLE_BUFFER - 1);
+            queue.samples.push_front(first);
+        }
+
+        fn replace_stream(&mut self, id: u32, stream: DisplayStream) {
+            if id != self.display_id {
+                tracing::warn!(
+                    old = self.display_id,
+                    new = id,
+                    "virtual display came back under a new id"
+                );
+                self.display_id = id;
+            }
+            self.stream = stream;
+            self.first_frame_logged = false;
+            self.seeded = false;
+            self.last_frame = None;
+            self.held_frame = false;
+            self.egfx_pending_frame = false;
+            self.flush_remaining = 0;
+        }
+
         async fn try_reopen_stream(
             display_id: u32,
             virtual_display: Option<&crate::display_session::SharedDisplay>,
             config: SCStreamConfiguration,
         ) -> Result<Option<(u32, DisplayStream, CMSampleBuffer)>, CaptureStop> {
-            let Ok(content) = AsyncSCShareableContent::get().await else {
-                return Ok(None);
+            if !crate::permissions::screen_allowed() {
+                return Err(CaptureStop::PermissionDenied);
+            }
+            let content = match AsyncSCShareableContent::get().await {
+                Ok(content) => content,
+                Err(e) => {
+                    let error = screen_recording_denied(anyhow!("reopening capture: {e:?}"));
+                    if error.is::<ScreenRecordingDenied>() {
+                        return Err(CaptureStop::PermissionDenied);
+                    }
+                    return Ok(None);
+                }
             };
             let displays = content.displays();
             let id = if let Some(shared) = virtual_display {
@@ -3134,7 +3296,11 @@ pub(crate) mod macos {
                     .await
                 {
                     Ok(Ok(stream)) => stream,
-                    Ok(Err(error)) => {
+                    Ok(Err(e)) => {
+                        let error = screen_recording_denied(anyhow!("reopening capture: {e:?}"));
+                        if error.is::<ScreenRecordingDenied>() {
+                            return Err(CaptureStop::PermissionDenied);
+                        }
                         tracing::debug!(?error, "reopening the SCK capture failed");
                         return Ok(None);
                     }
@@ -3148,7 +3314,7 @@ pub(crate) mod macos {
             Ok(Some((id, stream, first)))
         }
 
-        async fn reopen_stream(&mut self, stop: CaptureStop) -> Option<CMSampleBuffer> {
+        async fn reopen_stream(&mut self, stop: CaptureStop) -> Result<Option<CMSampleBuffer>> {
             let started = Instant::now();
             let display_id = self.display_id;
             let result = recover_capture(
@@ -3167,23 +3333,10 @@ pub(crate) mod macos {
             )
             .await;
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            match result {
+            Ok(match result {
+                CaptureRecovery::PermissionDenied => return Err(anyhow!(ScreenRecordingDenied)),
                 CaptureRecovery::Restored((id, stream, first_frame)) => {
-                    if id != self.display_id {
-                        tracing::warn!(
-                            old = self.display_id,
-                            new = id,
-                            "virtual display came back under a new id"
-                        );
-                        self.display_id = id;
-                    }
-                    self.stream = stream;
-                    self.first_frame_logged = false;
-                    self.seeded = false;
-                    self.last_frame = None;
-                    self.held_frame = false;
-                    self.egfx_pending_frame = false;
-                    self.flush_remaining = 0;
+                    self.replace_stream(id, stream);
                     tracing::info!(display_id = id, elapsed_ms, "SCK capture reopened");
                     Some(first_frame)
                 }
@@ -3204,8 +3357,45 @@ pub(crate) mod macos {
                     );
                     None
                 }
-            }
+            })
         }
+    }
+
+    /// Cloning a configuration only retains its Objective-C object. Make a
+    /// separate configuration to avoid mutating the running NV12 capture.
+    fn bitmap_config(source: &SCStreamConfiguration) -> SCStreamConfiguration {
+        SCStreamConfiguration::new()
+            .with_width(source.width())
+            .with_height(source.height())
+            .with_pixel_format(SckPixelFormat::BGRA)
+            .with_minimum_frame_interval(&source.minimum_frame_interval())
+            .with_shows_cursor(source.shows_cursor())
+            .with_scales_to_fit(source.scales_to_fit())
+            .with_preserves_aspect_ratio(source.preserves_aspect_ratio())
+            .with_queue_depth(SCK_QUEUE_DEPTH)
+    }
+
+    #[test]
+    fn switching_to_bitmaps_keeps_the_running_capture_in_nv12() {
+        let source = SCStreamConfiguration::new()
+            .with_width(952)
+            .with_height(510)
+            .with_pixel_format(SckPixelFormat::YCbCr_420f)
+            .with_minimum_frame_interval(&CMTime::new(1, 60))
+            .with_shows_cursor(false)
+            .with_scales_to_fit(true)
+            .with_preserves_aspect_ratio(true)
+            .with_queue_depth(SCK_QUEUE_DEPTH_NV12);
+        let config = bitmap_config(&source);
+        assert_eq!(source.pixel_format(), SckPixelFormat::YCbCr_420f);
+        assert_eq!(source.queue_depth(), SCK_QUEUE_DEPTH_NV12);
+        assert_eq!(config.pixel_format(), SckPixelFormat::BGRA);
+        assert_eq!(config.queue_depth(), SCK_QUEUE_DEPTH);
+        assert_eq!((config.width(), config.height()), (952, 510));
+        assert_eq!(config.minimum_frame_interval().timescale, 60);
+        assert!(!config.shows_cursor());
+        assert!(config.scales_to_fit());
+        assert!(config.preserves_aspect_ratio());
     }
 
     /// Set `SCStreamConfiguration.colorMatrix` to BT.709.
@@ -3574,6 +3764,7 @@ pub(crate) mod macos {
                 }
 
                 self.promote_frame_to_egfx();
+                self.leave_nv12().await?;
 
                 if let Some(update) = self.pending.pop_front() {
                     return Ok(Some(update));
@@ -3620,14 +3811,12 @@ pub(crate) mod macos {
                                 // Still handle an explicit native stop while
                                 // output is suppressed.
                                 if let Some(stop) = self.stream.stop_reason() {
-                                    let Some(first_frame) = self.reopen_stream(stop).await else {
+                                    let Some(first_frame) = self.reopen_stream(stop).await? else {
                                         return Ok(None);
                                     };
                                     // Preserve the seed for a static desktop
                                     // after waking or restoring the window.
-                                    let mut queue = self.stream.samples.queue.lock().unwrap();
-                                    queue.samples.truncate(SAMPLE_BUFFER - 1);
-                                    queue.samples.push_front(first_frame);
+                                    self.requeue_seed(first_frame);
                                 }
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                                 continue;
@@ -3704,7 +3893,7 @@ pub(crate) mod macos {
                 };
                 let (sample, lost) = match sample {
                     Ok(sample) => sample,
-                    Err(stop) => match self.reopen_stream(stop).await {
+                    Err(stop) => match self.reopen_stream(stop).await? {
                         Some(sample) => (sample, LostDamage::Full),
                         // The server ends the session on EOF, dropping the
                         // capture lease and running normal display cleanup.
@@ -3726,6 +3915,12 @@ pub(crate) mod macos {
                 let pb_height =
                     u16::try_from(pixel_buffer.height()).context("pixel buffer height > u16")?;
 
+                // Only a fresh, non-idle video sample can complete the trial.
+                if pb_width > 0 && pb_height > 0 {
+                    if let Some(trial) = self.trial.take() {
+                        trial.first_picture();
+                    }
+                }
                 // Log the dimensions SCK actually delivers, once per session.
                 // `pb_width`/`pb_height` are the real captured buffer size — at
                 // backing (Retina) pixels with `--hidpi`, at logical points
@@ -4070,6 +4265,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn capture_permission_denial_stops_recovery_without_prompting_again() {
+        let mut attempts = 0;
+        let result = recover_capture(
+            CaptureStop::Other,
+            || false,
+            || {
+                attempts += 1;
+                std::future::ready(Err::<Option<()>, _>(CaptureStop::PermissionDenied))
+            },
+        )
+        .await;
+        assert_eq!(result, CaptureRecovery::PermissionDenied);
+        assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn awake_lock_screen_can_recover_even_if_sck_lost_its_source() {
         let mut attempts = 0;
         let result = recover_capture(
@@ -4139,16 +4350,45 @@ mod tests {
     }
 
     #[test]
-    fn a_declined_tcc_error_is_a_missing_permission() {
-        let sck = anyhow::anyhow!(
-            "AsyncSCShareableContent::get failed (likely Screen Recording permission denied): \
-             NoShareableContent(\"Content unavailable: The user declined TCCs for application, \
-             window, display capture\")"
-        );
-        assert!(declined_tcc(&sck));
-        assert!(!declined_tcc(&anyhow::anyhow!(
-            "SCStream::start_capture failed"
-        )));
+    fn localized_sck_denials_are_missing_permissions() {
+        for message in [
+            "The user declined TCCs for application, window, display capture",
+            "用户拒绝了应用程序、窗口、显示器捕捉的TCC",
+            "使用者已拒絕應用程式、視窗、顯示器擷取的 TCC",
+            "用戶拒絕了擷取視窗的TCC",
+            "ユーザがアプリケーション、ウインドウ、ディスプレイのキャプチャのTCCを拒否しました",
+            "Error Domain=com.apple.ScreenCaptureKit.SCStreamErrorDomain Code=-3801 \"…\"",
+        ] {
+            let err = anyhow::anyhow!("NoShareableContent(\"Content unavailable: {message}\")")
+                .context("AsyncSCShareableContent::get failed");
+            assert_eq!(
+                declined_tcc(&err),
+                Some(message.contains("Code=-3801")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_sck_errors_do_not_disable_capture_until_restart() {
+        for message in [
+            "SCStream::start_capture failed",
+            "TCC service unavailable",
+            "用户拒绝了网络连接",
+            "使用者拒絕分享檔案",
+            "ユーザが接続を拒否しました",
+            "Error Domain=OtherDomain Code=-3801",
+            "Error Domain=OtherSCStreamErrorDomain Code=-3801",
+            "Error Domain=SCStreamErrorDomain Code=-3802",
+            "Error Domain=SCStreamErrorDomain Code=-38010",
+        ] {
+            let err = anyhow::anyhow!("{message}").context(
+                "AsyncSCShareableContent::get failed (likely Screen Recording permission denied)",
+            );
+            assert!(declined_tcc(&err).is_none(), "{message}");
+        }
+        let err = anyhow::anyhow!("TCC service unavailable").context("用户拒绝了网络连接");
+        assert!(declined_tcc(&err).is_none());
     }
 
     #[test]

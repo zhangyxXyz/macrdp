@@ -60,6 +60,8 @@ class PackagingTargetTests(unittest.TestCase):
                        'packaging/make-camera-extension.sh', 'packaging/camera-Info.plist',
                        'packaging/camera-extension.entitlements', 'packaging/macrdp-controller.entitlements']:
             shutil.copy2(ROOT/script, self.root/script)
+        for path in ['packaging/localizations', 'gui/Sources/macrdptray/Localizations']:
+            shutil.copytree(ROOT/path, self.root/path)
         (self.root/'Cargo.toml').write_text('version = "0.10.6"\n')
         for name in ['Info.plist', 'ifd-Info.plist']:
             shutil.copy2(ROOT/'packaging'/name, self.root/'packaging'/name)
@@ -111,6 +113,11 @@ class PackagingTargetTests(unittest.TestCase):
         server = self.root/'target/macrdp.app'
         controller = self.root/'target/macrdpController.app'
         camera, = (controller/'Contents/Library/SystemExtensions').glob('*.systemextension')
+        for bundle, table in [(server, 'Localizable.strings'), (controller, 'Localizable.strings'),
+                              (camera, 'InfoPlist.strings')]:
+            for language in ['en', 'ja', 'zh-Hans', 'zh-Hant']:
+                resource = bundle/'Contents/Resources'/f'{language}.lproj'/table
+                self.assertTrue(resource.is_file(), resource)
         for bundle in [server, controller, server/'Contents/Resources/ifd-macrdp.bundle', camera]:
             with self.subTest(bundle=bundle):
                 info = plistlib.loads((bundle/'Contents/Info.plist').read_bytes())

@@ -84,6 +84,7 @@ info['MacrdpSourceCommit'] = sys.argv[2]
 info['MacrdpReleaseVersion'] = sys.argv[3]
 path.write_bytes(plistlib.dumps(info))
 PY
+cp -R "$PKG_DIR/localizations/server/"*.lproj "$STAGE/Contents/Resources/"
 cp "$BIN" "$STAGE/Contents/MacOS/macrdp"
 chmod +x "$STAGE/Contents/MacOS/macrdp"
 # No wrapper script: the LaunchAgent runs this signed binary directly with
@@ -97,10 +98,7 @@ chmod +x "$STAGE/Contents/MacOS/macrdp"
 ICON_SRC=""
 for c in "$PKG_DIR/macrdp.png" "$PKG_DIR/icon.png"; do [ -f "$c" ] && { ICON_SRC="$c"; break; }; done
 if [ -n "$ICON_SRC" ]; then
-    "$PKG_DIR/make-icns.sh" "$ICON_SRC" "$STAGE/Contents/Resources/AppIcon.icns"
-    /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string AppIcon' "$STAGE/Contents/Info.plist" \
-        2>/dev/null || /usr/libexec/PlistBuddy -c 'Set :CFBundleIconFile AppIcon' "$STAGE/Contents/Info.plist"
-    echo "==> app icon: $(basename "$ICON_SRC")"
+    "$PKG_DIR/make-bundle-icon.sh" "$STAGE" "$ICON_SRC"
 fi
 
 # Signing timestamp flag: ad-hoc ("-") can't use a secure timestamp, and the

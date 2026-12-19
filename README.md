@@ -22,8 +22,8 @@ remote camera and microphone. Enable device redirection in your client too.
 
 <a name="modifier-positions-and-ctrl-shortcut-compatibility"></a>
 
-**Controls.** The menu-bar controller validates settings and shows the
-active session. Configure Windows/Alt key positions and Ctrl editing
+**Controls.** The menu-bar controller supports English, Simplified and
+Traditional Chinese, and Japanese. It validates settings and shows the active session. Configure Windows/Alt key positions and Ctrl editing
 shortcuts independently.
 
 <a name="locked-connections-and-disconnect-locking"></a>
@@ -37,8 +37,8 @@ that also unlocks the local desktop.
 1. On Apple Silicon with macOS 14 or later, download the ZIP from this fork's
    [releases](https://github.com/zhangyxXyz/macrdp/releases). Move both signed,
    notarized apps, `macrdp.app` and `macrdpController.app`, to `/Applications`.
-2. Open **macrdpController** and choose **Start**. Grant **macrdp** Screen
-   Recording and Accessibility in System Settings, then restart the server.
+2. Open **macrdpController** and follow the setup guide to start the server
+   and grant **macrdp** Screen Recording and Accessibility.
 3. Under **Connection**, enable **Allow connections from the network** and
    select **Apply & restart**. Connect to `<Mac address>:3390` with your Mac
    account's short name and password.

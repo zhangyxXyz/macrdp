@@ -18,11 +18,12 @@ mod private_api;
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    arrange_displays, arrange_displays_for_session, is_hidpi_virtual_display, online_display_ids,
-    right_edge_excluding, run_arrange_helper, run_select_mode_helper,
-    screen_authentication_is_required, screen_is_locked, shield_keeps_physical_main,
-    take_detach_reenable_failed, CapturedPrimary, DetachedPrimary, PrimaryOverride,
-    ShieldedPrimary, VirtualDisplay, ARRANGE_ARG, FOR_SESSION_ARG, SELECT_MODE_ARG,
+    activate_without_windows, arrange_displays, arrange_displays_for_session,
+    is_hidpi_virtual_display, online_display_ids, right_edge_excluding, run_arrange_helper,
+    run_select_mode_helper, screen_authentication_is_required, screen_is_locked,
+    shield_keeps_physical_main, take_detach_reenable_failed, CapturedPrimary, DetachedPrimary,
+    PrimaryOverride, ShieldedPrimary, VirtualDisplay, ARRANGE_ARG, FOR_SESSION_ARG,
+    SELECT_MODE_ARG,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -605,6 +606,11 @@ mod macos {
         }
     }
 
+    /// Bound layout changes on the serving thread. Mode selection keeps
+    /// its shorter deadline since each monitor may need a separate attempt.
+    #[cfg(not(test))]
+    const DISPLAY_HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
     /// Select a mode from the display's own list, in a short-lived helper
     /// process. `Ok(false)` when the display doesn't list it.
     ///
@@ -625,39 +631,12 @@ mod macos {
             "--ignored",
         ])
         .env(TEST_SELECT_MODE_ENV, &spec);
-        cmd.stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let child = cmd.spawn().context("starting the display-mode helper")?;
-        let status = wait_for_helper(child, Duration::from_secs(3))?;
-        match status.code() {
+        let out = crate::command::run_with_timeout(cmd, Duration::from_secs(3))
+            .map_err(|e| anyhow!("display-mode helper: {e}"))?;
+        match out.status.code() {
             Some(HELPER_SELECTED) => Ok(true),
             Some(HELPER_NOT_LISTED) => Ok(false),
-            _ => Err(anyhow!("display-mode helper failed ({status})")),
-        }
-    }
-
-    pub(super) fn wait_for_helper(
-        mut child: std::process::Child,
-        timeout: Duration,
-    ) -> Result<std::process::ExitStatus> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return Ok(status),
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(anyhow!("display-mode helper timed out"));
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(e).context("waiting for display-mode helper");
-                }
-            }
+            _ => Err(anyhow!("display-mode helper failed ({})", out.status)),
         }
     }
 
@@ -681,6 +660,12 @@ mod macos {
     /// The screen-saver flag alone cannot confirm a password-required lock.
     pub fn screen_authentication_is_required() -> Option<bool> {
         private_api::screen_authentication_is_required()
+    }
+
+    /// Bring `pid` to the front without making it open a window (a
+    /// windowless Finder). See `private_api::activate_without_windows`.
+    pub fn activate_without_windows(pid: libc::pid_t) -> bool {
+        private_api::activate_without_windows(pid)
     }
 
     /// Every online display's id (an empty list if the query fails).
@@ -786,9 +771,8 @@ mod macos {
             if for_session {
                 cmd.arg(FOR_SESSION_ARG);
             }
-            let out = cmd
-                .output()
-                .context("starting the display-arrange helper")?;
+            let out = crate::command::run_with_timeout(cmd, DISPLAY_HELPER_TIMEOUT)
+                .map_err(|e| anyhow!("display-arrange helper: {e}"))?;
             if out.status.success() {
                 Ok(())
             } else {
@@ -881,6 +865,9 @@ mod macos {
         /// actually chose the scaled mode is recorded in `HIDPI_DISPLAY_ID`,
         /// which the capture path reads.
         hidpi: bool,
+        /// Keep a deliberate 1:1 fallback across display ID changes when
+        /// CoreGraphics has no backing pixel measurement yet.
+        one_to_one_by_choice: bool,
         /// Session pixels per UI point: 2 for a Retina client (the UI is laid
         /// out at half the session size), 1 for a 1x client (UI at the
         /// session size, captured down from the 2x backing). Always 1
@@ -973,6 +960,38 @@ mod macos {
             return Some(Landed::HalfVariant);
         }
         None
+    }
+
+    /// After a HiDPI request for `mode` points landed on the 1:1 duplicate
+    /// (`bounds` = twice the points, at one pixel per point), the HiDPI
+    /// request whose 1:1 duplicate is the session size itself: half the
+    /// points, rounded up.
+    ///
+    /// A small client (an iPhone asks for 952x509 at 1x) lands there because
+    /// macOS won't scale such a small framebuffer. The duplicate it picks has
+    /// twice the session's points, shrunk by half for the client, which blurs
+    /// text; the 2x mode of those doubled points (tried first) still shrank
+    /// 4x and drew the desktop at half size. Half the points lands on a 1:1
+    /// mode at the session size, captured with no scaling: one desktop pixel
+    /// per client pixel, at the 1x size the client asked for.
+    pub(super) fn session_size_one_to_one_mode(
+        hidpi: bool,
+        mode: (u32, u32),
+        bounds: (u32, u32),
+    ) -> Option<(u32, u32)> {
+        let doubled = (mode.0.checked_mul(2)?, mode.1.checked_mul(2)?);
+        let half = (mode.0.div_ceil(2), mode.1.div_ceil(2));
+        (hidpi && bounds == doubled && half.0 > 0 && half.1 > 0).then_some(half)
+    }
+
+    /// A virtual display may not have a readable mode. If macOS chose
+    /// the 1:1 duplicate, do not infer 2x merely from matching point bounds.
+    pub(super) fn has_scaled_backing(
+        points: u32,
+        pixels: Option<u32>,
+        one_to_one_by_choice: bool,
+    ) -> bool {
+        pixels.map_or(!one_to_one_by_choice, |px| px == 2 * points)
     }
 
     impl VirtualDisplay {
@@ -1116,10 +1135,12 @@ mod macos {
                 origin_pts: (bounds.origin.x, bounds.origin.y),
                 size_pts: (bounds.size.width, bounds.size.height),
                 hidpi,
+                one_to_one_by_choice: false,
                 ui_scale,
                 mode_px: (width, height),
             };
-            vd.record_scale(mode_w);
+            let (mode_w, quiet) = vd.fit_small_one_to_one(mode_w, mode_h);
+            vd.record_scale(mode_w, quiet);
             Ok(vd)
         }
 
@@ -1137,6 +1158,52 @@ mod macos {
             )
         }
 
+        /// If macOS just put a HiDPI request for `mode_w x mode_h` points on
+        /// the 1:1 duplicate, ask for half the points so the duplicate macOS
+        /// picks is the session size (see [`session_size_one_to_one_mode`]).
+        /// Returns the point width to hand `record_scale`, and whether the
+        /// display is now deliberately 1:1. When that doesn't land, the
+        /// original request is re-applied, which lands on the doubled 1:1
+        /// duplicate as before.
+        fn fit_small_one_to_one(&mut self, mode_w: u32, mode_h: u32) -> (u32, bool) {
+            let bounds = (self.size_pts.0 as u32, self.size_pts.1 as u32);
+            let Some((half_w, half_h)) =
+                session_size_one_to_one_mode(self.hidpi, (mode_w, mode_h), bounds)
+            else {
+                return (mode_w, false);
+            };
+            match self.apply_and_wait(half_w, half_h) {
+                Ok(Landed::OneToOne) => {
+                    tracing::info!(
+                        requested_points = ?(mode_w, mode_h),
+                        points = ?self.size_pts,
+                        "--virtual-display-hidpi: macOS wouldn't scale this small size; running \
+                         the display 1:1 at the session size instead, so it's captured without \
+                         scaling"
+                    );
+                    return (self.size_pts.0 as u32, true);
+                }
+                Ok(landed) => tracing::info!(
+                    points = ?(half_w, half_h),
+                    ?landed,
+                    "virtual display: the session-size 1:1 mode didn't take"
+                ),
+                Err(e) => tracing::info!(
+                    points = ?(half_w, half_h),
+                    error = %format!("{e:#}"),
+                    "virtual display: the session-size 1:1 mode didn't take"
+                ),
+            }
+            if let Err(e) = self.apply_and_wait(mode_w, mode_h) {
+                tracing::warn!(
+                    points = ?(mode_w, mode_h),
+                    error = %format!("{e:#}"),
+                    "virtual display: re-applying the mode after the 1:1 attempt failed"
+                );
+            }
+            (mode_w, false)
+        }
+
         /// Pixel width of the display's current mode, from
         /// `CGDisplayCopyDisplayMode`. `CGDisplayBounds` only gives points,
         /// which read the same for the 1:1 and 2x modes of one point size.
@@ -1152,17 +1219,20 @@ mod macos {
         /// still choose the 1:1 duplicate (twice the point size) when the
         /// panel density is out of range; the capture path has to know, so
         /// the shared registry follows what was chosen, not what was asked.
-        fn record_scale(&mut self, mode_w: u32) {
+        /// `one_to_one_by_choice`: the display was put on 1:1 deliberately
+        /// (`fit_small_one_to_one`), so the fallback warning doesn't apply.
+        fn record_scale(&mut self, mode_w: u32, one_to_one_by_choice: bool) {
             let points_w = self.size_pts.0 as u32;
             let scaled = self.hidpi
                 && points_w == mode_w
-                && self.pixel_width().is_none_or(|px| px == 2 * points_w);
+                && has_scaled_backing(points_w, self.pixel_width(), one_to_one_by_choice);
+            self.one_to_one_by_choice = one_to_one_by_choice && !scaled;
             if scaled {
                 HIDPI_DISPLAY_ID.store(self.display_id, std::sync::atomic::Ordering::Relaxed);
                 return;
             }
             forget_scale(self.display_id);
-            if self.hidpi {
+            if self.hidpi && !one_to_one_by_choice {
                 tracing::warn!(
                     requested_points = ?(mode_w, self.size_pts.1),
                     bounds = ?self.size_pts,
@@ -1211,7 +1281,10 @@ mod macos {
                 self.origin_pts = (bounds.origin.x, bounds.origin.y);
                 self.size_pts = (bounds.size.width, bounds.size.height);
                 self.mode_px = (0, 0);
-                self.record_scale(mode_points(self.requested_px.0, self.ui_scale));
+                self.record_scale(
+                    mode_points(self.requested_px.0, self.ui_scale),
+                    self.one_to_one_by_choice,
+                );
             }
             Some(id)
         }
@@ -1277,7 +1350,7 @@ mod macos {
             // If CG reused the same numeric ID, dropping the replaced object
             // cleared the prior scale registration. Republish the new reading.
             super::record_id_change(before, self.display_id);
-            self.record_scale(mode_points(width, self.ui_scale));
+            self.record_scale(mode_points(width, self.ui_scale), self.one_to_one_by_choice);
             // WindowServer may have restored a different preferred mode; let
             // the next synchronization apply the newly negotiated pixel size.
             self.mode_px = (0, 0);
@@ -1341,14 +1414,15 @@ mod macos {
                 // A failed request can leave the previous, perfectly valid
                 // HiDPI mode in place. Classify its actual bounds, not the
                 // rejected request's point width.
-                self.record_scale(self.size_pts.0 as u32);
+                self.record_scale(self.size_pts.0 as u32, false);
                 return Err(anyhow!(
                     "virtual display didn't take the mode for {mode_w}x{mode_h} points"
                 ));
             }
+            let (mode_w, quiet) = self.fit_small_one_to_one(mode_w, mode_h);
             self.mode_px = (width, height);
             self.ui_scale = ui_scale;
-            self.record_scale(mode_w);
+            self.record_scale(mode_w, quiet);
             Ok(())
         }
 
@@ -3308,13 +3382,12 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn stalled_mode_helper_is_killed_and_reaped() {
-        let child = std::process::Command::new("/bin/sleep")
-            .arg("5")
-            .spawn()
-            .unwrap();
+        let mut cmd = std::process::Command::new("/bin/sleep");
+        cmd.arg("5");
         let started = std::time::Instant::now();
-        let err = macos::wait_for_helper(child, std::time::Duration::from_millis(20)).unwrap_err();
-        assert!(err.to_string().contains("timed out"));
+        let err = crate::command::run_with_timeout(cmd, std::time::Duration::from_millis(20))
+            .unwrap_err();
+        assert!(err.contains("timed out"));
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
@@ -3444,6 +3517,58 @@ mod tests {
             vd.finish(),
             "physical output did not survive virtual display release"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn deliberate_one_to_one_survives_missing_display_mode_measurements() {
+        use macos::has_scaled_backing as scaled;
+        assert!(!scaled(952, None, true));
+        assert!(scaled(952, None, false));
+        // A measured mode overrides either assumption after re-registration.
+        assert!(scaled(952, Some(1904), true));
+        assert!(!scaled(952, Some(952), false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_small_size_left_at_one_to_one_asks_for_half_the_points() {
+        use macos::session_size_one_to_one_mode as fit;
+        // The iPhone: 952x510 at 1x landed on 1904x1020 points at 1:1; half
+        // the points lands on the 1:1 duplicate at 952x510.
+        assert_eq!(fit(true, (952, 510), (1904, 1020)), Some((476, 255)));
+        // An odd size rounds up, so the display covers the session.
+        assert_eq!(fit(true, (952, 509), (1904, 1018)), Some((476, 255)));
+        // Landed where asked (scaled, or the half-size variant): nothing to do.
+        assert_eq!(fit(true, (952, 509), (952, 509)), None);
+        assert_eq!(fit(true, (952, 510), (476, 255)), None);
+        // Not a HiDPI display: 1:1 is what it was asked for.
+        assert_eq!(fit(false, (952, 509), (1904, 1018)), None);
+    }
+
+    /// The iPhone's 1x 952x510 session: macOS won't scale 952 points, so the
+    /// display runs 1:1 at 952x510 points instead of the blurry 1:1 duplicate
+    /// at twice that. Creates a display, so run it only on a Mac nobody is
+    /// connected to:
+    /// `cargo test --release small_one_x_client_live -- --ignored --nocapture`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "creates a real virtual display"]
+    fn small_one_x_client_live() {
+        let mut vd = VirtualDisplay::new(3456, 2168, 60, true, 2).unwrap();
+        let id = vd.display_id();
+        vd.resize(952, 510, 1).unwrap();
+        eprintln!(
+            "952x510 at 1x: points={:?} hidpi={}",
+            vd.size_pts(),
+            is_hidpi_virtual_display(id)
+        );
+        assert_eq!(vd.size_pts(), (952.0, 510.0), "1:1 at the session size");
+        assert!(!is_hidpi_virtual_display(id));
+        // Back to the Mac's own Retina session.
+        vd.resize(3456, 2168, 2).unwrap();
+        assert_eq!(vd.size_pts(), (1728.0, 1084.0));
+        assert!(is_hidpi_virtual_display(id));
     }
 
     /// clintcan's case from the mini: a display created at 960x540 points

@@ -39,7 +39,8 @@ applying a draft.
 --password PASS           Skip the interactive prompt (visible in `ps`)
 --password-file PATH      Read the password from a file (mode 600, owned by
                           you, no ACL; otherwise refused). Not visible in `ps`.
-                          One trailing newline is stripped. Config key
+                          The initial UTF-8 BOM and trailing line endings
+                          are stripped. Config key
                           PASSWORD_FILE (set USE_KEYCHAIN=0 with it; a
                           config.env made by the menu-bar app has
                           USE_KEYCHAIN=1, so change it to 0)
@@ -82,7 +83,9 @@ applying a draft.
                           the size). Config key: MAX_CLIENT_SIZE.
 --unminimize-on-switch    On Cmd+Tab, un-minimize the target app's window (bring
                           it back from the Dock) instead of just activating the
-                          app. Off by default (matches native macOS, which leaves
+                          app. Without --app-switcher-hud this happens at each
+                          press; with it, apps switch only on release, which
+                          always un-minimizes the app you land on anyway. Off by default (matches native macOS, which leaves
                           a minimized window minimized). macOS-only.
 --alt-tab-switch          Also accept Option+Tab (Alt+Tab from the client) as an
                           app-switch trigger, in addition to Cmd+Tab. Off by
@@ -110,8 +113,11 @@ applying a draft.
                           macOS's native Cmd+Tab) on the remote during Cmd+Tab /
                           Option+Tab. Off by default. macrdp spawns a small helper
                           that draws a real on-screen panel, which ScreenCaptureKit
-                          captures — so the client sees it. The switch behaves the
-                          same with or without it. macOS-only.
+                          captures — so the client sees it. With it, holding the
+                          modifier and pressing Tab only moves the highlight, and
+                          the app switches once, when you let go (like native
+                          Cmd+Tab); without it, every press switches to the app
+                          it lands on. macOS-only.
 --map-ctrl-to-cmd         Remap Windows editing shortcuts from Ctrl to Cmd so
                           Windows muscle memory works on macOS: Ctrl+C/V/X/A/Z/S/
                           F/N/T/W/O/P/R/G (and Shift variants, e.g. Ctrl+Shift+Z =
@@ -131,6 +137,11 @@ applying a draft.
                           scroll events too, and a local tool that un-reverses
                           the physical wheel (LinearMouse etc.) doesn't see
                           them. Off by default. macOS-only.
+--cursor-scale MULT       Pointer size multiplier (default 1.0 = native macOS
+                          size, hotspot-exact). Raise (e.g. 1.5 or 2.0) when a
+                          client upscales a fixed desktop resolution while
+                          drawing the pointer at 1:1 device pixels. Config key:
+                          CURSOR_SCALE. macOS-only.
 --enable-mac-pointer-moves  Send the Mac pointer position to the client when the
                           pointer moves on the Mac (a local mouse or trackpad,
                           an app that warps it), not by the client's input.
@@ -387,9 +398,11 @@ invalid `RUST_LOG` is not used: macrdp logs a warning at start and uses the defa
 ### Auth hardening (environment variables, on by default)
 
 In front of the NLA/CredSSP gate, macrdp rate-limits and (briefly, escalating) locks out
-source IPs that hammer the port, and writes a per-connection audit line. Loopback
-is exempt by default when the server binds to loopback. The optional
-[local relay](relay-socket.md) also limits refused logons across all relayed
+source IPs that hammer the port, and writes a per-connection audit line. **Loopback
+(`127.0.0.1`/`::1`) is exempt while macrdp listens only on loopback** (the default `BIND`)
+**and the relay socket is off**, so you can't lock yourself out locally. Bound to another
+address, or with `RELAY_SOCKET=1`, a loopback address may stand for a remote client (a local
+tunnel, or a relay naming 127.0.0.1), so it counts like any other. The [local relay](relay-socket.md) also limits refused logons across all relayed
 addresses. The defaults are conservative; these
 are env-only (no CLI flags) and can be set via `config.env` (the matching keys are shown) or
 the LaunchAgent plist's `EnvironmentVariables`:
@@ -404,7 +417,7 @@ MACRDP_GUARD_FAILFAST_SECS=3      # audit label only: unauthenticated errors thi
 MACRDP_GUARD_COOLDOWN_BASE_SECS=30  # first lockout length, doubles per extra failure          [GUARD_COOLDOWN_BASE_SECS]
 MACRDP_GUARD_COOLDOWN_MAX_SECS=900  # lockout escalation cap (15 min)                          [GUARD_COOLDOWN_MAX_SECS]
 MACRDP_GUARD_MAX_PENDING=3        # connections per address awaiting a login verdict (0 = no cap)  [GUARD_MAX_PENDING]
-MACRDP_GUARD_EXEMPT_LOOPBACK=     # loopback bypasses the guard; default: only when BIND is loopback  [GUARD_EXEMPT_LOOPBACK]
+MACRDP_GUARD_EXEMPT_LOOPBACK=     # loopback bypasses the guard; default: only when BIND is loopback and RELAY_SOCKET is off  [GUARD_EXEMPT_LOOPBACK]
 MACRDP_RELAY_MAX_FAILURES=20      # combined relay refusal limit (0 disables it)               [RELAY_MAX_FAILURES]
 MACRDP_RELAY_FAILURE_WINDOW_SECS=3600  # sliding window in seconds, greater than zero            [RELAY_FAILURE_WINDOW_SECS]
 ```

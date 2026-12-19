@@ -128,18 +128,30 @@ private enum Microphone {
         return id
     }
 
+    /// A session-only driver can hide its device while idle. The plug-in
+    /// remains addressable via its bundle ID and exposes the same name.
+    /// Older drivers expose the custom property on the device only.
+    static func nameTarget() throws -> (id: AudioObjectID, selector: UInt32) {
+        var key = address(RedirectedDeviceName.nameSelector)
+        if let plugIn = AppController.micPlugInObject(), AudioObjectHasProperty(plugIn, &key) {
+            return (plugIn, RedirectedDeviceName.nameSelector)
+        }
+        return (try device(), kAudioObjectPropertyName)
+    }
+
     static func name() throws -> String {
-        var key = address(kAudioObjectPropertyName)
+        let target = try nameTarget()
+        var key = address(target.selector)
         var value: Unmanaged<CFString>?
         var size = stringSize
-        try DeviceError.check(AudioObjectGetPropertyData(try device(), &key, 0, nil, &size, &value),
+        try DeviceError.check(AudioObjectGetPropertyData(target.id, &key, 0, nil, &size, &value),
                               "Could not read the microphone name")
         guard let value else { throw DeviceError("Microphone name is unavailable.") }
         return value.takeRetainedValue() as String
     }
 
     static func rename(_ name: String) throws {
-        let id = try device()
+        let id = try nameTarget().id
         // The HAL exposes the standard name as read-only to clients.
         var key = address(RedirectedDeviceName.nameSelector)
         var writable = DarwinBoolean(false)

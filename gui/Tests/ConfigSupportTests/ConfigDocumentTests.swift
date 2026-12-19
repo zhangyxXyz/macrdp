@@ -37,6 +37,22 @@ final class ConfigDocumentTests {
         checkEqual(text.components(separatedBy: "VD_HIDPI=").count, 2)
         check(text.hasSuffix("\n"))
     }
+    func testMixedLinesCommentsAndEscapedFlags() throws {
+        let source = "\u{feff}export\tENABLE_H264=yes # note\rBIND='[::]:3390' # IPv6\r\nEXTRA_FLAGS=--label 'a # b' --bitrate 8 --folder one\\ two --cursor-scale=1.5 # note"
+        let doc = try ConfigDocument(data: Data(source.utf8))
+        checkEqual(doc.values["BIND"], "[::]:3390")
+        checkEqual(parseConfigBool(doc.values["ENABLE_H264"] ?? ""), true)
+        let flags = try ExtraFlags(doc.values["EXTRA_FLAGS"] ?? "")
+        checkEqual(flags.value("--label"), "a # b")
+        checkEqual(flags.value("--cursor-scale"), "1.5")
+        let cleaned = flags.removing("--bitrate")
+        checkEqual(cleaned, "--label 'a # b' --folder one\\ two --cursor-scale=1.5")
+        let updated = try doc.replacing(["EXTRA_FLAGS": cleaned, "ENABLE_H264": "off"])
+        let reread = try ConfigDocument(data: updated)
+        checkEqual(parseConfigBool(reread.values["ENABLE_H264"] ?? ""), false)
+        checkEqual(try ExtraFlags(reread.values["EXTRA_FLAGS"] ?? "").value("--folder"), "one two")
+        checkEqual(reread.values["BIND"], "[::]:3390")
+    }
     func testRejectsMultilineChanges() throws {
         let doc = try ConfigDocument(data: Data())
         for separator in ["\n", "\r", "\r\n", "\0", "\t", "\u{0085}", "\u{2028}", "\u{2029}"] {
@@ -261,6 +277,7 @@ private func checkThrows<T>(_ expression: @autoclosure () throws -> T, file: Sta
     static func main() throws {
         let tests = ConfigDocumentTests()
         try tests.testServerCompatibleParsingAndChangedKeyDeduplication()
+        try tests.testMixedLinesCommentsAndEscapedFlags()
         try tests.testRejectsMultilineChanges()
         try tests.testRejectedCandidateLeavesLiveFileAndServiceUntouched()
         try tests.testExternalChangeDuringValidationIsNotOverwritten()
@@ -279,6 +296,6 @@ private func checkThrows<T>(_ expression: @autoclosure () throws -> T, file: Sta
         try tests.testExistingAgentRestartsWithoutReload()
         tests.testStartupFailsClosedOnLaunchctlErrors()
         try tests.testStartupTimeoutAndFirstInstall()
-        print("ConfigSupport: 19 tests passed (no server or user configuration touched)")
+        print("ConfigSupport: 20 tests passed (no server or user configuration touched)")
     }
 }

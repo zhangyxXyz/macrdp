@@ -2,6 +2,16 @@
 
 The fork entries come first. Upstream release notes follow for historical context.
 
+## Fork v0.20.0-dev — localized controller and session-only microphone
+
+Integrates [upstream through 9b8dd79](https://github.com/clintcan/macrdp/compare/6dea66e...9b8dd79),
+including the configuration and adaptive bitrate changes after v0.19.2.
+The controller can change the microphone name through the plug-in even
+when the driver hides the device. Existing device names, the remote-only
+audio path and physical display recovery remain available. Service restarts
+for new permissions wait for pending display and lock work to finish.
+See the [upgrade notes](../CHANGELOG.md#v0200-dev).
+
 ## Fork v0.18.1-dev — audio recovery, adaptive video and local relay
 
 Integrates upstream [v0.17.1](https://github.com/clintcan/macrdp/commit/6dea66e46acb94e659111b4dcf1517cb0a3747b0).
@@ -75,6 +85,69 @@ for the validation of the fixes.
 
 The entries below describe **upstream** releases, hardware tests and packaging.
 Use the [fork release page](https://github.com/zhangyxXyz/macrdp/releases) for this build.
+
+## v0.19.2 — login-token parsing, a cursor-size picker, and hotkeys off the server thread
+
+A fix release.
+
+- **Hardened parsing of the client's login token (#395, thanks @ceozero).** `picky-asn1-der` 0.5.9 decodes the NTLM/SPNEGO token a client sends during sign-in, before it is authenticated. 0.5.8 fixes a decoding bug that made sign-in fail with "Read NTLM signature is invalid" for a client whose SPNEGO reply leaves out an optional field; 0.5.9 keeps reads inside their enclosing structure, enforces its size limit when skipping values, and wipes its buffers.
+- **Cursor size from the controller (#398, thanks @ceozero).** Settings › Advanced has a **Cursor pointer scale** picker, saved as the new `CURSOR_SCALE` config key (the `--cursor-scale` flag): enlarge the forwarded pointer when a client upscales the desktop but draws the pointer at 1:1. A `--cursor-scale` left in Extra flags is ignored when the key is set, so the two can't clash and stop the server from starting.
+- **Window cycling and Spotlight can't stall the server (#405).** Cmd+` (window cycling) and Cmd+Space (Spotlight), and their Option variants, make Accessibility calls into other apps. They ran on the thread that serves every session, so a slow app held everything up; they now run on their own thread, in order, with the keys typed right after them still landing in the new window or Spotlight. A press stuck behind a slow app for over a second is dropped rather than taking focus late.
+- **Docs (#404):** the audio silence rebuild (v0.17.1) seen working live.
+
+**Verified before release**
+
+- fmt, clippy (stable and nightly) and all 666 tests, the controller's 25 Swift tests and the translation check; CI green for every PR.
+- #405 ran on a Mac mini for hours in normal use with no dropped presses, errors or watchdog warnings, and its worker is unit-tested (order, panics, a full queue, stale presses). **Correction (2026-12-18):** the live Option+` / Option+Space check reported here didn't exercise it: the trial's `config.env` had inline comments after `ALT_BACKTICK_SWITCH=1` and `ALT_SPACE_SPOTLIGHT=1`, which this version still read as part of the value, so both hotkeys were off (fixed in 0.19.3). #395's test pins the exact post-fix error. #398 checked by its author; the picker hasn't been tried live by us.
+
+## v0.19.1 — a stuck server restarts itself, and a relay security fix
+
+A fix release.
+
+- **A stuck server now restarts itself (#401).** The RDP server runs on macrdp's main thread, and the health watchdog only checked the worker threads, so a call on the main thread that never returned froze every session and every new connection while the watchdog stayed silent (a Mac mini froze for two hours on 2026-12-16; the likely cause, not proven). A heartbeat beside the server now lets the watchdog see that: the process restarts within about a minute and first saves a stack sample to `~/Library/Logs/macrdp-stall-<time>.txt`. Accessibility calls now wait at most 1 s for an app (macOS's default is 6 s), and the display helpers at most 15 s.
+- **Security: the relay socket no longer exempts loopback from the login guard (#400).** With `--relay-socket` on and macrdp listening only on loopback, a relayed connection that named 127.0.0.1 as its client (as HAProxy does for connections from a local tunnel) skipped the rate limit and the lockout, leaving only the relay-wide cap of 20 refused logons an hour. Loopback is now exempt only when the relay socket is off. Relayed connections rejected before they were served also no longer fill the relay's tracking table, which could close the relay to everyone until a restart.
+- **Less wasted work for audio (#399).** The audio capture stream also captured full-size video that macrdp threw away (about 39 frames a second for the whole session); it now asks for a tiny picture once a second.
+- **Docs (#402):** the architecture notes describe the server's main-thread model; the Japanese lock warning states its condition like the other languages.
+
+**Verified before release**
+
+- fmt, clippy (stable and nightly) and all 661 tests; CI green on Linux and macOS for every PR.
+- #400 live A/B through a test relay: v0.19.0 accepted 7 of 7 wrong passwords from a relayed 127.0.0.1, v0.19.1 locked out after 5. #399 live on a MacBook and the mini: about 1 dropped frame a second instead of ~39, sound fine.
+- #401 ran for over 10 hours on the mini that froze (Alt+Tab with the switcher, Ctrl+Option+G, reconnects) with no false restart. Not verified: the watchdog firing on a truly stuck thread.
+
+## v0.19.0 — the controller in Chinese and Japanese, and a faster app switcher
+
+A feature release.
+
+- **The controller in Simplified Chinese, Traditional Chinese and Japanese (#377, thanks @wakewon; #392).** A language menu in the controller and Settings follows macOS by default and switches live, without losing unsaved settings. Each language is one folder of strings, so adding another needs no code; anything not yet translated shows in English, and CI checks every table. The server's notifications and permission prompts are localized too. The Chinese lock warning uses Apple's own names for the Lock Screen setting.
+- **A faster app switcher (#385, #386, thanks @antonmos).** With the switcher HUD on, a Tab press only moves the highlight and the app switches once, on release, as native Cmd+Tab does; the process list is no longer rescanned mid-hold. Bringing an app forward now runs off the input path with a 250 ms limit per call, so a busy or hung app can no longer stall the keyboard and mouse.
+- **Click or hover the switcher's icons (#387, thanks @antonmos).** Hovering an icon in the HUD selects it, clicking switches to that app.
+- **Settings captions wrap (#390).** Long explanations in Settings › Display and Advanced were cut off after one line; they now show in full under their switch.
+- **Docs (#389):** the manual says plainly that the screen-hiding modes cover the screen only while someone is connected, and points to Lock while away.
+- **CI (#393):** the Linux build jobs now block outbound network traffic outside an allowlist instead of only logging it.
+
+**Verified before release**
+
+- fmt, clippy (stable and nightly) and all 656 tests run locally on macOS, plus the controller's 25 Swift tests and the translation check; CI green on Linux for every PR. GitHub's macOS runners were scarce on 14–15 December, so some macOS CI jobs were cancelled while queued; for #385 and #392 the affected checks passed on an earlier commit or were run locally.
+- #385–#387 live-checked by their author (Windows App for macOS, `--shield-primary`, HUD on). #377 is covered by its unit tests and the translation check; not yet tried live in every language.
+
+## v0.18.0 — guided permission setup, a sharp picture on phones, and a session-only microphone
+
+A feature release.
+
+- **Guided permission setup (#376, thanks @wakewon).** The controller now walks you through Screen Recording and Accessibility in a Setup Guide, shows whether each is granted, and opens the right System Settings pane. When you grant one while the server runs, the server restarts by itself once nothing is connected (only when it runs as the LaunchAgent). In mirror mode macrdp now starts listening before Screen Recording is granted: a client can sign in and is then refused with "insufficient privileges" until macrdp.app has access, and a startup warning says so. If capture is refused with an ambiguous error, macrdp checks both grants in a fresh process and allows one verified retry instead of blocking until restart; audio stays off during that one attempt.
+- **A sharp picture on iPhone and other small clients without H.264 (#373, thanks @antonmos).** Clients that decline H.264 get BGRA capture (no colour-format round trip) and, on a small client, the virtual display runs 1:1 at the session size instead of being scaled from a HiDPI mode.
+- **Show "macrdp Microphone" only during a session (#380, #374 microphone half).** An opt-in switch under Settings › Media › Microphone: the device is then listed only while a client redirects its microphone (or an app still records from it), so it doesn't clutter device pickers when nobody is connected. It applies at once; update the microphone driver (Settings › Media) to get it.
+- **Light and dark app icons (#375, thanks @wakewon).** The app icons follow macOS's icon style; with the default style the Dock and Finder show a new light icon, and the familiar navy one with the dark style.
+- **Clipboard stall warnings (#381, thanks @antonmos, and #384).** When an RDP client stops answering clipboard requests (seen with Windows App for macOS), macrdp now says so in the log instead of failing silently. Log-only; clipboard behaviour is unchanged.
+- **Alt+Tab or Cmd+Tab to Finder with no window open brings Finder forward (#382, thanks @antonmos)**, as native Cmd+Tab does, instead of leaving the previous app in front. Window cycling (Cmd+`) no longer stops on Finder's desktop.
+
+**Verified before release**
+
+- fmt, clippy (stable and nightly) and all 646 tests run locally on macOS, plus the controller's 20 Swift tests; CI green on Linux and macOS for every PR.
+- #376 live on a MacBook: Setup Guide state, a normal connection, Screen Recording revoked (sign-in, then refused) and re-granted (exactly one automatic restart per grant, only while idle), and a connection afterwards.
+- #380 live on a MacBook: the device hides and reappears with a session, stays while an app records, survives a Core Audio restart, and another account can't change the setting.
+- #373 and #382 confirmed live by their author; #375's icons built and checked with Xcode 27.
 
 ## v0.17.1 — sound on every connection, and video that recovers after congestion
 

@@ -10,13 +10,13 @@ Mac 重启后，需要先登录一次用户账户。
 
 - **显示器**　共享实体屏，或使用无头虚拟屏。支持固定分辨率、跟随客户端调整大小和 HiDPI 缩放。虚拟屏在认证后创建，最后一个客户端断开后自动恢复实体屏布局。
 - **文件与音视频**　跨设备复制文本、图片和文件，重定向磁盘，在客户端播放 Mac 的声音。可在 **Media** 中启用并重命名远程摄像头和麦克风，客户端也要开启对应设备的转发。
-- **控制器**　在菜单栏查看会话状态、校验并应用配置。Windows 键和 Alt 键的位置映射可与 Ctrl 编辑快捷键分别设置。
+- **控制器**　支持简体中文、繁体中文、英语和日语。可在菜单栏查看会话状态、校验并应用配置。Windows 键和 Alt 键的位置映射可与 Ctrl 编辑快捷键分别设置。
 - **锁屏**　Detach 模式下，启用断开锁屏后，服务会先确认 Mac 已锁定再恢复实体屏。自动解锁可单独开启，开启后本机桌面也会解锁。
 
 ## 快速开始
 
 1. 使用搭载 Apple 芯片、运行 macOS 14 或更高版本的 Mac。从[本仓库发布页](https://github.com/zhangyxXyz/macrdp/releases)下载 ZIP，将经过 Developer ID 签名和 Apple 公证的 `macrdp.app` 与 `macrdpController.app` 一起放入“应用程序”。
-2. 打开 **macrdpController**，在菜单栏选择 **Start**。进入系统设置，为 **macrdp** 开启屏幕录制和辅助功能权限，随后重启服务。
+2. 打开 **macrdpController**，按设置向导启动服务，为 **macrdp** 开启屏幕录制和辅助功能权限。
 3. 在 **Connection** 中打开 **Allow connections from the network**，选择 **Apply & restart**。在 RDP 客户端输入 `Mac 地址:3390`，使用 Mac 账户短名称和密码登录。
 
 请通过可信局域网或 VPN 连接，避免将 RDP 端口直接暴露在公网。

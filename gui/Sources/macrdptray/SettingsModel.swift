@@ -53,7 +53,7 @@ final class SettingsModel: ObservableObject {
         {"schema_version":1,"features":["config_validation","modifier_layout"],
          "supported_config_keys":["NETWORK_AUTODETECT","MODIFIER_LAYOUT","RESOLUTION_POLICY",
          "LIVE_RESIZE","VD_HIDPI","DISPLAY_WAKE_TIMEOUT_SECS","MAIN_DISPLAY_WHILE_CONNECTED","MULTI_MONITOR",
-         "RELAY_SOCKET"]}
+         "RELAY_SOCKET","CURSOR_SCALE"]}
         """.utf8))
     }
 
@@ -116,7 +116,7 @@ final class SettingsModel: ObservableObject {
         let acceptedWarnings = acceptWarnings ? reviewWarnings : []
         isApplying = true; applyError = nil; applyMessage = nil; lastAppliedAt = nil
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            var message = "Settings saved (server stopped)."
+            var message = L("Settings saved (server stopped).")
             let result = Result {
                 try ConfigTransaction.apply(url: controller.configURL, expected: expected, changes: changes,
                     validate: { candidate in
@@ -147,8 +147,10 @@ final class SettingsModel: ObservableObject {
 
     // MARK: - Typed value access + SwiftUI bindings
 
+    /// As the server reads it: 1/true/yes/on or 0/false/no/off; absent, empty
+    /// or anything else is the default.
     func bool(_ key: String, default def: Bool = false) -> Bool {
-        (draft[key] ?? (def ? "1" : "0")) == "1"
+        parseConfigBool(draft[key] ?? "") ?? def
     }
 
     func string(_ key: String, default def: String = "") -> String { draft[key] ?? def }
@@ -188,12 +190,12 @@ final class SettingsModel: ObservableObject {
         // Virtual display off => no primary-screen takeover (reset the mode +
         // retire the legacy capture flag). No "force VD on" branch: setPrimaryMode
         // already enables VD when a mode is chosen, so this can't fight a VD-off.
-        if (draft["VIRTUAL_DISPLAY"] ?? "0") != "1" {
+        if !bool("VIRTUAL_DISPLAY") {
             if modeActive { draft["PRIMARY_MODE"] = "none" }
-            if draft["RESTORE_WINDOWS_ON_DISCONNECT"] == "1" {
+            if bool("RESTORE_WINDOWS_ON_DISCONNECT") {
                 draft["RESTORE_WINDOWS_ON_DISCONNECT"] = "0"
             }
-            if draft["CAPTURE_PRIMARY"] == "1" { draft["CAPTURE_PRIMARY"] = "0" }
+            if bool("CAPTURE_PRIMARY") { draft["CAPTURE_PRIMARY"] = "0" }
         }
         // No headless mode => clear the lock/unlock pair. Both only run inside the
         // headless session watcher, so without a mode the server ignores them
@@ -201,27 +203,27 @@ final class SettingsModel: ObservableObject {
         // a mode is picked again. `primaryMode` honors a legacy CAPTURE_PRIMARY=1.
         // The main-display switch is for plain virtual-display mode: the
         // headless modes do it themselves, and the server refuses both.
-        if (draft["VIRTUAL_DISPLAY"] ?? "0") != "1" || primaryMode != "none" {
-            if draft["MAIN_DISPLAY_WHILE_CONNECTED"] == "1" {
+        if !bool("VIRTUAL_DISPLAY") || primaryMode != "none" {
+            if bool("MAIN_DISPLAY_WHILE_CONNECTED") {
                 draft["MAIN_DISPLAY_WHILE_CONNECTED"] = "0"
             }
         }
         if primaryMode == "none" {
-            if draft["LOCK_ON_DISCONNECT"] == "1" { draft["LOCK_ON_DISCONNECT"] = "0" }
-            if draft["AUTO_UNLOCK"] == "1" { draft["AUTO_UNLOCK"] = "0" }
+            if bool("LOCK_ON_DISCONNECT") { draft["LOCK_ON_DISCONNECT"] = "0" }
+            if bool("AUTO_UNLOCK") { draft["AUTO_UNLOCK"] = "0" }
         }
         // Multi-monitor only where the server accepts it: it refuses to start
         // with --multi-monitor and no virtual display, a headless mode, or
         // --no-client-resolution (in EXTRA_FLAGS).
-        if draft["MULTI_MONITOR"] == "1" && !multiMonitorAllowed {
+        if bool("MULTI_MONITOR") && !multiMonitorAllowed {
             draft["MULTI_MONITOR"] = "0"
         }
         // Tunnel off => clear the video-migrate child. Tunnel on + migrate on =>
         // ensure H.264 (the migrate toggle is UI-disabled until the tunnel is on,
         // so this never has to re-enable the tunnel itself).
-        if (draft["ENABLE_UDP_MULTITRANSPORT"] ?? "0") != "1" {
-            if draft["UDP_MIGRATE_EGFX"] == "1" { draft["UDP_MIGRATE_EGFX"] = "0" }
-        } else if (draft["UDP_MIGRATE_EGFX"] ?? "0") == "1" {
+        if !bool("ENABLE_UDP_MULTITRANSPORT") {
+            if bool("UDP_MIGRATE_EGFX") { draft["UDP_MIGRATE_EGFX"] = "0" }
+        } else if bool("UDP_MIGRATE_EGFX") {
             draft["ENABLE_H264"] = "1"
         }
     }
@@ -237,12 +239,32 @@ final class SettingsModel: ObservableObject {
 
     // MARK: - Network bind (loopback <-> all interfaces, port preserved)
 
-    var bindDisplay: String { string("BIND", default: "127.0.0.1:3390") }
+    var bindDisplay: String {
+        if let bind = draft["BIND"] { return bind }
+        return (try? ExtraFlags(string("EXTRA_FLAGS")))?.value("--bind") ?? "127.0.0.1:3390"
+    }
 
-    var allowNetwork: Bool { bindDisplay.hasPrefix("0.0.0.0") }
+    /// On for any address other than loopback: `[::]:3390` or a LAN address
+    /// accepts connections from the network just as `0.0.0.0` does.
+    var allowNetwork: Bool { !Self.isLoopbackBind(bindDisplay) }
+
+    static func isLoopbackBind(_ bind: String) -> Bool {
+        var host = bind.trimmingCharacters(in: .whitespaces)
+        if host.hasPrefix("["), let end = host.firstIndex(of: "]") {
+            host = String(host[host.index(after: host.startIndex)..<end])
+        } else if let colon = host.lastIndex(of: ":") {
+            host = String(host[..<colon])
+        }
+        return host.hasPrefix("127.") || host == "::1" || host.lowercased() == "localhost"
+    }
 
     func setAllowNetwork(_ on: Bool) {
         let port = bindDisplay.split(separator: ":").last.map(String.init) ?? "3390"
+        // A hand-edited --bind is effective only without a dedicated key.
+        // Migrate it to BIND on user action to avoid conflicting listeners.
+        let extra = string("EXTRA_FLAGS")
+        let cleaned = Self.stripFlag(extra, flag: "--bind")
+        if cleaned != extra { draft["EXTRA_FLAGS"] = cleaned }
         setString("BIND", "\(on ? "0.0.0.0" : "127.0.0.1"):\(port)")
     }
 
@@ -251,9 +273,13 @@ final class SettingsModel: ObservableObject {
     /// Effective mode, honoring a legacy `CAPTURE_PRIMARY=1` config that predates
     /// `PRIMARY_MODE` (so the picker reflects reality without rewriting the file).
     var primaryMode: String {
-        let m = draft["PRIMARY_MODE"] ?? ""
-        if !m.isEmpty { return m }
-        return draft["CAPTURE_PRIMARY"] == "1" ? "capture" : "none"
+        // The server's rule (src/main.rs): case and spaces ignored, an unknown
+        // mode is none, and the old CAPTURE_PRIMARY applies when the mode is
+        // none, empty or absent.
+        let m = (draft["PRIMARY_MODE"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        if ["detach", "capture", "shield"].contains(m) { return m }
+        if !m.isEmpty && m != "none" { return "none" }
+        return bool("CAPTURE_PRIMARY") ? "capture" : "none"
     }
 
     /// Choosing a mode makes `PRIMARY_MODE` authoritative and retires the legacy
@@ -262,7 +288,7 @@ final class SettingsModel: ObservableObject {
         reviewWarnings = []
         draft["PRIMARY_MODE"] = mode
         if mode != "none" { draft["VIRTUAL_DISPLAY"] = "1" }
-        if draft["CAPTURE_PRIMARY"] == "1" { draft["CAPTURE_PRIMARY"] = "0" }
+        if bool("CAPTURE_PRIMARY") { draft["CAPTURE_PRIMARY"] = "0" }
         normalize()
     }
 
@@ -274,13 +300,13 @@ final class SettingsModel: ObservableObject {
         return (try? ExtraFlags(string("EXTRA_FLAGS")))?.value("--modifier-layout") ?? "standard"
     }
     var modifierLayoutBinding: Binding<String> {
-        Binding(get: { self.modifierLayout }, set: { self.draft["MODIFIER_LAYOUT"] = $0 })
+        Binding(get: { self.modifierLayout }, set: { self.setString("MODIFIER_LAYOUT", $0) })
     }
     var hasKeyboardOverrides: Bool {
         guard let flags = try? ExtraFlags(string("EXTRA_FLAGS")) else { return false }
         return flags.contains("--modifier-layout") || flags.contains("--map-ctrl-to-cmd")
     }
-    var optionKeyHint: String { modifierLayout == "standard" ? "Alt" : (modifierLayout == "swap-left-win-alt" ? "left Windows or right Alt" : "Windows") }
+    var optionKeyHint: String { modifierLayout == "standard" ? "Alt" : (modifierLayout == "swap-left-win-alt" ? L("left Windows or right Alt") : "Windows") }
 
     var supportsDisplayPolicy: Bool { capabilities?.canConfigureDisplay == true }
     var displayWakeTimeout: DisplayWakeTimeout { DisplayWakeTimeout(config: draft) }
@@ -299,15 +325,15 @@ final class SettingsModel: ObservableObject {
         return "0"
     }
     var displayOverrides: String? {
-        guard let flags = try? ExtraFlags(string("EXTRA_FLAGS")) else { return "Extra flags cannot be parsed. Effective display settings are unknown until corrected in Advanced." }
+        guard let flags = try? ExtraFlags(string("EXTRA_FLAGS")) else { return L("Correct the extra flags in Advanced to verify display settings.") }
         let names = ["--no-client-resolution", "--width", "--height", "--virtual-display", "--virtual-display-hidpi", "--hidpi", "--live-resize", "--resolution-policy", "--max-client-size", "--capture-primary", "--detach-primary", "--shield-primary"]
         let conflicts = names.filter { flags.contains($0) }
-        return conflicts.isEmpty ? nil : "Advanced → Extra flags also controls display settings: " + conflicts.joined(separator: ", ") + ". Dedicated controls may conflict or omit these overrides; the effective result is unverified. Resolve them before applying; flags are not removed automatically."
+        return conflicts.isEmpty ? nil : L("Check these display overrides in Advanced → Extra flags before applying changes. They will be preserved. %@", conflicts.joined(separator: ", "))
     }
     var resolutionOptions: [(String, String)] {
         var options = AppController.resolutions.map { ("\($0.0)x\($0.1)", $0.2) }
         if !options.contains(where: { $0.0 == resolution }) {
-            options.append((resolution, resolution.replacingOccurrences(of: "x", with: " × ") + " (current custom size)"))
+            options.append((resolution, resolution.replacingOccurrences(of: "x", with: " × ") + " " + L("(current custom size)")))
         }
         return options
     }
@@ -330,33 +356,67 @@ final class SettingsModel: ObservableObject {
     /// EXTRA_FLAGS (back-compat with hand-edited configs), else the default (6).
     var bitrateMbps: String {
         if let b = draft["BITRATE"], !b.isEmpty { return b }
-        if let n = Self.extraFlagsBitrate(string("EXTRA_FLAGS")) { return n }
+        if let n = (try? ExtraFlags(string("EXTRA_FLAGS")))?.value("--bitrate") { return n }
         return "6"
     }
 
     /// Set the ceiling via BITRATE and strip any `--bitrate N` from EXTRA_FLAGS so
     /// the two can never disagree (the server would otherwise take the last one).
     func setBitrate(_ mbps: String) {
+        reviewWarnings = []
         draft["BITRATE"] = mbps
         let extra = string("EXTRA_FLAGS")
-        let cleaned = Self.stripBitrate(extra)
+        let cleaned = Self.stripFlag(extra, flag: "--bitrate")
         if cleaned != extra { draft["EXTRA_FLAGS"] = cleaned }
         normalize()
     }
 
-    private static func extraFlagsBitrate(_ extra: String) -> String? {
-        let toks = extra.split(separator: " ").map(String.init)
-        guard let i = toks.firstIndex(of: "--bitrate"), i + 1 < toks.count else { return nil }
-        return toks[i + 1]
+    // MARK: - Cursor pointer scale (CURSOR_SCALE)
+
+    /// Presets shown in the cursor-scale Picker.
+    static var cursorScalePresets: [(String, String)] {
+        [
+            ("1.0", L("1.0× (native size)")),
+            ("1.25", "1.25×"),
+            ("1.5", "1.5×"),
+            ("1.75", "1.75×"),
+            ("2.0", "2.0×"),
+            ("2.5", "2.5×"),
+            ("3.0", "3.0×"),
+        ]
     }
 
-    private static func stripBitrate(_ extra: String) -> String {
-        var toks = extra.split(separator: " ").map(String.init)
-        if let i = toks.firstIndex(of: "--bitrate") {
-            toks.remove(at: i)                       // the flag
-            if i < toks.count { toks.remove(at: i) } // its value
+    /// Effective cursor scale: CURSOR_SCALE if set, else `--cursor-scale N` in
+    /// EXTRA_FLAGS, else "1.0". Normalizes whole numbers like "1"/"2" to "1.0"/"2.0".
+    var cursorScale: String {
+        let raw: String
+        if let s = draft["CURSOR_SCALE"]?.trimmingCharacters(in: .whitespaces), !s.isEmpty {
+            raw = s
+        } else if let s = (try? ExtraFlags(string("EXTRA_FLAGS")))?.value("--cursor-scale") {
+            raw = s
+        } else {
+            return "1.0"
         }
-        return toks.joined(separator: " ")
+        if let d = Double(raw) {
+            for (tag, _) in Self.cursorScalePresets {
+                if let td = Double(tag), abs(d - td) < 0.001 { return tag }
+            }
+        }
+        return raw
+    }
+
+    func setCursorScale(_ value: String) {
+        reviewWarnings = []
+        draft["CURSOR_SCALE"] = value
+        let extra = string("EXTRA_FLAGS")
+        let cleaned = Self.stripFlag(extra, flag: "--cursor-scale")
+        if cleaned != extra { draft["EXTRA_FLAGS"] = cleaned }
+        normalize()
+    }
+
+    private static func stripFlag(_ extra: String, flag: String) -> String {
+        guard let flags = try? ExtraFlags(extra), flags.contains(flag) else { return extra }
+        return flags.removing(flag)
     }
 
     // MARK: - Ctrl->Cmd exclude list (NO_REMAP_APPS)
@@ -391,7 +451,7 @@ final class SettingsModel: ObservableObject {
     /// user never types it.
     func addExcludeApp() {
         let panel = NSOpenPanel()
-        panel.title = "Choose an app to keep Ctrl unmapped in"
+        panel.title = L("Choose an app to keep Ctrl unmapped in")
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
@@ -418,6 +478,7 @@ final class SettingsModel: ObservableObject {
     /// The user reviews and hits Apply; unlike the old menu preset it does not
     /// self-install/start — Start on the tray does that.
     func applyRemoteDesktopPreset() {
+        reviewWarnings = []
         draft["VIRTUAL_DISPLAY"] = "1"
         draft["PRIMARY_MODE"] = "detach"
         draft["ENABLE_H264"] = "1"

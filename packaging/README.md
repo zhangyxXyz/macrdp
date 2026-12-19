@@ -45,7 +45,15 @@ LaunchAgent and edits the same `config.env` — no re-permissioning.
 
 ### App icon & DMG styling
 
-Drop a square (1024×1024) **`packaging/icon.png`** and the build bakes it into
+With the supplied `packaging/icon.png`, the controller follows the system
+appearance while running. Xcode 26 or newer also builds the light and dark
+variants into both apps for Finder. Set `ICON_DEVELOPER_DIR` to select a
+different Xcode for this step. Older tools still produce the static ICNS.
+
+The renderer uses coordinates specific to the supplied artwork.
+Replacing the shared PNG or using a per-app override skips that renderer.
+To use a custom icon, drop a square **`packaging/icon.png`** into the tree.
+The build bakes it into
 both bundles' `AppIcon.icns` + `CFBundleIconFile`. Per-app overrides:
 `packaging/macrdp.png` (server) and `packaging/macrdpController.png` (controller);
 each falls back to `icon.png`. No icon file → bundles use the default (generic) icon.
@@ -88,17 +96,12 @@ Edit feature toggles (H.264, AAC, HiDPI, un-minimize-on-Cmd+Tab), the headless v
 an `EXTRA_FLAGS` escape hatch in `config.env`. It's outside the bundle, so edits
 never disturb the code signature or the TCC grants.
 
-> **How `EXTRA_FLAGS` interacts with the dedicated keys.** Its tokens are appended to
-> argv *after* every dedicated key, which has three outcomes:
-> - **On/off flags in `EXTRA_FLAGS` override their dedicated key silently.** For example,
->   `ALT_TAB_SWITCH=0` plus `EXTRA_FLAGS="--alt-tab-switch"` leaves Alt+Tab **on**.
-> - **A flag that takes a value can't appear in both.** macrdp refuses to start
->   (`the argument '--bind <BIND>' cannot be used multiple times`).
-> - **`BITRATE` always wins** over a `--bitrate` in `EXTRA_FLAGS`, which is dropped.
->
-> Unrecognised keys are silently ignored (for forward compatibility), so a typo or an
-> older installed binary also fails quietly. If a setting seems to have no effect,
-> check `EXTRA_FLAGS` first.
+> **Check a draft before applying it.** Run `macrdp --check-config PATH` to see
+> warnings for unknown keys and errors for invalid settings. Use one source
+> for each option. For example, setting both `BIND` and `--bind` in
+> `EXTRA_FLAGS` can prevent startup. Quote flag values that include spaces.
+> A space followed by `#` starts a comment outside quoted values.
+> Switches accept `1/0`, `true/false`, `yes/no` and `on/off`.
 
 ## Smart-card redirection (optional)
 

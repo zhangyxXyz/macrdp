@@ -180,6 +180,7 @@ struct Metadata {
     build_commit: Option<String>,
     config_revision: Option<String>,
     phase: String,
+    listening: bool,
     screen_recording: Option<bool>,
     accessibility: Option<bool>,
 }
@@ -190,6 +191,7 @@ fn metadata() -> &'static Mutex<Metadata> {
             build_commit: None,
             config_revision: None,
             phase: "starting".into(),
+            listening: false,
             screen_recording: None,
             accessibility: None,
         })
@@ -203,19 +205,34 @@ pub fn set_metadata(build_commit: Option<&str>, config_revision: Option<&str>) {
 pub fn set_startup(phase: &str, screen_recording: Option<bool>, accessibility: Option<bool>) {
     let mut m = metadata().lock().unwrap_or_else(|p| p.into_inner());
     m.phase = phase.to_owned();
+    m.listening = false;
     m.screen_recording = screen_recording;
     m.accessibility = accessibility;
 }
 
+/// Keep the fork's telemetry in sync with the permission monitor. A grant
+/// awaiting restart or a live capture retry does not yet count as usable.
+#[cfg(target_os = "macos")]
+pub fn observe_permissions(screen: bool, input: bool) {
+    let mut m = metadata().lock().unwrap_or_else(|p| p.into_inner());
+    if m.phase == "failed" {
+        return;
+    }
+    m.screen_recording = Some(screen);
+    m.accessibility = Some(input);
+    m.phase = readiness(m.listening, m.screen_recording, m.accessibility).to_owned();
+}
+
 /// The listener exists, but permission readiness is independently verified by
-/// main. A listening socket alone is insufficient to claim usable capture/input.
+/// the permission monitor. A socket alone cannot confirm usable capture/input.
 pub fn mark_listening() {
     let mut m = metadata().lock().unwrap_or_else(|p| p.into_inner());
-    m.phase = readiness_after_listen(m.screen_recording, m.accessibility).to_owned();
+    m.listening = true;
+    m.phase = readiness(m.listening, m.screen_recording, m.accessibility).to_owned();
 }
-fn readiness_after_listen(screen: Option<bool>, input: Option<bool>) -> &'static str {
+fn readiness(listening: bool, screen: Option<bool>, input: Option<bool>) -> &'static str {
     match (screen, input) {
-        (Some(true), Some(true)) => "ready",
+        (Some(true), Some(true)) if listening => "ready",
         (Some(false), _) | (_, Some(false)) => "permission_required",
         _ => "starting",
     }
@@ -405,16 +422,18 @@ mod tests {
 
     #[test]
     fn listening_requires_verified_permissions_to_claim_ready() {
-        assert_eq!(readiness_after_listen(Some(true), Some(true)), "ready");
-        assert_eq!(readiness_after_listen(None, Some(true)), "starting");
+        assert_eq!(readiness(false, Some(true), Some(true)), "starting");
         assert_eq!(
-            readiness_after_listen(Some(true), Some(false)),
+            readiness(false, Some(false), Some(true)),
             "permission_required"
         );
+        assert_eq!(readiness(true, Some(true), Some(true)), "ready");
+        assert_eq!(readiness(true, None, Some(true)), "starting");
         assert_eq!(
-            readiness_after_listen(Some(false), None),
+            readiness(true, Some(true), Some(false)),
             "permission_required"
         );
+        assert_eq!(readiness(true, Some(false), None), "permission_required");
     }
 
     #[test]

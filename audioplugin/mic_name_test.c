@@ -9,7 +9,7 @@ static const AudioObjectPropertyAddress nameAddress = {
     'mrnm', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
 };
 static CFPropertyListRef stored;
-static unsigned writes, notifications;
+static unsigned writes, notifications, pluginNotifications;
 static Boolean failWrite;
 
 static void expect_string(AudioObjectPropertySelector selector, CFStringRef expected) {
@@ -40,7 +40,13 @@ static OSStatus write_storage(AudioServerPlugInHostRef host, CFStringRef key, CF
 
 static OSStatus changed(AudioServerPlugInHostRef host, AudioObjectID device, UInt32 count,
                         const AudioObjectPropertyAddress* address) {
-    assert(host == gHost && device == kObjectID_Device && count == 2);
+    assert(host == gHost);
+    if (device == kObjectID_PlugIn) {
+        assert(count == 1 && address[0].mSelector == nameAddress.mSelector);
+        ++pluginNotifications;
+        return noErr;
+    }
+    assert(device == kObjectID_Device && count == 2);
     assert(address[0].mSelector == kAudioObjectPropertyName && address[1].mSelector == nameAddress.mSelector);
     for (UInt32 i = 0; i < count; ++i) {
         assert(address[i].mScope == nameAddress.mScope && address[i].mElement == nameAddress.mElement);
@@ -127,7 +133,34 @@ int main(void) {
     assert(rename_mic(CFSTR(kDeviceName)) == noErr);
     expect_string(kAudioObjectPropertyName, CFSTR(kDeviceName));
     expect_string(kAudioDevicePropertyDeviceUID, CFSTR(kDeviceUID));
-    assert(writes == 3 && notifications == 3);
+    assert(writes == 3 && notifications == 3 && pluginNotifications == 3);
+
+    // The plug-in remains available while the device is absent from the list.
+    atomic_store(&gDeviceListed, false);
+    AudioServerPlugInCustomPropertyInfo props[2] = {0};
+    assert(MacRDPMic_GetPropertyData(gDriverRef, kObjectID_PlugIn, 0, &infoAddress, 0, NULL,
+                                     sizeof(props), &size, props) == noErr);
+    assert(size == sizeof(props) && props[0].mSelector == 'mrOS' && props[1].mSelector == 'mrnm');
+    assert(props[0].mPropertyDataType == kAudioServerPlugInCustomPropertyDataTypeCFPropertyList);
+    assert(props[1].mPropertyDataType == kAudioServerPlugInCustomPropertyDataTypeCFString);
+    AudioObjectPropertyAddress mode = nameAddress;
+    mode.mSelector = 'mrOS';
+    assert(MacRDPMic_IsPropertySettable(gDriverRef, kObjectID_PlugIn, 0, &mode, &writable) == noErr && writable);
+    assert(!MacRDPMic_HasProperty(gDriverRef, kObjectID_Device, 0, &mode));
+    assert(!MacRDPMic_HasProperty(gDriverRef, kObjectID_PlugIn, 0, &scoped));
+    CFStringRef hidden = CFSTR("Hidden mic");
+    assert(MacRDPMic_SetPropertyData(gDriverRef, kObjectID_PlugIn, 0, &mode, 0, NULL,
+                                     sizeof(hidden), &hidden) == kAudioHardwareIllegalOperationError);
+    assert(MacRDPMic_SetPropertyData(gDriverRef, kObjectID_PlugIn, 0, &nameAddress, 0, NULL,
+                                     sizeof(hidden), &hidden) == noErr);
+    CFStringRef readBack = NULL;
+    assert(MacRDPMic_GetPropertyData(gDriverRef, kObjectID_PlugIn, 0, &nameAddress, 0, NULL,
+                                     sizeof(readBack), &size, &readBack) == noErr);
+    assert(CFEqual(hidden, readBack) && !atomic_load(&gDeviceListed));
+    CFRelease(readBack);
+    assert(writes == 4 && notifications == 3 && pluginNotifications == 4);
+    atomic_store(&gDeviceListed, true);
+    expect_string(kAudioObjectPropertyName, hidden);
     CFRelease(gDeviceName);
     CFRelease(stored);
     puts("Microphone name tests passed");

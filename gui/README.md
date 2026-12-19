@@ -14,6 +14,17 @@ the server through `launchctl` and the shared `config.env`. TCC is unaffected �
 the Screen Recording / Accessibility grants belong to the macrdp *binary* (the
 API caller), and this controller needs none of them.
 
+## Interface language
+
+The status menu and settings sidebar share a language picker. The controller
+stores `interfaceLanguage` in its own preferences. Open windows and menus update
+without writing `config.env` or restarting the server. The server reads the
+preference when it sends a notification about failed automatic unlock attempts.
+
+See [Contributing translations](../docs/translations.md) for the resource layout,
+English fallback and checks. Keep diagnostic logs and command-line output in
+English so the controller can continue to recognize server messages.
+
 ## Build & install
 
 Prereq: build the server bundle (`../packaging/make-app.sh`). You do **not**
@@ -38,18 +49,13 @@ your own identifiers while keeping the same server. See the [camera build guide]
 
 ## First-run self-install
 
-The intended end-user flow is just: drag both apps from the DMG into
-`/Applications`, open the controller, click **Start**. On first Start the
-controller:
-
-1. **Locates `macrdp.app`** (sibling in the same folder, else `/Applications`,
-   else `~/Applications`).
-2. **Prompts for your macOS account password** and stores it in the Keychain
-   (the headless server reads it from there; written via `security` so there's
-   no read-time Keychain prompt).
-3. **Writes + loads the LaunchAgent** pointing at that server bundle.
-4. **Reminds you to grant** Screen Recording + Accessibility, with a button to
-   open the pane.
+Copy both apps to `/Applications` and open **macrdpController**. The
+[setup guide](../docs/user-manual.md#first-start) opens on first use and when access is missing unless reminders are disabled.
+**Start Server** looks for `macrdp.app` alongside the controller, then in
+`/Applications` and `~/Applications`. It asks for your Mac account password if
+needed, stores it in Keychain using `security` and installs the LaunchAgent.
+The first start leaves the agent launched by `bootstrap` running so it can
+finish presenting its permission prompt.
 
 No Terminal, no `install-launchagent.sh`. For unattended/MDM deploys there's a
 headless equivalent:
@@ -66,6 +72,33 @@ camera extension. Keep it running until macOS approval completes. It exits with
 0 on activation, 1 on error and 2 if macOS requires a reboot. This leaves the
 server and its redirection settings untouched.
 
+## Checking permissions
+
+The server publishes `permission-status.json` in `~/Library/Application Support/macrdp/`.
+The controller checks the running agent's PID and start time before using that report
+or writing `permission-request.json`. Requests target only the current process.
+
+**Recheck** asks the server to run its own executable in `--permission-probe` mode.
+This short-lived process checks both permissions and exits before initializing
+credentials, capture or the listener. If it sees a grant the running process cannot
+use yet, the controller marks that permission **Allowed, restart required**. The
+controller can then send a separate `apply` request after both grants are confirmed.
+The running agent rechecks grants and defers until connections, display restoration
+and delayed locking are finished. A stopped agent stays stopped. Manual **Restart
+Server…** disconnects active clients. A text-only denial can instead be retried
+once on the next connection after both live and fresh recording checks pass.
+
+Automatic restart requires PID 1 as the parent and an `XPC_SERVICE_NAME` matching
+the server's bundle identifier, including any custom `BUNDLE_PREFIX`. A process
+orphaned by a terminal can also have PID 1 as its parent. Without a matching
+label, restart the server manually after granting access.
+
+At startup the server requests at most one missing permission, starting with Screen
+Recording. It waits 24 hours before asking automatically for the same missing grant
+again. **Ask Again** opens the matching settings pane even if macOS suppresses the
+dialog. The server waits five seconds between manual requests for the same grant.
+**Open Settings** opens that pane without requesting access.
+
 ## Settings and display behavior
 
 ### Camera and microphone names
@@ -75,6 +108,11 @@ click **Save name**. **Reset to default** restores **Remote Camera** or **Remote
 refresh button reloads that device's actual name and discards edits in that
 field. These controls work even without an RDP session and leave unrelated
 settings drafts and the running RDP server alone.
+
+**Show microphone only during a session** hides the microphone until a
+client redirects it. It stays listed while a local app records from it. The
+latest driver lets you edit its name even when the device is hidden. Use
+**Update macrdp Microphone…** if the visibility control is disabled.
 
 Install the updated camera extension and microphone driver once. A controller
 built with `CAMERA_EXTENSION=1` carries both, so updating an older installation

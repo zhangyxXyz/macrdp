@@ -360,6 +360,20 @@ fn should_remap_click(remap_on: bool, ctrl: bool, cmd: bool, alt: bool, excluded
     remap_on && ctrl && !cmd && !alt && !excluded
 }
 
+/// A left-button event against the app-switcher HUD click latch: whether to
+/// swallow it, and the latch afterwards. A down on the switcher is swallowed
+/// and latched so its up is swallowed too. Any other down clears the latch, so
+/// a latch left by a lost up can't swallow a normal click's up (which would
+/// leave the button held on the Mac). An up is swallowed iff latched.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn switcher_click_step(latched: bool, down: bool, on_switcher: bool) -> (bool, bool) {
+    match (down, on_switcher) {
+        (true, true) => (true, true),
+        (true, false) => (false, false),
+        (false, _) => (latched, false),
+    }
+}
+
 /// Does a button-down bring the app under the cursor to the front? Only a
 /// plain left click does: right/middle clicks open menus in place, Cmd+click
 /// on a background window acts on it without activating its app, and
@@ -514,8 +528,8 @@ mod coord_tests {
     use super::{
         ainput_wheel_units, is_remappable_shortcut, layout_route, map_client_to_display,
         map_display_to_client, remove_switcher_selection, resync_plan, scroll_lines,
-        should_alt_q_quit, should_remap_click, wheel_delta, HeldKeys, LayoutRoute, ResyncPlan,
-        ResyncTrigger,
+        should_alt_q_quit, should_remap_click, switcher_click_step, wheel_delta, HeldKeys,
+        LayoutRoute, ResyncPlan, ResyncTrigger,
     };
 
     #[test]
@@ -804,6 +818,19 @@ mod coord_tests {
         assert!(should_remap_click(true, true, false, false, false));
     }
 
+    #[test]
+    fn switcher_click_latch_never_swallows_a_normal_clicks_up() {
+        // A click on the switcher: down and up both swallowed.
+        assert_eq!(switcher_click_step(false, true, true), (true, true));
+        assert_eq!(switcher_click_step(true, false, false), (true, false));
+        // The up after a switcher click was lost: the next normal down goes
+        // through and clears the latch, so its own up isn't swallowed.
+        assert_eq!(switcher_click_step(true, true, false), (false, false));
+        assert_eq!(switcher_click_step(false, false, false), (false, false));
+        // An up arriving over the switcher with no latch goes through.
+        assert_eq!(switcher_click_step(false, false, true), (false, false));
+    }
+
     fn approx(a: f64, b: f64) -> bool {
         (a - b).abs() < 0.5
     }
@@ -1087,6 +1114,16 @@ pub fn init_focus_observer() {
 
 #[cfg(not(target_os = "macos"))]
 pub fn init_focus_observer() {}
+
+/// Bounds how long every Accessibility call waits for its target app. Call
+/// once at startup. See `macos::bound_ax_calls`.
+#[cfg(target_os = "macos")]
+pub fn bound_ax_calls() {
+    macos::bound_ax_calls();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn bound_ax_calls() {}
 
 mod modifiers;
 #[cfg(any(target_os = "macos", test))]
@@ -1470,6 +1507,9 @@ mod macos {
         // on the very event that drives the context menu. Latching also keeps
         // `frontmost_is_excluded()` off the per-motion drag path entirely.
         left_click_remapped: bool,
+        // The held left button went down on the app-switcher HUD: the down was
+        // swallowed (it selected or switched apps instead), so its up is too.
+        switcher_click: bool,
         // Monotonic ms of the previous input event, for the idle-gap modifier
         // resync in `resync_modifiers_if_stale`. u64::MAX = no event yet.
         last_event_ms: u64,
@@ -1572,6 +1612,7 @@ mod macos {
                 keypad_keys: KeypadKeys::default(),
                 focus_in: FocusIn::default(),
                 left_click_remapped: false,
+                switcher_click: false,
                 last_event_ms: u64::MAX,
                 reset_request: super::modifier_reset_handle(),
                 layout,
@@ -1837,6 +1878,7 @@ mod macos {
                 // Regardless of whether a modifier was held (see the doc): a
                 // latch left by a Down whose Up never came.
                 self.left_click_remapped = false;
+                self.switcher_click = false;
             }
 
             // Only bother macOS when a modifier was actually released: our
@@ -2340,14 +2382,14 @@ mod macos {
             // Opt+` / Opt+Shift+` as an alternative within-app window-cycle
             // trigger (opt-in via --alt-backtick-switch), mirroring Cmd+`/Cmd+Shift+`.
             // No release-session bookkeeping needed here (unlike Opt+Tab above) —
-            // ax_cycle_windows_of_front acts immediately on each press.
+            // each press is one window step, run on the AX-action thread.
             if super::ALT_BACKTICK_SWITCH.load(std::sync::atomic::Ordering::Relaxed)
                 && opt
                 && !cmd
                 && !ctrl
                 && vk == VK_GRAVE
             {
-                ax_cycle_windows_of_front(shift);
+                queue_ax_action(AxAction::CycleWindows { reverse: shift });
                 return true;
             }
 
@@ -2358,7 +2400,7 @@ mod macos {
                 && !shift
                 && vk == VK_SPACE
             {
-                invoke_spotlight();
+                queue_ax_action(AxAction::Spotlight);
                 return true;
             }
 
@@ -2426,7 +2468,7 @@ mod macos {
                     true
                 }
                 (false, VK_SPACE) => {
-                    invoke_spotlight();
+                    queue_ax_action(AxAction::Spotlight);
                     true
                 }
                 (true, VK_3) => {
@@ -2451,11 +2493,11 @@ mod macos {
                 // default in some Windows versions, so it may need to
                 // be re-bound on the client side to reach us.
                 (false, VK_GRAVE) => {
-                    ax_cycle_windows_of_front(false);
+                    queue_ax_action(AxAction::CycleWindows { reverse: false });
                     true
                 }
                 (true, VK_GRAVE) => {
-                    ax_cycle_windows_of_front(true);
+                    queue_ax_action(AxAction::CycleWindows { reverse: true });
                     true
                 }
                 _ => false,
@@ -2626,9 +2668,41 @@ mod macos {
             // never evaluates the frontmost-app check itself.
             ev.set_flags(self.mouse_flags(self.left_down && self.left_click_remapped));
             ev.post(CGEventTapLocation::HID);
+
+            // Hovering an icon on the app-switcher HUD selects it, as in the
+            // native switcher. `hit_test` is one atomic load while no switcher
+            // is showing.
+            if !self.left_down {
+                if let Some(crate::switcher_hud::Hit::App(pid)) =
+                    crate::switcher_hud::hit_test(sx, sy)
+                {
+                    select_cycle_pid(pid, false);
+                }
+            }
         }
 
         fn button(&mut self, button: CGMouseButton, down: bool) {
+            // A left click on the app-switcher HUD switches to the app it's on
+            // (anywhere else on the panel does nothing), as in the native
+            // switcher. The click is swallowed, down and up, so it never
+            // reaches the window under the panel.
+            if matches!(button, CGMouseButton::Left) {
+                let hit = if down {
+                    crate::switcher_hud::hit_test(self.last_x, self.last_y)
+                        .filter(|_| cycle_session_active())
+                } else {
+                    None
+                };
+                let (swallow, latch) =
+                    super::switcher_click_step(self.switcher_click, down, hit.is_some());
+                self.switcher_click = latch;
+                if let Some(crate::switcher_hud::Hit::App(pid)) = hit {
+                    select_cycle_pid(pid, true);
+                }
+                if swallow {
+                    return;
+                }
+            }
             let etype = match (button, down) {
                 (CGMouseButton::Left, true) => CGEventType::LeftMouseDown,
                 (CGMouseButton::Left, false) => CGEventType::LeftMouseUp,
@@ -2991,7 +3065,8 @@ mod macos {
 
     /// Q pressed while the switcher is up: quit the HIGHLIGHTED app, like the
     /// native Cmd+Tab switcher, rather than whatever happens to be frontmost.
-    /// Each Tab step already activates the highlighted app, but posting Cmd+Q
+    /// Without the HUD each Tab step activates the highlighted app (with it,
+    /// only the release does), but posting Cmd+Q
     /// would race that activation and leave the quit app in the frozen
     /// snapshot (and the HUD). So: drop it from the snapshot, ask it to quit
     /// (`terminate` is a normal quit — unsaved-changes prompts still appear),
@@ -3048,17 +3123,48 @@ mod macos {
                 if hud {
                     crate::switcher_hud::show(apps, next_idx);
                 }
-                ax_make_frontmost(
-                    next_pid,
-                    super::UNMINIMIZE_ON_SWITCH.load(std::sync::atomic::Ordering::Relaxed),
-                    false,
-                );
+                if !defer_activation_to_commit() {
+                    activate_cycle_target(next_pid, false);
+                }
             }
             None => {
                 if hud {
                     crate::switcher_hud::hide();
                 }
             }
+        }
+        true
+    }
+
+    /// The pointer is on `pid`'s icon in the app-switcher HUD: select it
+    /// (hover), or select it and switch to it now (`commit`, a click), as
+    /// releasing the switcher's modifier would. Hover only moves the
+    /// highlight; the app comes forward on commit. Returns false when no
+    /// session is active or `pid` isn't in it. A later modifier release finds
+    /// no session and does nothing more.
+    fn select_cycle_pid(pid: libc::pid_t, commit: bool) -> bool {
+        let idx = {
+            let Ok(mut guard) = CYCLE_SESSION.lock() else {
+                return false;
+            };
+            let Some(session) = guard.as_mut() else {
+                return false;
+            };
+            let Some(idx) = session.snapshot.iter().position(|(_, _, p)| *p == pid) else {
+                return false;
+            };
+            if session.cursor_pid == pid && !commit {
+                return true;
+            }
+            session.cursor_pid = pid;
+            session.last_press_at = Instant::now();
+            idx
+        };
+        if commit {
+            tracing::debug!(pid, "app switcher: clicked an app");
+            commit_cycle_session();
+        } else if super::APP_SWITCHER_HUD.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::switcher_hud::advance(idx);
         }
         true
     }
@@ -3740,21 +3846,421 @@ mod macos {
             }
         }
         let cursor_pid = session.cursor_pid;
-        // On commit (Cmd release), re-assert the landed app and, if it has no
-        // window (e.g. Notes/Calendar/Mail with their window closed), reopen it so
-        // it surfaces — both gated to commit so apps merely cycled *through* aren't
-        // un-minimized or popped open. Un-minimize only when --unminimize-on-switch.
-        ax_make_frontmost(
-            cursor_pid,
+        // On commit (Cmd release), activate the landed app (with the HUD on this is
+        // the ONLY activation of the whole hold; without it, a re-assert of the
+        // last step) and, if it has no window (e.g. Notes/Calendar/Mail with their
+        // window closed), reopen it so it surfaces — both gated to commit so apps
+        // merely cycled *through* aren't un-minimized or popped open.
+        activate_cycle_target(cursor_pid, true);
+    }
+
+    /// With the on-screen HUD, a Tab press only moves the HUD's highlight and the
+    /// app is activated once, on release (`commit_cycle_session`) — the way native
+    /// Cmd+Tab works. Activating every app passed through made the Mac switch apps
+    /// and redraw on each press, so every step cost a large video frame and an AX
+    /// round trip into that app. Without the HUD the per-step activation stays:
+    /// it's the only feedback of where the cycle is.
+    fn defer_activation_to_commit() -> bool {
+        super::APP_SWITCHER_HUD.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Holds the newest value put in it; a put replaces one not yet taken.
+    /// The switcher's activation queue: only the app the user is on NOW is
+    /// worth activating, so a press that comes in while an earlier activation
+    /// is still running replaces any older one still waiting.
+    struct LatestSlot<T> {
+        value: std::sync::Mutex<Option<T>>,
+        ready: std::sync::Condvar,
+    }
+
+    impl<T> LatestSlot<T> {
+        const fn new() -> Self {
+            Self {
+                value: std::sync::Mutex::new(None),
+                ready: std::sync::Condvar::new(),
+            }
+        }
+
+        /// Store `v`, returning the value it replaced (if one was waiting).
+        fn put(&self, v: T) -> Option<T> {
+            let mut g = self.value.lock().unwrap_or_else(|e| e.into_inner());
+            let replaced = g.replace(v);
+            self.ready.notify_one();
+            replaced
+        }
+
+        /// Block until a value is there, and take it.
+        fn take(&self) -> T {
+            let mut g = self.value.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(v) = g.take() {
+                    return v;
+                }
+                g = self.ready.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    /// A switcher activation waiting for the activation thread.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct ActivationRequest {
+        pid: libc::pid_t,
+        landing: bool,
+    }
+
+    static ACTIVATION_REQUEST: LatestSlot<ActivationRequest> = LatestSlot::new();
+    static ACTIVATION_THREAD: std::sync::Once = std::sync::Once::new();
+    static ACTIVATION_THREAD_RUNNING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// A hotkey whose work is Accessibility calls into other apps, run on its
+    /// own thread rather than here: the input handler runs on the thread that
+    /// serves RDP (`main` polls the whole server with `block_on`), so a busy or
+    /// hung app held up every session and every new connection for as long as
+    /// its AX calls took (up to 1 s each since #401, and Cmd+` makes several).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum AxAction {
+        /// Cmd+` / Cmd+Shift+` (or Option with `--alt-backtick-switch`).
+        CycleWindows { reverse: bool },
+        /// Cmd+Space (or Option+Space with `--alt-space-spotlight`).
+        Spotlight,
+    }
+
+    /// Presses waiting for the AX-action thread at most. Unlike the switcher's
+    /// activation (only the newest matters), every press counts here: three
+    /// quick Cmd+` presses step three windows, so they queue in order. More
+    /// than this means the thread is stuck on an app; further presses are
+    /// dropped and logged rather than piling up.
+    const AX_ACTION_QUEUE: usize = 16;
+
+    /// How long the input path waits for a queued hotkey to finish before it
+    /// goes on. The old synchronous path raised the window (or clicked
+    /// Spotlight open) before the next key was handled, so keys typed right
+    /// after the hotkey went to the new window; waiting this long keeps that
+    /// order in the usual case (a few ms), and a slow app costs the server
+    /// thread at most this.
+    const AX_ACTION_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+
+    /// A press that waited longer than this behind a slow app is dropped
+    /// rather than run: the user has typed on, and opening Spotlight or raising
+    /// a window seconds later would take focus from what they're doing.
+    const AX_ACTION_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// A press on its way to the AX-action thread.
+    #[derive(Debug)]
+    struct QueuedAxAction {
+        action: AxAction,
+        queued: std::time::Instant,
+        /// Signalled when the action has run, for the brief wait in
+        /// [`queue_ax_action`].
+        done: std::sync::mpsc::SyncSender<()>,
+    }
+
+    static AX_ACTIONS: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<QueuedAxAction>>> =
+        std::sync::OnceLock::new();
+
+    /// Whether a press that has waited `waited` should be dropped rather than
+    /// run. Pure; unit-tested.
+    fn ax_action_is_stale(waited: std::time::Duration) -> bool {
+        waited > AX_ACTION_MAX_AGE
+    }
+
+    fn run_queued_ax_action(item: QueuedAxAction) {
+        let waited = item.queued.elapsed();
+        if ax_action_is_stale(waited) {
+            warn!(
+                action = ?item.action,
+                waited_ms = waited.as_millis() as u64,
+                "hotkey: dropped a press that waited too long behind a slow app"
+            );
+            return;
+        }
+        run_ax_action(item.action);
+        // The waiter may have gone on already; never block on it.
+        let _ = item.done.try_send(());
+    }
+
+    fn run_ax_action(action: AxAction) {
+        match action {
+            AxAction::CycleWindows { reverse } => {
+                ax_cycle_windows_of_front(reverse);
+            }
+            AxAction::Spotlight => invoke_spotlight(),
+        }
+    }
+
+    /// Run `action` on the AX-action thread, in order with earlier presses,
+    /// and wait up to [`AX_ACTION_WAIT`] for it so the keys after it keep their
+    /// order. Runs it here instead if that thread couldn't be started.
+    fn queue_ax_action(action: AxAction) {
+        let tx = AX_ACTIONS.get_or_init(|| {
+            spawn_ordered_worker("macrdp-hotkey-ax", AX_ACTION_QUEUE, run_queued_ax_action)
+        });
+        let Some(tx) = tx else {
+            run_ax_action(action);
+            return;
+        };
+        let (done, finished) = std::sync::mpsc::sync_channel(1);
+        let item = QueuedAxAction {
+            action,
+            queued: std::time::Instant::now(),
+            done,
+        };
+        match tx.try_send(item) {
+            Ok(()) => {
+                if finished.recv_timeout(AX_ACTION_WAIT).is_err() {
+                    debug!(
+                        ?action,
+                        "hotkey: still running after the wait (a slow app?); going on"
+                    );
+                }
+            }
+            Err(std::sync::mpsc::TrySendError::Full(item)) => warn!(
+                dropped = ?item.action,
+                "hotkey: the AX-action thread is still busy with earlier presses (an app not \
+                 answering?); dropped this one"
+            ),
+            Err(std::sync::mpsc::TrySendError::Disconnected(item)) => run_ax_action(item.action),
+        }
+    }
+
+    /// Start a thread named `name` that runs `run` on each value sent to the
+    /// returned sender, one at a time and in order, each inside its own
+    /// autorelease pool.
+    /// A panic in `run` is logged and the thread goes on. `None` if the thread
+    /// couldn't be started.
+    fn spawn_ordered_worker<T: Send + std::fmt::Debug + 'static>(
+        name: &str,
+        capacity: usize,
+        run: fn(T),
+    ) -> Option<std::sync::mpsc::SyncSender<T>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<T>(capacity);
+        let spawned = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                while let Ok(item) = rx.recv() {
+                    let label = format!("{item:?}");
+                    // The pool outside the unwind catch: a pool is only drained
+                    // when its closure returns, so a panic inside it would
+                    // leak what it holds.
+                    let panicked = objc2::rc::autoreleasepool(|_| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(item))).is_err()
+                    });
+                    if panicked {
+                        tracing::error!(item = %label, "worker thread: the work panicked; skipped it");
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => Some(tx),
+            Err(e) => {
+                warn!(error = %e, thread = name, "couldn't start a worker thread; running its work inline");
+                None
+            }
+        }
+    }
+
+    /// Activate a switcher target on the activation thread, not here. Every AX
+    /// call is a round trip into the target app, so an app that is busy (or
+    /// hung) used to hold up the input path, and every key and mouse event
+    /// behind it, until the call timed out. Requests are handled one at a time
+    /// in order, and a newer one replaces any still waiting.
+    fn activate_cycle_target(target_pid: libc::pid_t, landing: bool) {
+        ACTIVATION_THREAD.call_once(|| {
+            let spawned = std::thread::Builder::new()
+                .name("macrdp-switcher-activate".into())
+                .spawn(|| loop {
+                    let req = ACTIVATION_REQUEST.take();
+                    // A panic here would end the thread while
+                    // ACTIVATION_THREAD_RUNNING stays true, and the switcher
+                    // would never activate an app again. Log it and go on.
+                    let run =
+                        std::panic::AssertUnwindSafe(|| run_cycle_activation(req.pid, req.landing));
+                    if std::panic::catch_unwind(run).is_err() {
+                        tracing::error!(
+                            pid = req.pid,
+                            "app switcher: activating the app panicked; skipped it"
+                        );
+                    }
+                });
+            match spawned {
+                Ok(_) => {
+                    ACTIVATION_THREAD_RUNNING.store(true, std::sync::atomic::Ordering::Release)
+                }
+                Err(e) => warn!(
+                    error = %e,
+                    "app switcher: couldn't start the activation thread; activating inline"
+                ),
+            }
+        });
+        if !ACTIVATION_THREAD_RUNNING.load(std::sync::atomic::Ordering::Acquire) {
+            run_cycle_activation(target_pid, landing);
+            return;
+        }
+        if let Some(old) = ACTIVATION_REQUEST.put(ActivationRequest {
+            pid: target_pid,
+            landing,
+        }) {
+            debug!(
+                skipped_pid = old.pid,
+                pid = target_pid,
+                "app switcher: a newer selection replaced an activation still waiting"
+            );
+        }
+    }
+
+    /// AX-activate a switcher target and keep the front-app bookkeeping that
+    /// `effective_front_pid` relies on. `landing` = this is the app the user
+    /// released on (reopen it if windowless, always un-minimize it).
+    fn run_cycle_activation(target_pid: libc::pid_t, landing: bool) {
+        // Capture workspace's current value the first time we're about to make it
+        // go stale. After an AX activation, `frontmostApplication()` keeps
+        // returning whatever it returns *right now*, and that's the value
+        // `effective_front_pid` needs to recognize as lying. Only set if currently
+        // None — within a hold the first activation already captured it.
+        // SAFETY: NSWorkspace's frontmost query is documented thread-safe.
+        let workspace_front_pid = unsafe {
+            NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .map(|a| a.processIdentifier())
+                .unwrap_or(0)
+        };
+        {
+            let mut lie = WORKSPACE_LIE_FRONT
+                .lock()
+                .expect("workspace lie front mutex poisoned");
+            if lie.is_none() {
+                *lie = Some(workspace_front_pid);
+            }
+        }
+        // Per cycle step: un-minimize only with --unminimize-on-switch, and do
+        // NOT reopen windowless apps (commit-only, so apps cycled *through* don't
+        // pop windows).
+        let ax_err = ax_make_frontmost(
+            target_pid,
             super::UNMINIMIZE_ON_SWITCH.load(std::sync::atomic::Ordering::Relaxed),
-            true,
+            landing,
         );
+        if ax_err == AX_ERROR_SUCCESS {
+            *LAST_AX_ACTIVATED_PID
+                .lock()
+                .expect("last AX activated pid mutex poisoned") = Some(target_pid);
+            // Deliberately NOT promoted to MRU here: like native macOS, only the
+            // app you LAND on (Cmd release → commit_cycle_session) becomes
+            // most-recent. Promoting every step made a quick Alt+Tab after cycling
+            // through A→B→C jump to B instead of the previously focused app.
+            debug!(pid = target_pid, landing, "cycle_apps: AX activation ok");
+        } else {
+            warn!(
+                pid = target_pid,
+                landing,
+                ax_err,
+                "cycle_apps: AX activation failed — skipping (no relaunch fallback)"
+            );
+        }
+    }
+
+    /// Next cursor index in a switcher snapshot of `n` entries, given the
+    /// cursor's current index (None when the cursor app isn't in the snapshot:
+    /// land on the first entry going forward, the last going back).
+    fn cycle_next_index(n: usize, cursor_idx: Option<usize>, reverse: bool) -> usize {
+        debug_assert!(n > 0);
+        match cursor_idx {
+            Some(i) if reverse => (i + n - 1) % n,
+            Some(i) => (i + 1) % n,
+            None if reverse => n - 1,
+            None => 0,
+        }
+    }
+
+    /// Whether `pid` is still a live process. `kill(pid, 0)` is authoritative:
+    /// 0 if alive, ESRCH if gone; EPERM means it exists but isn't ours to signal.
+    fn pid_alive(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks for existence; nothing is delivered.
+        pid > 0 && unsafe { libc::kill(pid, 0) == 0 || *libc::__error() != libc::ESRCH }
+    }
+
+    /// A Tab press while the switcher is already up (its modifier held since the
+    /// session started). The snapshot is frozen for the whole hold, so the full
+    /// process scan of a fresh session (`proc_listallpids` plus a
+    /// NSRunningApplication lookup and liveness check per process, several hundred
+    /// on a typical Mac) bought nothing here; only the snapshot's own few pids are
+    /// checked for having quit. Returns false when there is no session to continue,
+    /// and the caller does the full path.
+    fn continue_cycle_session(reverse: bool) -> bool {
+        let current_release_gen = CMD_RELEASE_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+        let now = Instant::now();
+        let step = {
+            let Ok(mut guard) = CYCLE_SESSION.lock() else {
+                return false;
+            };
+            let Some(s) = guard.as_mut() else {
+                return false;
+            };
+            if s.cmd_release_gen != current_release_gen
+                || now.duration_since(s.last_press_at) >= CYCLE_RESUME_GRACE
+            {
+                return false;
+            }
+            let before = s.snapshot.len();
+            s.snapshot.retain(|(_, _, p)| pid_alive(*p));
+            let shrunk = s.snapshot.len() != before;
+            if s.snapshot.is_empty() {
+                *guard = None;
+                None
+            } else {
+                let n = s.snapshot.len();
+                let cursor_idx = s.snapshot.iter().position(|(_, _, p)| *p == s.cursor_pid);
+                let next_idx = cycle_next_index(n, cursor_idx, reverse);
+                let (bundle, _, pid) = s.snapshot[next_idx].clone();
+                s.cursor_pid = pid;
+                s.last_press_at = now;
+                // An app that quit mid-hold shifts the HUD's indices, so resend
+                // the whole list rather than an ADVANCE.
+                let apps: Option<Vec<(i32, String)>> = shrunk.then(|| {
+                    s.snapshot
+                        .iter()
+                        .map(|(_, name, pid)| (*pid, name.clone()))
+                        .collect()
+                });
+                Some((bundle, pid, next_idx, apps))
+            }
+        };
+        let hud = super::APP_SWITCHER_HUD.load(std::sync::atomic::Ordering::Relaxed);
+        let Some((bundle, pid, next_idx, apps)) = step else {
+            if hud {
+                crate::switcher_hud::hide();
+            }
+            debug!("cycle_apps: every app in the switcher has quit");
+            return true;
+        };
+        if hud {
+            match apps {
+                Some(apps) => crate::switcher_hud::show(apps, next_idx),
+                None => crate::switcher_hud::advance(next_idx),
+            }
+        }
+        // Pin the per-bundle MRU pid to the selected instance, so if the user
+        // cycles away and back the dedup keeps the same instance.
+        if bundle != "<no-bundle-id>" {
+            if let Ok(mut g) = mru_map().lock() {
+                g.insert(bundle.clone(), pid);
+            }
+        }
+        debug!(reverse, next_idx, target = %bundle, pid, "cycle_apps: continuing the hold");
+        if !defer_activation_to_commit() {
+            activate_cycle_target(pid, false);
+        }
+        true
     }
 
     /// Cycle to the next (or previous) regular-policy running app and
     /// activate it. Replaces Cmd+Tab / Cmd+Shift+Tab, which WindowServer
     /// won't fire for CGEvent-posted keystrokes.
     fn cycle_apps(reverse: bool) {
+        if continue_cycle_session(reverse) {
+            return;
+        }
         // SAFETY: NSWorkspace / NSRunningApplication are documented thread-
         // safe for these read-only queries.
         unsafe {
@@ -4064,22 +4570,11 @@ mod macos {
             // was a non-regular app like Spotlight that doesn't appear
             // in `regular`), land on the most-recent MRU entry as the
             // best-effort starting point.
-            let next_idx = match snapshot.iter().position(|(_, _, p)| *p == cursor_pid_in) {
-                Some(i) => {
-                    if reverse {
-                        (i + n - 1) % n
-                    } else {
-                        (i + 1) % n
-                    }
-                }
-                None => {
-                    if reverse {
-                        n - 1
-                    } else {
-                        0
-                    }
-                }
-            };
+            let next_idx = cycle_next_index(
+                n,
+                snapshot.iter().position(|(_, _, p)| *p == cursor_pid_in),
+                reverse,
+            );
             let (target_bundle, target_name, target_pid) = snapshot[next_idx].clone();
 
             // Save updated session so the next intra-hold press
@@ -4166,55 +4661,22 @@ mod macos {
             // is the same gesture the Dock uses internally. No
             // front-app-only block, and — critically — doesn't relaunch
             // dead processes.
-            // Capture workspace's current value the first time we're
-            // about to make it go stale. After this AX activation,
-            // `frontmostApplication()` will keep returning whatever
-            // it was returning *right now*, and that's the value
-            // `effective_front_pid` needs to recognize as lying.
-            // Only set if currently None — within a held-Cmd cycle the
-            // first activation already captured it; subsequent intra-
-            // cycle activations don't change what workspace is lying
-            // about.
-            {
-                let mut lie = WORKSPACE_LIE_FRONT
-                    .lock()
-                    .expect("workspace lie front mutex poisoned");
-                if lie.is_none() {
-                    *lie = Some(workspace_front_pid);
-                }
-            }
-            // Force-show: un-minimize the target on each cycle step too (when
-            // enabled), so a minimized app pops open as you Cmd+Tab to it rather
-            // than only on release. A brief de-miniaturize flicker is expected.
-            // Per cycle step: do NOT reopen windowless apps (that's commit-only,
-            // so apps cycled *through* don't pop windows).
-            let ax_err = ax_make_frontmost(
-                target_pid,
-                super::UNMINIMIZE_ON_SWITCH.load(std::sync::atomic::Ordering::Relaxed),
-                false,
-            );
-            if ax_err == AX_ERROR_SUCCESS {
-                *LAST_AX_ACTIVATED_PID
-                    .lock()
-                    .expect("last AX activated pid mutex poisoned") = Some(target_pid);
-                // Deliberately NOT promoted to MRU here: like native macOS,
-                // only the app you LAND on (Cmd release → commit_cycle_session)
-                // becomes most-recent. Promoting every step made a quick
-                // Alt+Tab after cycling through A→B→C jump to B (the last
-                // app passed through) instead of the previously focused app.
-                debug!(target = %target_bundle, pid = target_pid, "cycle_apps: AX activation ok");
-            } else {
-                warn!(
-                    target = %target_bundle,
-                    pid = target_pid,
-                    ax_err,
-                    "cycle_apps: AX activation failed — skipping (no relaunch fallback)"
-                );
+            // With the HUD on, this press only moved the highlight; the landed
+            // app is activated once, on release (`commit_cycle_session`).
+            if !defer_activation_to_commit() {
+                activate_cycle_target(target_pid, false);
             }
         }
     }
 
     const AX_ERROR_SUCCESS: i32 = 0;
+    /// kAXErrorCannotComplete: among other things, the target app didn't
+    /// answer within the messaging timeout.
+    const AX_ERROR_CANNOT_COMPLETE: i32 = -25204;
+    /// How long one AX call made by the app switcher waits for the target app
+    /// (macOS's default is 6 s). An app that takes longer is busy or hung, and
+    /// waiting longer only delays the next switch.
+    const SWITCHER_AX_TIMEOUT_SECS: f32 = 0.25;
     const AX_ERROR_ILLEGAL_ARGUMENT: i32 = -25201; // close enough — only used for null guard
 
     // Shared AX FFI surface used by the activation/window-cycling
@@ -4232,6 +4694,10 @@ mod macos {
     extern "C" {
         fn AXUIElementCreateApplication(pid: libc::pid_t) -> *mut std::ffi::c_void;
         fn AXUIElementCreateSystemWide() -> *mut std::ffi::c_void;
+        fn AXUIElementSetMessagingTimeout(
+            element: *mut std::ffi::c_void,
+            timeout_in_seconds: f32,
+        ) -> i32;
         fn AXUIElementGetPid(element: *mut std::ffi::c_void, pid: *mut libc::pid_t) -> i32;
         fn AXUIElementCopyElementAtPosition(
             application: *mut std::ffi::c_void,
@@ -4271,6 +4737,35 @@ mod macos {
             arr: *const std::ffi::c_void,
             idx: isize,
         ) -> *const std::ffi::c_void;
+    }
+
+    /// How long any other Accessibility call in macrdp waits for its target
+    /// app (macOS's default is 6 s). Many of them (Cmd+`, Cmd+Space, the
+    /// Ctrl→Cmd remap's front-app check, the switcher's front-app lookup) run
+    /// on the thread that serves RDP, so a hung app held up every session and
+    /// every new connection for 6 s per call. The switcher's activation sets
+    /// its own shorter limit on its elements, which wins over this one.
+    const AX_GLOBAL_TIMEOUT_SECS: f32 = 1.0;
+
+    /// Applies [`AX_GLOBAL_TIMEOUT_SECS`] to every Accessibility call this
+    /// process makes. Call once at startup.
+    pub(super) fn bound_ax_calls() {
+        // SAFETY: AXUIElementCreateSystemWide returns a new reference (or
+        // null), and setting the timeout on the system-wide element is the
+        // documented way to set it for all elements. The element is kept for
+        // the process's lifetime rather than released, so nothing can tie the
+        // setting to its lifetime.
+        let err = unsafe {
+            let system = AXUIElementCreateSystemWide();
+            if system.is_null() {
+                warn!("couldn't bound Accessibility calls: no system-wide element");
+                return;
+            }
+            AXUIElementSetMessagingTimeout(system, AX_GLOBAL_TIMEOUT_SECS)
+        };
+        if err != AX_ERROR_SUCCESS {
+            warn!(err, "couldn't bound Accessibility calls");
+        }
     }
 
     /// Gather "stranded" windows — ones sitting mostly off the display the RDP
@@ -4452,6 +4947,9 @@ mod macos {
         if app_ref.is_null() {
             return AX_ERROR_ILLEGAL_ARGUMENT;
         }
+        // A timeout set on an element covers only calls made on that element,
+        // so each window element below gets its own.
+        unsafe { AXUIElementSetMessagingTimeout(app_ref, SWITCHER_AX_TIMEOUT_SECS) };
 
         // Native Cmd+Tab unhides a hidden (Cmd+H) app when you switch to it.
         // AXFrontmost activates the process/menu bar but does NOT surface a
@@ -4472,6 +4970,7 @@ mod macos {
 
         let frontmost_attr = CFString::from_static_string("AXFrontmost");
         let true_val = CFBoolean::true_value();
+        let frontmost_started = Instant::now();
         let frontmost_err = unsafe {
             AXUIElementSetAttributeValue(
                 app_ref,
@@ -4479,6 +4978,24 @@ mod macos {
                 true_val.as_CFTypeRef() as CFTypeRef,
             )
         };
+        // Only a failure that took (nearly) the whole timeout is the app not
+        // answering; kAXErrorCannotComplete can also come back at once for other
+        // reasons, which shouldn't skip the window handling below.
+        let timed_out = frontmost_err == AX_ERROR_CANNOT_COMPLETE
+            && frontmost_started.elapsed().as_secs_f32() >= SWITCHER_AX_TIMEOUT_SECS * 0.8;
+        if timed_out {
+            // The app didn't answer in time: it's busy or hung. The request was
+            // delivered, so it may still come forward once it catches up, but
+            // every window call below would wait out the timeout too, and a
+            // reopen would only queue more work for it, so stop here.
+            warn!(
+                pid,
+                timeout_ms = (SWITCHER_AX_TIMEOUT_SECS * 1000.0) as u32,
+                "app switcher: the app didn't answer in time; skipped raising its window"
+            );
+            unsafe { CFRelease(app_ref as *const c_void) };
+            return frontmost_err;
+        }
 
         // Raise + main a window of the app. `kAXFrontmost` activates the
         // *process* (menu bar), but a window only surfaces if we raise one —
@@ -4511,6 +5028,7 @@ mod macos {
         let did_unminimize = std::cell::Cell::new(false);
         let min_attr = CFString::from_static_string("AXMinimized");
         let raise_and_main = |win: *mut c_void| unsafe {
+            AXUIElementSetMessagingTimeout(win, SWITCHER_AX_TIMEOUT_SECS);
             // Is this window minimized?
             let mut mv: CFTypeRef = ptr::null();
             let is_min =
@@ -4549,6 +5067,16 @@ mod macos {
             );
         };
 
+        // Only a real window counts. Finder reports its DESKTOP (an
+        // AXScrollArea) as AXFocusedWindow and lists it in AXWindows, so with
+        // no Finder window open we "raised" the desktop and never reopened
+        // Finder: switching to it showed nothing and it didn't take focus.
+        // Every window element gets the switcher's timeout before its first
+        // read; a timeout set on the app element doesn't cover its windows.
+        let is_real_window = |win: *mut c_void| unsafe {
+            AXUIElementSetMessagingTimeout(win, SWITCHER_AX_TIMEOUT_SECS);
+            ax_string_attr(win, "AXRole").as_deref() == Some("AXWindow")
+        };
         let mut raised_via: &str = "none";
         // Single-window attributes first (own a +1 retain → release after use).
         for attr in ["AXFocusedWindow", "AXMainWindow"] {
@@ -4558,13 +5086,18 @@ mod macos {
                 AXUIElementCopyAttributeValue(app_ref, a.as_concrete_TypeRef().cast(), &mut win)
             };
             if err == AX_ERROR_SUCCESS && !win.is_null() {
-                raise_and_main(win as *mut c_void);
+                let real = is_real_window(win as *mut c_void);
+                if real {
+                    raise_and_main(win as *mut c_void);
+                }
                 unsafe { CFRelease(win.cast()) };
-                raised_via = attr;
-                break;
+                if real {
+                    raised_via = attr;
+                    break;
+                }
             }
         }
-        // Fall back to the first window in AXWindows. Array elements are
+        // Fall back to the first real window in AXWindows. Array elements are
         // borrowed (not retained), so raise while the array is still alive.
         if raised_via == "none" {
             let a = CFString::new("AXWindows");
@@ -4573,11 +5106,13 @@ mod macos {
                 AXUIElementCopyAttributeValue(app_ref, a.as_concrete_TypeRef().cast(), &mut arr)
             };
             if err == AX_ERROR_SUCCESS && !arr.is_null() {
-                if unsafe { CFArrayGetCount(arr.cast()) } > 0 {
-                    let w = unsafe { CFArrayGetValueAtIndex(arr.cast(), 0) };
-                    if !w.is_null() {
+                let n = unsafe { CFArrayGetCount(arr.cast()) };
+                for i in 0..n {
+                    let w = unsafe { CFArrayGetValueAtIndex(arr.cast(), i) };
+                    if !w.is_null() && is_real_window(w as *mut c_void) {
                         raise_and_main(w as *mut c_void);
-                        raised_via = "AXWindows[0]";
+                        raised_via = "AXWindows";
+                        break;
                     }
                 }
                 unsafe { CFRelease(arr.cast()) };
@@ -4601,7 +5136,20 @@ mod macos {
         // through* don't pop windows; only fires when no window was found, so
         // apps that already surfaced one are untouched. `open` re-launches a
         // since-died bundle, but the user is switching *to* it, so that's fine.
-        if raised_via == "none" && reopen_if_windowless {
+        // Finder is the exception: its desktop is what native Cmd+Tab shows
+        // when no Finder window is open, so it's activated in place instead —
+        // a reopen would open a new window. AXFrontmost above silently fails
+        // on a windowless Finder, hence the SkyLight call.
+        let windowless_finder = raised_via == "none"
+            && reopen_if_windowless
+            && bundle_id.as_deref() == Some("com.apple.finder")
+            && crate::virtual_display::activate_without_windows(pid);
+        if windowless_finder {
+            debug!(
+                pid,
+                "ax_make_frontmost: activated windowless Finder without a window"
+            );
+        } else if raised_via == "none" && reopen_if_windowless {
             if let Some(b) = &bundle_id {
                 let _ = std::process::Command::new("/usr/bin/open")
                     .args(["-b", b])
@@ -4734,16 +5282,26 @@ mod macos {
             unsafe { CFRelease(app_ref as *const c_void) };
             return false;
         }
-        let count = unsafe { CFArrayGetCount(windows.cast()) };
-        if count < 2 {
+        // Real windows only: Finder lists its desktop (an AXScrollArea) in
+        // AXWindows, which would be a dead step in the cycle.
+        let raw_count = unsafe { CFArrayGetCount(windows.cast()) };
+        let current: Vec<AxRef> = (0..raw_count)
+            .map(|i| unsafe { CFArrayGetValueAtIndex(windows.cast(), i) })
+            .filter(|w| {
+                !w.is_null()
+                    && unsafe { ax_string_attr(*w as *mut c_void, "AXRole") }.as_deref()
+                        == Some("AXWindow")
+            })
+            .map(AxRef::retain)
+            .collect();
+        unsafe { CFRelease(windows.cast()) };
+        if current.len() < 2 {
             debug!(
                 pid,
-                count, "ax_cycle_windows_of_front: app has <2 windows — nothing to cycle"
+                count = current.len(),
+                "ax_cycle_windows_of_front: app has <2 windows — nothing to cycle"
             );
-            unsafe {
-                CFRelease(windows.cast());
-                CFRelease(app_ref as *const c_void);
-            }
+            unsafe { CFRelease(app_ref as *const c_void) };
             return false;
         }
 
@@ -4763,9 +5321,6 @@ mod macos {
         // raising the next z-order window puts it in front, so the following
         // press stepped straight back — Cmd+` ping-ponged between the top two
         // windows. Native macOS keeps a fixed order and visits every window.
-        let current: Vec<AxRef> = (0..count)
-            .map(|i| AxRef::retain(unsafe { CFArrayGetValueAtIndex(windows.cast(), i) }))
-            .collect();
         let ax_eq = |a: &AxRef, b: &AxRef| unsafe { CFEqual(a.0, b.0) } != 0;
         let mut order_guard = WINDOW_CYCLE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
         let stored = match order_guard.take() {
@@ -4840,10 +5395,7 @@ mod macos {
             "ax_cycle_windows_of_front"
         );
 
-        unsafe {
-            CFRelease(windows.cast());
-            CFRelease(app_ref as *const c_void);
-        }
+        unsafe { CFRelease(app_ref as *const c_void) };
         raise_err == AX_ERROR_SUCCESS
     }
 
@@ -5197,12 +5749,195 @@ mod macos {
     mod cycle_mru_tests {
         use super::*;
 
+        /// CYCLE_SESSION / MRU_BUNDLES are process-global; tests that touch
+        /// them hold this so they don't interleave.
+        static SESSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        /// The AX-action worker runs every queued press, in order, on its own
+        /// thread, and goes on after one panics: three quick Cmd+` presses
+        /// must step three windows, and one bad press mustn't stop the rest.
+        #[test]
+        fn ordered_worker_runs_every_item_in_order_and_survives_a_panic() {
+            static SEEN: std::sync::Mutex<Vec<(u32, String)>> = std::sync::Mutex::new(Vec::new());
+            fn record(n: u32) {
+                if n == 3 {
+                    panic!("a press that fails");
+                }
+                let name = std::thread::current().name().unwrap_or("").to_string();
+                SEEN.lock().unwrap().push((n, name));
+            }
+            let tx = spawn_ordered_worker("test-ordered-worker", 16, record).expect("thread");
+            for n in 1..=5 {
+                tx.try_send(n).unwrap();
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while SEEN.lock().unwrap().len() < 4 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let seen = SEEN.lock().unwrap().clone();
+            assert_eq!(
+                seen.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+                vec![1, 2, 4, 5],
+                "every press but the panicking one, in order"
+            );
+            assert!(
+                seen.iter().all(|(_, t)| t == "test-ordered-worker"),
+                "{seen:?}"
+            );
+        }
+
+        /// A press that sat behind a slow app for more than a second is dropped:
+        /// opening Spotlight or raising a window that late would take focus
+        /// from whatever the user has typed into since.
+        #[test]
+        fn a_press_that_waited_too_long_is_dropped() {
+            use std::time::Duration;
+            assert!(!ax_action_is_stale(Duration::from_millis(5)));
+            assert!(!ax_action_is_stale(AX_ACTION_MAX_AGE));
+            assert!(ax_action_is_stale(
+                AX_ACTION_MAX_AGE + Duration::from_millis(1)
+            ));
+            assert!(ax_action_is_stale(Duration::from_secs(4)));
+            // The input path's wait stays well below the drop age, so a press
+            // it gave up waiting for still runs if it comes soon after.
+            assert!(AX_ACTION_WAIT < AX_ACTION_MAX_AGE);
+        }
+
+        /// A worker stuck on one item doesn't make senders wait: once its
+        /// queue is full, a send is refused at once (the caller logs and drops
+        /// it), so the input path never blocks on a hung app.
+        #[test]
+        fn a_full_ordered_worker_refuses_instead_of_blocking() {
+            static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            fn wait_at_gate(_: u32) {
+                drop(GATE.lock().unwrap());
+            }
+            let hold = GATE.lock().unwrap();
+            let tx = spawn_ordered_worker("test-full-worker", 2, wait_at_gate).expect("thread");
+            // The first item is taken by the worker (stuck at the gate); two
+            // more fill the queue; the next is refused without waiting.
+            tx.try_send(1).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut refused = None;
+            for n in 2..10 {
+                match tx.try_send(n) {
+                    Ok(()) => {}
+                    Err(std::sync::mpsc::TrySendError::Full(v)) => {
+                        refused = Some(v);
+                        break;
+                    }
+                    Err(e) => panic!("{e:?}"),
+                }
+                assert!(std::time::Instant::now() < deadline);
+            }
+            assert!(matches!(refused, Some(3..=4)), "{refused:?}");
+            drop(hold);
+        }
+
+        /// The activation queue keeps only the newest request, and a waiting
+        /// taker wakes up for a put from another thread.
+        #[test]
+        fn latest_slot_keeps_only_the_newest() {
+            let slot: LatestSlot<u32> = LatestSlot::new();
+            assert_eq!(slot.put(1), None);
+            assert_eq!(slot.put(2), Some(1), "an unclaimed request is replaced");
+            assert_eq!(slot.take(), 2);
+            assert_eq!(slot.put(3), None, "a taken request isn't replaced");
+
+            let slot = std::sync::Arc::new(LatestSlot::<u32>::new());
+            let taker = {
+                let slot = slot.clone();
+                std::thread::spawn(move || slot.take())
+            };
+            std::thread::sleep(Duration::from_millis(20));
+            slot.put(7);
+            assert_eq!(taker.join().unwrap(), 7);
+        }
+
+        #[test]
+        fn cycle_next_index_wraps_both_ways() {
+            assert_eq!(cycle_next_index(3, Some(0), false), 1);
+            assert_eq!(cycle_next_index(3, Some(2), false), 0);
+            assert_eq!(cycle_next_index(3, Some(0), true), 2);
+            assert_eq!(cycle_next_index(3, Some(1), true), 0);
+            assert_eq!(cycle_next_index(3, None, false), 0);
+            assert_eq!(cycle_next_index(3, None, true), 2);
+            assert_eq!(cycle_next_index(1, Some(0), false), 0);
+        }
+
+        /// A press mid-hold walks the frozen snapshot without the full process
+        /// scan, drops apps that quit, and declines (falls back to the full
+        /// path) when the modifier was released since the session started.
+        #[test]
+        fn continuing_a_hold_skips_the_scan() {
+            let _g = SESSION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // pid 1 (launchd) and our parent are alive; 999_002 is above macOS's
+            // pid limit, so never alive. Neither live pid is a GUI app, so the
+            // per-step AX activation (HUD off in tests) just errors.
+            let live_a: libc::pid_t = 1;
+            let live_c: libc::pid_t = unsafe { libc::getppid() };
+            let gen = CMD_RELEASE_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+            let session = |cursor, cmd_release_gen| CycleSession {
+                snapshot: vec![
+                    ("test.cont.a".into(), "A".into(), live_a),
+                    ("test.cont.b".into(), "B".into(), 999_002),
+                    ("test.cont.c".into(), "C".into(), live_c),
+                ],
+                cursor_pid: cursor,
+                last_press_at: Instant::now(),
+                cmd_release_gen,
+            };
+
+            *CYCLE_SESSION.lock().unwrap() = None;
+            assert!(!continue_cycle_session(false), "no session: full path");
+
+            *CYCLE_SESSION.lock().unwrap() = Some(session(live_a, gen.wrapping_add(1)));
+            assert!(
+                !continue_cycle_session(false),
+                "modifier released: full path"
+            );
+            assert_eq!(
+                CYCLE_SESSION.lock().unwrap().as_ref().unwrap().cursor_pid,
+                live_a
+            );
+
+            *CYCLE_SESSION.lock().unwrap() = Some(session(live_a, gen));
+            assert!(continue_cycle_session(false));
+            {
+                let g = CYCLE_SESSION.lock().unwrap();
+                let s = g.as_ref().unwrap();
+                assert_eq!(s.snapshot.len(), 2, "the quit app is dropped");
+                assert_eq!(s.cursor_pid, live_c, "A → C, skipping the quit B");
+            }
+            assert!(continue_cycle_session(false));
+            assert_eq!(
+                CYCLE_SESSION.lock().unwrap().as_ref().unwrap().cursor_pid,
+                live_a
+            );
+            assert!(continue_cycle_session(true));
+            assert_eq!(
+                CYCLE_SESSION.lock().unwrap().as_ref().unwrap().cursor_pid,
+                live_c
+            );
+
+            // Every app gone: the session ends.
+            *CYCLE_SESSION.lock().unwrap() = Some(CycleSession {
+                snapshot: vec![("test.cont.b".into(), "B".into(), 999_002)],
+                cursor_pid: 999_002,
+                last_press_at: Instant::now(),
+                cmd_release_gen: gen,
+            });
+            assert!(continue_cycle_session(false));
+            assert!(CYCLE_SESSION.lock().unwrap().is_none());
+        }
+
         /// Only the app you LAND on (commit) becomes most-recent — apps passed
         /// through mid-cycle must not, so a quick Alt+Tab afterwards goes back
         /// to the app you were in before, like native macOS. One test because
         /// MRU_BUNDLES / CYCLE_SESSION are process-global.
         #[test]
         fn commit_promotes_only_the_landed_app() {
+            let _g = SESSION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             const A: &str = "test.cycle.a";
             const B: &str = "test.cycle.b";
             const C: &str = "test.cycle.c";
@@ -5422,10 +6157,10 @@ mod macos {
     }
 }
 
-/// Probe whether this process has Accessibility (AX) permission, prompting if
-/// not. Without it, posted CGEvents are silently dropped by the WindowServer.
+/// Only explicit requests should present the system Accessibility dialog.
+/// A passive check uses the no-options API and never asks for permission.
 #[cfg(target_os = "macos")]
-pub fn ensure_accessibility_access() -> bool {
+pub fn accessibility_access(prompt: bool) -> bool {
     use core_foundation::base::TCFType;
     use core_foundation::boolean::CFBoolean;
     use core_foundation::dictionary::CFDictionary;
@@ -5434,7 +6169,12 @@ pub fn ensure_accessibility_access() -> bool {
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
+        fn AXIsProcessTrusted() -> bool;
         fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+    }
+
+    if !prompt {
+        return unsafe { AXIsProcessTrusted() };
     }
 
     // kAXTrustedCheckOptionPrompt — passing true makes macOS surface the
@@ -5443,9 +6183,4 @@ pub fn ensure_accessibility_access() -> bool {
     let value = CFBoolean::true_value();
     let opts = CFDictionary::from_CFType_pairs(&[(key, value)]);
     unsafe { AXIsProcessTrustedWithOptions(opts.as_concrete_TypeRef().cast()) }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn ensure_accessibility_access() -> bool {
-    true
 }

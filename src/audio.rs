@@ -498,16 +498,26 @@ async fn open_screen_audio(
 ) -> anyhow::Result<(CaptureStream, usize)> {
     use anyhow::{anyhow, Context};
     use screencapturekit::async_api::{AsyncSCShareableContent, AsyncSCStream};
-    use screencapturekit::prelude::{SCContentFilter, SCStreamConfiguration, SCStreamOutputType};
+    use screencapturekit::prelude::{
+        CMTime, SCContentFilter, SCStreamConfiguration, SCStreamOutputType,
+    };
+    // Audio can start before video. Do not let it independently trigger
+    // ScreenCaptureKit's permission prompt on each reconnect.
+    anyhow::ensure!(
+        crate::permissions::screen_allowed(),
+        "Screen Recording permission is not granted"
+    );
     let display = if let Some(weak) = virtual_display {
         let shared = weak.upgrade().context("video display manager retired")?;
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 anyhow::ensure!(is_current(), "audio session retired");
                 if crate::display_session::audio_ready() {
-                    let content = AsyncSCShareableContent::get()
-                        .await
-                        .map_err(|e| anyhow!("SCShareableContent for audio: {e:?}"))?;
+                    let content = AsyncSCShareableContent::get().await.map_err(|e| {
+                        crate::capture::screen_recording_denied(anyhow!(
+                            "SCShareableContent for audio: {e:?}"
+                        ))
+                    })?;
                     let displays = content.displays();
                     let ids: Vec<_> = displays.iter().map(|d| d.display_id()).collect();
                     let id = shared.lock().unwrap().resolve_ready_audio(&ids);
@@ -527,7 +537,9 @@ async fn open_screen_audio(
         )
         .await
         .context("audio display enumeration exceeded 8 seconds")?
-        .map_err(|e| anyhow!("SCShareableContent for audio: {e:?}"))?;
+        .map_err(|e| {
+            crate::capture::screen_recording_denied(anyhow!("SCShareableContent for audio: {e:?}"))
+        })?;
         content
             .displays()
             .into_iter()
@@ -544,14 +556,20 @@ async fn open_screen_audio(
         .with_display(&display)
         .with_excluding_windows(&[])
         .build();
+    // SCK always captures video too. This stream only reads audio, so
+    // avoid capturing and dropping full-size images at the refresh rate.
+    let min_frame_interval = CMTime::new(1, 1);
     let config = SCStreamConfiguration::new()
         .with_captures_audio(true)
         .with_sample_rate(SCK_SAMPLE_RATE as i32)
-        .with_channel_count(CHANNELS as i32);
+        .with_channel_count(CHANNELS as i32)
+        .with_width(2)
+        .with_height(2)
+        .with_minimum_frame_interval(&min_frame_interval);
     let stream = AsyncSCStream::new(&filter, &config, 2, SCStreamOutputType::Audio);
-    stream
-        .start_capture()
-        .map_err(|e| anyhow!("ScreenCaptureKit start_capture: {e:?}"))?;
+    stream.start_capture().map_err(|e| {
+        crate::capture::screen_recording_denied(anyhow!("ScreenCaptureKit start_capture: {e:?}"))
+    })?;
     Ok((
         CaptureStream::Screen(stream, false),
         SCK_SAMPLE_RATE as usize,

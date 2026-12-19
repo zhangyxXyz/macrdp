@@ -26,11 +26,13 @@ let package = Package(
             name: "macrdptray",
             dependencies: ["ConfigSupport", "DeviceNameSupport"],
             path: "Sources/macrdptray",
+            resources: [.copy("Localizations")],
             linkerSettings: [.linkedFramework("SystemExtensions")]
         ),
         .target(name: "ConfigSupport"),
         .target(name: "DeviceNameSupport"),
         .executableTarget(name: "ConfigSupportTests", dependencies: ["ConfigSupport", "DeviceNameSupport"], path: "Tests/ConfigSupportTests"),
+        .testTarget(name: "macrdptrayTests", dependencies: ["macrdptray", "ConfigSupport"]),
         .executableTarget(name: "macrdphud", path: "Sources/macrdphud"),
         .executableTarget(name: "macrdpshield", path: "Sources/macrdpshield"),
         .executableTarget(

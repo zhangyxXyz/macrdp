@@ -28,7 +28,9 @@ mod clipboard_io;
 #[cfg(test)]
 mod clipboard_protocol_tests;
 mod clipboard_rich;
+mod command;
 mod config;
+mod config_bool;
 mod conn_hooks;
 #[cfg(test)]
 mod conn_test;
@@ -58,6 +60,8 @@ mod main_display;
 mod monitor_layout;
 mod multi_monitor;
 mod multitransport;
+#[cfg(any(target_os = "macos", test))]
+mod permissions;
 mod proxy_v2;
 mod rdpdr;
 mod reaper;
@@ -70,6 +74,8 @@ mod session_lock;
 mod shield;
 mod stats;
 mod switcher_hud;
+#[cfg(any(target_os = "macos", test))]
+mod ui_language;
 mod usb_redirect;
 mod version;
 mod videotoolbox;
@@ -120,7 +126,7 @@ use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
 use crate::capture::{primary_display_size, CaptureDisplay};
-use crate::input::{ensure_accessibility_access, MacInputHandler};
+use crate::input::MacInputHandler;
 
 const FALLBACK_WIDTH: u16 = 1280;
 const FALLBACK_HEIGHT: u16 = 720;
@@ -199,30 +205,14 @@ fn primary_screen_geometry() -> ((f64, f64), (f64, f64)) {
     ((0.0, 0.0), (0.0, 0.0))
 }
 
-#[cfg(target_os = "macos")]
-fn ensure_screen_recording_access() -> bool {
-    use core_graphics::access::ScreenCaptureAccess;
-    let tcc = ScreenCaptureAccess;
-    if tcc.preflight() {
-        info!("Screen Recording permission already granted");
-        return true;
-    }
-    warn!(
-        "Screen Recording permission NOT granted. macrdp will appear in \
-         System Settings → Privacy & Security → Screen Recording. Enable it, \
-         then RESTART macrdp (TCC grants only take effect on next launch)."
-    );
-    // request() registers the binary with TCC and opens the prompt; the
-    // returned bool reflects current state, which is still false on first run.
-    let _ = tcc.request();
-    false
-}
-
 #[derive(Parser, Debug)]
 #[command(
     name = "macrdp",
     about = "Native RDP server for macOS",
-    version = version::version()
+    version = version::version(),
+    // Repeated scalar flags take the last value. Explicit setting conflicts
+    // in config.env are checked separately before parsing the final argv.
+    args_override_self = true
 )]
 struct Args {
     /// Address to bind. Defaults to loopback only — pass `0.0.0.0:3390`
@@ -301,8 +291,8 @@ struct Args {
     #[arg(long)]
     keychain: bool,
 
-    /// Read the password from this file instead of prompting (one trailing
-    /// newline is stripped). Keeps the password out of `ps` and shell history
+    /// Read the password from this file (UTF-8 BOM and trailing line endings
+    /// stripped). Keeps the password out of `ps` and shell history
     /// for headless / launchd runs where the Keychain is not an option. The
     /// file must belong to the user running macrdp and give no access to
     /// group or others (mode 0600 or 0400); otherwise startup fails.
@@ -957,8 +947,9 @@ struct Args {
     /// Show a visual app-switcher overlay (icon row) on the remote during Cmd+Tab
     /// / Option+Tab, like macOS's native switcher. Off by default. macrdp spawns a
     /// small helper process that draws a real on-screen panel; ScreenCaptureKit
-    /// captures it, so the client sees it. The switch behaves identically with or
-    /// without this — it only adds the HUD. macOS-only.
+    /// captures it, so the client sees it. With it, a Tab press only moves the
+    /// highlight and the app switches once, on release (like native Cmd+Tab);
+    /// without it, every press switches to the app it lands on. macOS-only.
     #[arg(long = "app-switcher-hud")]
     app_switcher_hud: bool,
 
@@ -1236,7 +1227,9 @@ const MAX_PASSWORD_FILE_BYTES: usize = 4096;
 /// user that runs macrdp and must give no access to group or others (mode
 /// 0600 or 0400), as ssh requires for private keys, and on macOS must have no
 /// access control list; otherwise it is refused.
-/// One trailing `\n` (or `\r\n`) is stripped; an empty password is an error.
+/// Trailing line endings (`\n`, `\r\n`, `\r`, any number) and a UTF-8
+/// byte-order mark at the start are stripped, as editors add them; an empty
+/// password is an error.
 /// The bytes are read into one buffer of a fixed size that is never
 /// reallocated, so no unzeroized copy of the password is left on the heap.
 fn read_password_file(path: &Path) -> Result<Zeroizing<String>> {
@@ -1305,11 +1298,12 @@ fn read_password_file(path: &Path) -> Result<Zeroizing<String>> {
             ));
         }
     };
-    if s.ends_with('\n') {
+    while s.ends_with(['\n', '\r']) {
         s.pop();
-        if s.ends_with('\r') {
-            s.pop();
-        }
+    }
+    if s.starts_with('\u{feff}') {
+        // In place: no copy of the password is made.
+        s.remove(0);
     }
     if s.is_empty() {
         return Err(anyhow!("password file {} is empty", path.display()));
@@ -1887,7 +1881,7 @@ const _: () = assert!(AUTO_UNLOCK_MAX_SUBMISSIONS < 3);
 /// without touching the real shared [`AUTO_UNLOCK_SUBMISSIONS`] counter.
 fn try_reserve_submission(counter: &std::sync::atomic::AtomicU32, max: u32) -> bool {
     counter
-        .fetch_update(
+        .try_update(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
             |n| (n < max).then_some(n + 1),
@@ -1928,12 +1922,15 @@ fn alert_auto_unlock_gave_up() {
         .arg("/System/Library/Sounds/Basso.aiff")
         .status();
     let _ = std::process::Command::new("/usr/bin/osascript")
+        // Keep localized text out of the AppleScript source.
         .args([
             "-e",
-            "display notification \"auto-unlock stopped after repeated failures — the \
-             screen may need to be unlocked manually\" with title \"macrdp\" sound name \
-             \"Basso\"",
+            r#"on run argv
+display notification (item 1 of argv) with title "macrdp" sound name "Basso"
+end run"#,
+            "--",
         ])
+        .arg(ui_language::unlock_alert())
         .status();
 }
 #[cfg(not(target_os = "macos"))]
@@ -2468,7 +2465,18 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
         // release the only desktop while physical restoration is unresolved.
         let mut recovery_display_lease = None;
         let mut reconcile = false;
+        let mut overlay_work = None;
         loop {
+            // Idle permission restarts must wait through physical restoration,
+            // even when the entire connection fit between watcher polls. A
+            // delayed lock or window gather also retains its own clone.
+            if was_zero
+                && !reconcile
+                && recovery_display_lease.is_none()
+                && !restore_state.pending_failure()
+            {
+                drop(overlay_work.take());
+            }
             if !reconcile {
                 if recovery_display_lease.is_some() {
                     tokio::select! {
@@ -2516,6 +2524,9 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                 was_zero = false;
             }
             info!(label, was_zero, now_zero, count, "overlay watcher woke");
+            if was_zero != now_zero && overlay_work.is_none() {
+                overlay_work = Some(Arc::new(tracker.overlay_work.clone().read_owned().await));
+            }
             match (was_zero, now_zero) {
                 (true, false) => {
                     tokio::time::sleep(CONNECT_DEBOUNCE).await;
@@ -2584,7 +2595,9 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                             if restore_windows {
                                 let current_tracker = tracker.clone();
                                 let current_transitions = transitions.clone();
+                                let task_work = overlay_work.clone();
                                 std::thread::spawn(move || {
+                                    let _lease = task_work;
                                     if current_transitions.is_stopping()
                                         || current_tracker.count.load(Ordering::SeqCst) == 0
                                     {
@@ -2890,7 +2903,9 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                         if restore_windows {
                             let current_tracker = tracker.clone();
                             let current_transitions = transitions.clone();
+                            let task_work = overlay_work.clone();
                             std::thread::spawn(move || {
+                                let _lease = task_work;
                                 if current_transitions.is_stopping()
                                     || current_tracker.count.load(Ordering::SeqCst) > 0
                                 {
@@ -2927,7 +2942,9 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                         });
                         let runtime = tokio::runtime::Handle::current();
                         let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+                        let task_work = overlay_work.clone();
                         std::thread::spawn(move || {
+                            let _lease = task_work;
                             let _display_lease = lock_display_lease;
                             let completion = lock.run(prelocked, || {
                                 if !restart_after_lock { return; }
@@ -2999,9 +3016,10 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
 /// `CGVirtualDisplay initWithDescriptor:` runs on that thread, and
 /// boosting it broke SCK's display enumeration — SCK couldn't see the
 /// freshly-registered virtual display for up to a minute on mstsc
-/// connection attempts. Workers-only works because the actual async
-/// work happens on workers; main thread just sits in
-/// `Runtime::block_on`.
+/// connection attempts. Note that the RDP server future itself is not on a
+/// worker: `block_on` polls it on the main thread, so the accept loop, the
+/// client loops (wire writes included) and the input handler run there,
+/// unboosted. Tasks spawned onto the runtime run on the boosted workers.
 ///
 /// `pthread_set_qos_class_self_np` has been stable since macOS 10.10
 /// (2014). Best-effort: errors are silently ignored — losing the boost
@@ -3025,8 +3043,7 @@ fn boost_thread_qos() {
 }
 
 fn main() -> Result<()> {
-    // One-shot helper mode for the virtual display (see
-    // `virtual_display::SELECT_MODE_ARG`); never reaches the server.
+    // One-shot helpers exit before config, credentials, runtime or server setup.
     #[cfg(target_os = "macos")]
     {
         let mut argv = std::env::args().skip(1);
@@ -3035,6 +3052,7 @@ fn main() -> Result<()> {
                 let spec = argv.next().unwrap_or_default();
                 std::process::exit(virtual_display::run_select_mode_helper(&spec));
             }
+            Some(permissions::PROBE_ARG) => std::process::exit(permissions::run_probe()),
             // --multi-monitor's display arrangement (see
             // `virtual_display::arrange_displays`).
             Some(virtual_display::ARRANGE_ARG) => {
@@ -3215,6 +3233,7 @@ fn effective_config(args: &Args) -> serde_json::Value {
         "primary_mode": if args.detach_primary { "detach" } else if args.capture_primary { "capture" } else if args.shield_primary { "shield" } else { "none" },
         "hidpi": args.hidpi, "fps": args.fps.unwrap_or(if args.enable_h264 { 60 } else { 15 }),
         "enable_h264": args.enable_h264, "bitrate": args.bitrate,
+        "cursor_scale": args.cursor_scale, "audio_remote_only": args.audio_remote_only,
         "h264_max_unacked_frames_requested": args.h264_max_unacked_frames,
         "h264_max_unacked_frames": if args.enable_h264 { args.h264_max_unacked_frames } else { 0 },
         "capture_nv12_requested": args.capture_nv12,
@@ -3296,16 +3315,27 @@ fn parse_max_client_size(spec: &str) -> Result<(u16, u16), String> {
 
 #[cfg(test)]
 fn args_from_config(path: &Path) -> Result<Args> {
+    args_from_config_with_notes(path).map(|(args, _)| args)
+}
+
+#[cfg(test)]
+fn args_from_config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
     let document = config::Document::read(path)?;
     document.ensure_valid()?;
     let args = args_from_config_values(path, &document)?;
     validate_config_args(&args)?;
-    Ok(args)
+    Ok((args, document.warnings))
 }
 
+/// Translate the validated document into CLI arguments. Both real startup
+/// and --check-config use this path without writing process environment.
 fn args_from_config_values(path: &Path, document: &config::Document) -> Result<Args> {
     let cfg = &document.values;
-    let on = |key: &str, default: bool| cfg.get(key).map(|v| v == "1").unwrap_or(default);
+    let on = |key: &str, default: bool| {
+        cfg.get(key)
+            .and_then(|v| config_bool::parse(v))
+            .unwrap_or(default)
+    };
     let get =
         |key: &str, default: &str| cfg.get(key).cloned().unwrap_or_else(|| default.to_string());
 
@@ -3467,8 +3497,12 @@ fn args_from_config_values(path: &Path, document: &config::Document) -> Result<A
         } else if on("VD_HIDPI", false) {
             argv.push("--virtual-display-hidpi".into());
         }
-        // Back-compat: old configs set CAPTURE_PRIMARY=1 with no PRIMARY_MODE.
-        let mut primary_mode = get("PRIMARY_MODE", "none");
+        // Back-compat: old configs set CAPTURE_PRIMARY=1 with no PRIMARY_MODE
+        // (or with PRIMARY_MODE=none, as the example config has it).
+        let mut primary_mode = get("PRIMARY_MODE", "none").trim().to_ascii_lowercase();
+        if primary_mode.is_empty() {
+            primary_mode = "none".to_string();
+        }
         if primary_mode == "none" && on("CAPTURE_PRIMARY", false) {
             primary_mode = "capture".to_string();
         }
@@ -3476,7 +3510,8 @@ fn args_from_config_values(path: &Path, document: &config::Document) -> Result<A
             "detach" => argv.push("--detach-primary".into()),
             "capture" => argv.push("--capture-primary".into()),
             "shield" => argv.push("--shield-primary".into()),
-            _ => {}
+            "none" => {}
+            _ => unreachable!("PRIMARY_MODE validated by config::Document"),
         }
     }
     if let Some(layout) = cfg.get("KEYBOARD_LAYOUT") {
@@ -3523,18 +3558,24 @@ fn args_from_config_values(path: &Path, document: &config::Document) -> Result<A
         argv.push("--resolution-policy".into());
         argv.push(policy.clone());
     }
-    if let Some(live) = cfg.get("LIVE_RESIZE") {
-        argv.push(format!("--live-resize={}", live == "1"));
+    if let Some(live) = cfg.get("LIVE_RESIZE").and_then(|v| config_bool::parse(v)) {
+        argv.push(format!("--live-resize={live}"));
     }
 
     // BITRATE (H.264 ceiling, Mbit/s), the dedicated key. When set it is
     // AUTHORITATIVE: any `--bitrate N` left in EXTRA_FLAGS is dropped below, so
-    // clap never sees a duplicated `--bitrate` (which it rejects with an error
-    // rather than taking the last). Unset/empty → EXTRA_FLAGS or the default (6).
+    // stale values cannot interfere. Unset/empty → EXTRA_FLAGS or the default (6).
     let bitrate = cfg.get("BITRATE").filter(|b| !b.is_empty());
 
-    // EXTRA_FLAGS: space-separated escape hatch, appended verbatim — except a
-    // `--bitrate <val>` pair is skipped when the dedicated BITRATE key is set.
+    // CURSOR_SCALE (pointer size multiplier), same rule as BITRATE: when set,
+    // drop any `--cursor-scale <v>` or `--cursor-scale=<v>` from EXTRA_FLAGS.
+    let cursor_scale = cfg
+        .get("CURSOR_SCALE")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    // EXTRA_FLAGS: space-separated escape hatch, appended verbatim — except
+    // dedicated-key flags are skipped when their dedicated key is set.
     if !document.extra_flags.is_empty() {
         let mut toks = document.extra_flags.iter().map(String::as_str);
         while let Some(tok) = toks.next() {
@@ -3545,12 +3586,25 @@ fn args_from_config_values(path: &Path, document: &config::Document) -> Result<A
             if bitrate.is_some() && tok.starts_with("--bitrate=") {
                 continue;
             }
+            if cursor_scale.is_some() {
+                if tok == "--cursor-scale" {
+                    toks.next(); // consume its value so it isn't pushed either
+                    continue;
+                }
+                if tok.starts_with("--cursor-scale=") {
+                    continue;
+                }
+            }
             argv.push(tok.to_string());
         }
     }
     if let Some(bitrate) = bitrate {
         argv.push("--bitrate".into());
         argv.push(bitrate.clone());
+    }
+    if let Some(scale) = cursor_scale {
+        argv.push("--cursor-scale".into());
+        argv.push(scale.to_string());
     }
 
     // Re-parse through clap so every value is validated exactly as a CLI arg
@@ -3621,6 +3675,11 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
     if let Some(document) = &document {
         document.apply_environment();
     }
+    // Deprecated flags given directly on the command line.
+    let config_notes = config::deprecated_flag_notes(
+        &std::env::args().collect::<Vec<_>>(),
+        config::DEPRECATED_FLAGS,
+    );
 
     // Research spike (Phase-1b USB-redirection go/no-go): run the UserHCI probe
     // and exit before any server/auth/capture setup. Requires the signed+
@@ -3663,6 +3722,9 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         for warning in &document.warnings {
             warn!("configuration: {warning}");
         }
+    }
+    for note in config_notes {
+        warn!("{note}");
     }
     info!(version = version::version(), "macrdp starting");
     for w in &log_notices {
@@ -3769,9 +3831,9 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
     let cleanup_detach = detached_primary.clone();
     let cleanup_capture = captured_primary.clone();
     let cleanup_shield = shielded_primary.clone();
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        info!("shutdown signal received — exiting");
+    // Signal and idle permission restarts can race. Run the same cleanup
+    // exactly once, before process::exit bypasses the display guards' Drop.
+    let cleanup = async move {
         cleanup_transitions.request_shutdown();
         audio::shutdown();
         let started = std::time::Instant::now();
@@ -3819,6 +3881,22 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         // here, or a signal stop strands them pointing at the dead server.
         rdpdr::shutdown_cleanup();
         std::process::exit(0);
+    };
+    // The permission monitor owns the idle guards until cleanup exits.
+    // Both callers run off the async workers so they can wait for the
+    // serialized display cleanup and File Provider shutdown.
+    let runtime = tokio::runtime::Handle::current();
+    let pending = std::sync::Mutex::new(Some(cleanup));
+    let shutdown = Arc::new(move || {
+        if let Some(cleanup) = pending.lock().expect("shutdown mutex poisoned").take() {
+            runtime.block_on(cleanup);
+        }
+    });
+    let on_signal = shutdown.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        info!("shutdown signal received — exiting");
+        let _ = tokio::task::spawn_blocking(move || on_signal()).await;
     });
 
     // Credentials first (#266): read and check the password BEFORE any setup
@@ -3931,32 +4009,19 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         }
     }
 
+    let session_tracker = capture::SessionTracker::default();
+    #[cfg(target_os = "macos")]
+    let permission_activity = permissions::ActivityHook::default();
     #[cfg(target_os = "macos")]
     {
         if !args.allow_sleep {
             prevent_sleep();
         }
-        let screen_recording = ensure_screen_recording_access();
-        let accessibility = ensure_accessibility_access();
-        stats::set_startup(
-            if screen_recording && accessibility {
-                "starting"
-            } else {
-                "permission_required"
-            },
-            Some(screen_recording),
-            Some(accessibility),
+        permissions::start(
+            session_tracker.clone(),
+            permission_activity.clone(),
+            shutdown,
         );
-        if !accessibility {
-            warn!(
-                "Accessibility permission NOT granted. macrdp will appear in \
-                 System Settings → Privacy & Security → Accessibility. Enable \
-                 it, then RESTART macrdp. Without it, keyboard/mouse input \
-                 from RDP clients is silently dropped."
-            );
-        } else {
-            info!("Accessibility permission already granted");
-        }
     }
     #[cfg(not(target_os = "macos"))]
     tracing::warn!("Built for a non-macOS target — capture is a static-rectangle stub.");
@@ -4059,7 +4124,6 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
     // flags subsume --make-primary (each puts the virtual display
     // at (0,0)), so if both are set, only the lazy path runs.
 
-    let session_tracker = capture::SessionTracker::default();
     let headless = args.detach_primary || args.capture_primary || args.shield_primary;
     // (--lock-on-disconnect) Connection activity the pending lock consults so
     // it doesn't fire under a reconnect's handshake. None when the flag is off.
@@ -4336,6 +4400,9 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
     crate::input::init_focus_observer();
     #[cfg(target_os = "macos")]
     crate::session_lock::observe_display_sleep();
+    // Early in startup: a hung app must not hold up the RDP server thread for
+    // macOS's default 6 s per Accessibility call.
+    crate::input::bound_ax_calls();
 
     // App-switcher HUD overlay helper (macOS-only). Tell it which display to
     // center on (the captured one) and spawn it; it idles until a Cmd+Tab. Held
@@ -4627,9 +4694,15 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
     // - the input release, so keys, buttons and modifiers still down are
     //   released when a connection ends.
     let mut hooks: Vec<Box<dyn ironrdp_server::ConnectionHandler>> = Vec::new();
+    // Loopback is exempt from the guard only when nothing but local programs
+    // can reach the server. A relay can name 127.0.0.1 as the client (HAProxy
+    // does for a local tunnel's connections), so with --relay-socket a
+    // loopback address may be anyone and counts like any other.
     hooks.extend(auth_guard::AuthGuardHandler::from_env(
-        args.bind.ip().is_loopback(),
+        args.bind.ip().is_loopback() && !args.relay_socket,
     ));
+    #[cfg(target_os = "macos")]
+    hooks.push(Box::new(permission_activity));
     hooks.push(Box::new(conn_hooks::FingerprintLogHook));
     // --relay-socket: refused relayed logons are capped across all addresses.
     let relay_limit = relay_limit::RelayLimit::from_env();
@@ -4703,10 +4776,7 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
     // on (standard RDP server behavior); MACRDP_AUTO_RECONNECT=0 disables. The
     // server verifies the cookie a client returns, replaces it after every
     // connection and hourly, and invalidates it when a session is taken over.
-    let auto_reconnect = !matches!(
-        std::env::var("MACRDP_AUTO_RECONNECT").as_deref(),
-        Ok("0") | Ok("false") | Ok("FALSE")
-    );
+    let auto_reconnect = config_bool::env("MACRDP_AUTO_RECONNECT", true);
     let auto_reconnect_cookie = auto_reconnect.then(|| {
         let mut random_bits = [0u8; 16];
         match getrandom::getrandom(&mut random_bits) {
@@ -4922,13 +4992,29 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         args.bind.port(),
         username,
     );
-    if args.relay_socket {
+    let mut relay_source = if args.relay_socket {
         let path = local_socket::app_support_path(relay_socket::SOCKET_NAME)
             .context("--relay-socket: no home directory for the socket")?;
-        let mut source = relay_socket::RelaySource::bind(args.bind, &path, relay_limit)?;
-        return Ok(server.serve(&mut source).await?);
+        Some(relay_socket::RelaySource::bind(
+            args.bind,
+            &path,
+            relay_limit,
+        )?)
+    } else {
+        None
+    };
+    let serve = async {
+        match relay_source.as_mut() {
+            Some(source) => server.serve(source).await,
+            None => server.run().await,
+        }
+    };
+    // The server future runs on this (the main) thread; the heartbeat beside
+    // it lets the health watchdog see a call on it that never returns.
+    tokio::select! {
+        result = serve => Ok(result?),
+        never = health::server_heartbeat() => match never {},
     }
-    Ok(server.run().await?)
 }
 
 /// Resolves when the process receives SIGINT (Ctrl-C) or, on Unix, SIGTERM.
@@ -5190,7 +5276,7 @@ mod config_tests {
     #[test]
     fn inspection_rejects_typos_conflicts_and_out_of_band_cli_dimensions() {
         for (name, body) in [
-            ("bool", "VIRTUAL_DISPLAY=yes"),
+            ("bool", "VIRTUAL_DISPLAY=maybe"),
             ("bind", "BIND=invalid-address"),
             (
                 "policy",
@@ -5287,6 +5373,7 @@ mod config_tests {
             ("EXTRA_FLAGS=--no-network-autodetect", false),
             ("NETWORK_AUTODETECT=0", false),
             ("NETWORK_AUTODETECT=1", true),
+            ("NETWORK_AUTODETECT=true", true),
             ("EXTRA_FLAGS=--network-autodetect", true),
         ] {
             let path = write_temp("network-autodetect", config);
@@ -5296,7 +5383,7 @@ mod config_tests {
             assert_eq!(report["effective"]["network_autodetect"], enabled);
         }
         for config in [
-            "NETWORK_AUTODETECT=true",
+            "NETWORK_AUTODETECT=invalid",
             "NETWORK_AUTODETECT=0\nEXTRA_FLAGS=--network-autodetect",
         ] {
             assert!(config::Document::parse(config).ensure_valid().is_err());
@@ -5310,6 +5397,171 @@ mod config_tests {
         fs::remove_file(&p).ok();
         let p = write_temp("rs0", "REVERSE_SCROLL=0\n");
         assert!(!args_from_config(&p).unwrap().reverse_scroll);
+        fs::remove_file(&p).ok();
+    }
+
+    /// The line the 2026-12-17 trial used: before inline comments were
+    /// handled, it read as "1  # TEMP …" and the setting silently stayed off.
+    #[test]
+    fn an_on_key_with_a_trailing_comment_is_on() {
+        let p = write_temp(
+            "inline_comment",
+            "ALT_BACKTICK_SWITCH=1  # TEMP #405 trial (was 0)\nALT_SPACE_SPOTLIGHT=1 # note\n",
+        );
+        let (a, notes) = args_from_config_with_notes(&p).unwrap();
+        assert!(a.alt_backtick_switch);
+        assert!(a.alt_space_spotlight);
+        assert!(notes.is_empty(), "{notes:?}");
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn deprecated_flags_are_found_in_both_forms() {
+        use config::deprecated_flag_notes;
+        let argv: Vec<String> = ["macrdp", "--old-flag", "--other=1", "--gone=2"]
+            .map(String::from)
+            .to_vec();
+        let notes = deprecated_flag_notes(
+            &argv,
+            &[
+                ("--old-flag", "--new-flag"),
+                ("--gone", "--here"),
+                ("--absent", "--x"),
+            ],
+        );
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("--old-flag") && notes[1].contains("--gone"));
+        // `--other` isn't `--o`'s `=` form.
+        assert!(deprecated_flag_notes(&argv, &[("--o", "--x")]).is_empty());
+    }
+
+    /// A key read only in some configurations isn't "unknown" in the others
+    /// (seen on the Mac mini: `CAPTURE_PRIMARY` with `PRIMARY_MODE` set).
+    #[test]
+    fn keys_read_only_in_other_configurations_are_not_unknown() {
+        let p = write_temp(
+            "conditional_keys",
+            "VIRTUAL_DISPLAY=0\nVD_WIDTH=1920\nVD_HEIGHT=1080\nVD_HIDPI=1\n\
+             PRIMARY_MODE=shield\nCAPTURE_PRIMARY=1\nFORK_WORKERS=1\n",
+        );
+        let (_, notes) = args_from_config_with_notes(&p).unwrap();
+        fs::remove_file(&p).ok();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("FORK_WORKERS"));
+    }
+
+    /// `SUPPORTED_KEYS` is exactly the set of keys the loader reads (through
+    /// `cfg.get`, `on`, `get`, or the environment bridge table), so a new key
+    /// can't be reported as unknown and a removed one can't linger.
+    #[test]
+    fn config_keys_list_matches_the_loader() {
+        let source = include_str!("main.rs");
+        let begin = source.find("fn args_from_config_values(").expect("loader");
+        let loader = &source[begin..];
+        let loader = &loader[..loader.find("\n}\n").expect("loader end")];
+        let mut found = std::collections::BTreeSet::new();
+        let key_at = |rest: &str| -> Option<String> {
+            let rest = rest.trim_start().strip_prefix('"')?;
+            let key = &rest[..rest.find('"')?];
+            (!key.is_empty()
+                && key.starts_with(|c: char| c.is_ascii_uppercase())
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+            .then(|| key.to_string())
+        };
+        for opener in ["on(", "get("] {
+            for (i, _) in loader.match_indices(opener) {
+                // Not the tail of a longer name (`target(`); `.get(` is fine.
+                let before = loader[..i].chars().last();
+                if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    continue;
+                }
+                if let Some(k) = key_at(&loader[i + opener.len()..]) {
+                    found.insert(k);
+                }
+            }
+        }
+        found.extend(config::ENV_BRIDGE.iter().map(|(key, _)| key.to_string()));
+        // Parsed and validated in Document, before translating into Args.
+        found.extend(["EXTRA_FLAGS".to_owned(), "STATS_PORT".to_owned()]);
+        let listed: std::collections::BTreeSet<String> = config::SUPPORTED_KEYS
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
+        assert_eq!(
+            listed, found,
+            "SUPPORTED_KEYS differs from the keys the loader reads"
+        );
+    }
+
+    /// Every key in the example config is read (checked against the loader above).
+    #[test]
+    fn every_key_in_the_example_config_is_read() {
+        let example = include_str!("../packaging/config.env.example");
+        let mut missing = Vec::new();
+        let mut count = 0;
+        for line in example.lines() {
+            let l = line.trim_start_matches('#').trim();
+            let Some((key, _)) = l.split_once('=') else {
+                continue;
+            };
+            if key.is_empty()
+                || !key
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            {
+                continue;
+            }
+            count += 1;
+            if !config::SUPPORTED_KEYS.contains(&key) {
+                missing.push(key.to_string());
+            }
+        }
+        assert!(count > 40, "found only {count} keys");
+        missing.dedup();
+        assert!(missing.is_empty(), "documented but never read: {missing:?}");
+    }
+
+    #[test]
+    fn cursor_scale_config_bridge() {
+        // Unset → default (1.0).
+        let p = write_temp("cs_default", "ENABLE_H264=1\n");
+        assert!((args_from_config(&p).unwrap().cursor_scale - 1.0).abs() < 1e-9);
+        fs::remove_file(&p).ok();
+
+        // CURSOR_SCALE alone maps to --cursor-scale.
+        let p = write_temp("cs_15", "CURSOR_SCALE=1.5\n");
+        assert!((args_from_config(&p).unwrap().cursor_scale - 1.5).abs() < 1e-9);
+        fs::remove_file(&p).ok();
+
+        // Empty CURSOR_SCALE is ignored and lets EXTRA_FLAGS through.
+        let p = write_temp(
+            "cs_empty",
+            "CURSOR_SCALE=\nEXTRA_FLAGS=\"--cursor-scale 1.75\"\n",
+        );
+        assert!((args_from_config(&p).unwrap().cursor_scale - 1.75).abs() < 1e-9);
+        fs::remove_file(&p).ok();
+
+        // CURSOR_SCALE wins over a stale `--cursor-scale <v>` in EXTRA_FLAGS
+        // without eating unrelated flags.
+        let p = write_temp(
+            "cs_dedup_space",
+            "EXTRA_FLAGS=\"--fps 24 --cursor-scale 1.25\"\nCURSOR_SCALE=2.0\n",
+        );
+        let a = args_from_config(&p).unwrap();
+        assert!((a.cursor_scale - 2.0).abs() < 1e-9);
+        assert_eq!(a.fps, Some(24));
+        fs::remove_file(&p).ok();
+
+        // CURSOR_SCALE also wins over `--cursor-scale=<v>` in EXTRA_FLAGS.
+        let p = write_temp(
+            "cs_dedup_eq",
+            "EXTRA_FLAGS=\"--fps 30 --cursor-scale=1.25\"\nCURSOR_SCALE=2.5\n",
+        );
+        let a = args_from_config(&p).unwrap();
+        assert!((a.cursor_scale - 2.5).abs() < 1e-9);
+        assert_eq!(a.fps, Some(30));
         fs::remove_file(&p).ok();
     }
 
@@ -5520,13 +5772,23 @@ mod config_tests {
     }
 
     #[test]
-    fn password_file_reads_and_strips_one_newline() {
+    fn password_file_reads_and_strips_line_endings() {
         let p = write_pw("pwf4", "s3cret\r\n");
         assert_eq!(read_password_file(&p).unwrap().as_str(), "s3cret");
         fs::remove_file(&p).ok();
 
-        let p = write_pw("pwf5", "two\n\n");
-        assert_eq!(read_password_file(&p).unwrap().as_str(), "two\n");
+        // Any number and kind of line endings, and a byte-order mark, as
+        // editors write them; the rest of the password is kept as is.
+        for (i, body) in ["two\n\n", "two\r", "\u{feff}two\r\n", "two"]
+            .iter()
+            .enumerate()
+        {
+            let p = write_pw(&format!("pwf5-{i}"), body);
+            assert_eq!(read_password_file(&p).unwrap().as_str(), "two", "{body:?}");
+            fs::remove_file(&p).ok();
+        }
+        let p = write_pw("pwf-spaces", " sp ace\t\n");
+        assert_eq!(read_password_file(&p).unwrap().as_str(), " sp ace\t");
         fs::remove_file(&p).ok();
 
         let p = write_pw("pwf6", "\n");
@@ -5534,6 +5796,127 @@ mod config_tests {
         fs::remove_file(&p).ok();
 
         assert!(read_password_file(Path::new("/nonexistent/macrdp-pw")).is_err());
+    }
+
+    /// Repeated CLI switches keep upstream last-value behavior unless
+    /// an explicit dedicated setting has precedence or conflict protection.
+    #[test]
+    fn a_flag_given_twice_takes_the_last_value() {
+        let path = write_temp(
+            "dupflags",
+            "BITRATE=8\nENABLE_AAC=1\n\
+             EXTRA_FLAGS=\"--bind 127.0.0.1:3391 --bitrate=10 --enable-aac --fps 12 --fps 30\"\n",
+        );
+        let args = args_from_config(&path).unwrap();
+        fs::remove_file(&path).ok();
+        assert_eq!(
+            args.bind.to_string(),
+            "127.0.0.1:3391",
+            "EXTRA_FLAGS overrides the implicit default"
+        );
+        assert_eq!(args.fps, Some(30));
+        for flag in ["--bind 0.0.0.0:3391", "--bind=0.0.0.0:3391"] {
+            let doc = config::Document::parse(&format!("BIND=127.0.0.1:3390\nEXTRA_FLAGS={flag}"));
+            assert!(doc.ensure_valid().is_err());
+        }
+        assert_eq!(args.bitrate, 8, "the BITRATE key is passed last");
+        assert!(args.enable_aac);
+
+        // A list flag still collects every value.
+        let args =
+            Args::try_parse_from(["macrdp", "--no-remap-apps", "a,b", "--no-remap-apps", "c"])
+                .unwrap();
+        assert_eq!(args.no_remap_apps, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_and_any_line_ending_are_read() {
+        let path = write_temp(
+            "bom",
+            "\u{feff}BIND=0.0.0.0:3390\rENABLE_AAC=1\r\nHIDPI=1\n",
+        );
+        let (args, notes) = args_from_config_with_notes(&path).unwrap();
+        fs::remove_file(&path).ok();
+        assert_eq!(args.bind.to_string(), "0.0.0.0:3390");
+        assert!(args.enable_aac);
+        assert!(args.hidpi);
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn on_off_keys_take_every_common_spelling() {
+        let path = write_temp(
+            "onoff",
+            "ENABLE_H264=true\nENABLE_AAC=Yes\nHIDPI=on\nRICH_CLIPBOARD=off\n\
+             NETWORK_AUTODETECT=\nLOSSLESS_TEXT=\n",
+        );
+        let (args, notes) = args_from_config_with_notes(&path).unwrap();
+        fs::remove_file(&path).ok();
+        assert!(args.enable_h264, "true is on (it used to turn H.264 off)");
+        assert!(args.enable_aac);
+        assert!(args.hidpi);
+        assert!(args.no_rich_clipboard, "off is off");
+        assert!(!args.no_network_autodetect, "empty means the default");
+        assert!(!args.no_lossless_text, "empty means the default");
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(config::Document::parse("LOSSLESS_TEXT=2")
+            .ensure_valid()
+            .is_err());
+    }
+
+    #[test]
+    fn primary_mode_is_read_the_same_whatever_its_case() {
+        let mode = |body: &str| {
+            let path = write_temp("pmode", &format!("VIRTUAL_DISPLAY=1\n{body}"));
+            let (args, notes) = args_from_config_with_notes(&path).unwrap();
+            fs::remove_file(&path).ok();
+            let m = if args.capture_primary {
+                "capture"
+            } else if args.shield_primary {
+                "shield"
+            } else if args.detach_primary {
+                "detach"
+            } else {
+                "none"
+            };
+            (m, notes)
+        };
+        assert_eq!(mode("PRIMARY_MODE=Shield\n").0, "shield");
+        assert_eq!(mode("PRIMARY_MODE= detach\n").0, "detach");
+        // The old key still applies when the mode is none, empty or absent.
+        assert_eq!(mode("PRIMARY_MODE=none\nCAPTURE_PRIMARY=1\n").0, "capture");
+        assert_eq!(mode("PRIMARY_MODE=\nCAPTURE_PRIMARY=1\n").0, "capture");
+        assert_eq!(mode("CAPTURE_PRIMARY=1\n").0, "capture");
+        assert_eq!(mode("PRIMARY_MODE=shield\nCAPTURE_PRIMARY=1\n").0, "shield");
+        // Do not silently expose a physical screen on a typo.
+        assert!(config::Document::parse("PRIMARY_MODE=sheild")
+            .ensure_valid()
+            .is_err());
+    }
+
+    /// Config inspection must not set process environment variables. Inspect
+    /// the exact values the startup bridge will pass on instead.
+    #[test]
+    fn bridged_on_off_keys_are_passed_on_as_1_or_0() {
+        for key in config::BRIDGED_ON_OFF_KEYS {
+            assert!(
+                config::SUPPORTED_KEYS.contains(key),
+                "{key} is not a known key"
+            );
+            assert!(config::ENV_BRIDGE.iter().any(|(k, _)| k == key));
+            for (spelling, expected) in [("Off", "0"), ("YES", "1")] {
+                let doc = config::Document::parse(&format!("{key}={spelling}"));
+                doc.ensure_valid().unwrap();
+                assert_eq!(doc.values[*key], expected);
+            }
+        }
+        let doc = config::Document::parse("DETACH_RESTART_ON_STUCK=maybe");
+        doc.ensure_valid().unwrap();
+        assert!(doc.values["DETACH_RESTART_ON_STUCK"].is_empty());
+        assert!(doc
+            .warnings
+            .iter()
+            .any(|n| n.contains("DETACH_RESTART_ON_STUCK")));
     }
 
     #[test]

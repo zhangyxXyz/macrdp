@@ -5,6 +5,21 @@ This fork uses `v0.x.y-dev` for development releases. Older packages may omit
 
 本仓库的开发版统一使用 `v0.x.y-dev`。部分旧包未带 `-dev` 后缀，可通过包内的 `SOURCE_COMMIT` 确认具体构建。
 
+## v0.20.0-dev
+
+Install both apps together. In **Media**, update the microphone driver once to use session-only visibility. Updating the driver briefly interrupts Mac audio.
+
+请同时替换服务端和控制器。要使用「仅在会话期间显示」功能，请在「媒体」中更新一次麦克风驱动，更新时 Mac 声音会短暂中断。
+
+| Area / 模块 | English | 简体中文 |
+| --- | --- | --- |
+| Controller / 控制器 | Switch between English, Simplified Chinese, Traditional Chinese and Japanese. Use the setup guide to check Screen Recording and Accessibility. The service can apply grants when idle. | 支持英语、简体中文、繁体中文和日语切换。设置向导可检查屏幕录制和辅助功能权限，服务可在空闲时重启以应用新权限。 |
+| Media / 音视频 | Optionally hide the microphone when no client is sending audio and no app is recording. Rename it even while hidden. Reduce ScreenCaptureKit overhead during audio capture. | 可选择在客户端停止转发且本机应用结束录音后隐藏麦克风。隐藏时仍可改名。降低 ScreenCaptureKit 采集音频时的开销。 |
+| Display and input / 显示与输入 | Adjust cursor size, switch apps with the mouse and get sharper text on small bitmap clients. Adaptive H.264 resets its bitrate estimate after a live resize. | 支持调节鼠标指针大小、用鼠标选择切换目标，改善小屏位图客户端的文字清晰度。动态调整分辨率时重新估算 H.264 自适应码率。 |
+| Reliability / 稳定性 | Monitor the RDP main thread for stalls, isolate slow shortcut handling and log unresponsive clipboard requests. | 检测 RDP 主线程卡死，避免快捷键处理阻塞会话，并在客户端剪贴板请求无响应时记录警告。 |
+| Configuration / 配置 | Support inline comments and more boolean spellings in both apps while keeping configuration checks before restart. | 服务端与控制器统一支持行尾注释和多种布尔值写法，保留重启前配置校验。 |
+| Sign-in / 登录 | Improve NTLM sign-in compatibility and apply login limits to loopback addresses behind a local relay. | 改善 NTLM 登录兼容性，本机中继转发的回环地址也受登录限流保护。 |
+
 ## v0.18.1-dev
 
 | Area / 模块 | English | 简体中文 |

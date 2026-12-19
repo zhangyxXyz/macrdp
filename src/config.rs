@@ -7,6 +7,8 @@ use std::path::Path;
 use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 
+use crate::config_bool;
+
 pub const SCHEMA_VERSION: u32 = 1;
 pub const BUILD_COMMIT: &str = env!("MACRDP_BUILD_COMMIT");
 
@@ -34,7 +36,13 @@ impl Document {
             errors: vec![],
             revision: String::new(),
         };
-        for (index, raw) in text.lines().enumerate() {
+        // Windows editors may add a BOM or CRLF. Normalize line ends before
+        // numbering diagnostics so a CRLF still counts as just one newline.
+        let text = text
+            .strip_prefix('\u{feff}')
+            .unwrap_or(text)
+            .replace("\r\n", "\n");
+        for (index, raw) in text.split(['\n', '\r']).enumerate() {
             let line_number = index + 1;
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -56,19 +64,12 @@ impl Document {
                     .push(format!("line {line_number}: invalid configuration key"));
                 continue;
             }
-            let raw_value = raw_value.trim();
-            let value =
-                if let Some(quote) = raw_value.chars().next().filter(|c| *c == '\'' || *c == '"') {
-                    if raw_value.len() < 2 || !raw_value.ends_with(quote) {
-                        doc.errors.push(format!(
-                            "line {line_number}: {key} has unmatched surrounding quotes"
-                        ));
-                        continue;
-                    }
-                    &raw_value[1..raw_value.len() - 1]
-                } else {
-                    raw_value
-                };
+            let Some(value) = config_value(raw_value.trim()) else {
+                doc.errors.push(format!(
+                    "line {line_number}: {key} has unmatched surrounding quotes"
+                ));
+                continue;
+            };
             if let Some(previous) = doc.values.get(key) {
                 if previous != value {
                     doc.errors.push(format!("line {line_number}: {key} is repeated with conflicting values; keep one definition"));
@@ -78,10 +79,8 @@ impl Document {
                     ));
                 }
             }
-            if !SUPPORTED_KEYS.contains(&key) {
-                doc.warnings.push(format!(
-                    "line {line_number}: unknown key {key} is preserved but ignored by this build"
-                ));
+            if let Some(warning) = key_note(key, SUPPORTED_KEYS, DEPRECATED_CONFIG_KEYS) {
+                doc.warnings.push(format!("line {line_number}: {warning}"));
             }
             doc.values.insert(key.to_owned(), value.to_owned());
         }
@@ -94,6 +93,8 @@ impl Document {
             Ok(flags) => doc.extra_flags = flags,
             Err(error) => doc.errors.push(error.to_owned()),
         }
+        doc.warnings
+            .extend(deprecated_flag_notes(&doc.extra_flags, DEPRECATED_FLAGS));
         doc.validate();
         // A fingerprint, not authentication. Length framing makes the canonical
         // sorted representation unambiguous; comments/order/quote style don't
@@ -111,15 +112,24 @@ impl Document {
     }
 
     fn validate(&mut self) {
-        // These switches are translated by `value == "1"`; rejecting typos
-        // avoids a successful check that silently disables a requested feature.
-        for key in BOOL_KEYS {
-            if self
-                .values
-                .get(*key)
-                .is_some_and(|value| !matches!(value.as_str(), "0" | "1"))
-            {
-                self.errors.push(format!("{key} must be 0 or 1"));
+        // Keep dedicated settings strict for both --check-config and startup.
+        // Env-only switches historically accepted arbitrary values. Warn for
+        // typos there and leave the environment default in effect.
+        for (key, value) in &mut self.values {
+            let dedicated = BOOL_KEYS.contains(&key.as_str());
+            if !dedicated && !BRIDGED_ON_OFF_KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            if value.trim().is_empty() {
+                value.clear();
+            } else if let Some(on) = config_bool::parse(value) {
+                *value = if on { "1" } else { "0" }.into();
+            } else if !dedicated {
+                self.warnings.push(format!("{key} is neither on nor off (use 1/0, true/false, yes/no or on/off); using the default"));
+                value.clear();
+            } else {
+                self.errors
+                    .push(format!("{key} must be 1/0, true/false, yes/no or on/off"));
             }
         }
         if let Some(value) = self.values.get("MODIFIER_LAYOUT") {
@@ -143,9 +153,14 @@ impl Document {
                 }
             }
         }
-        if let Some(value) = self.values.get("VD_HIDPI") {
-            if !matches!(value.to_ascii_lowercase().as_str(), "0" | "1" | "auto") {
-                self.errors.push("VD_HIDPI must be 0, 1, or auto".into());
+        if let Some(value) = self.values.get_mut("VD_HIDPI") {
+            if value.trim().eq_ignore_ascii_case("auto") {
+                *value = "auto".into();
+            } else if let Some(on) = config_bool::parse(value) {
+                *value = if on { "1" } else { "0" }.into();
+            } else if !value.trim().is_empty() {
+                self.errors
+                    .push("VD_HIDPI must be an on/off value or auto".into());
             }
         }
         if let Some(value) = self.values.get("RESOLUTION_POLICY") {
@@ -154,13 +169,11 @@ impl Document {
                     .push("RESOLUTION_POLICY must be client or fixed".into());
             }
         }
-        if let Some(value) = self.values.get("LIVE_RESIZE") {
-            if !matches!(value.as_str(), "0" | "1") {
-                self.errors.push("LIVE_RESIZE must be 0 or 1".into());
-            }
-        }
         if let Some(value) = self.values.get("PRIMARY_MODE") {
-            if !matches!(value.as_str(), "none" | "detach" | "capture" | "shield") {
+            if !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "" | "none" | "detach" | "capture" | "shield"
+            ) {
                 self.errors
                     .push("PRIMARY_MODE must be none, detach, capture, or shield".into());
             }
@@ -222,8 +235,10 @@ impl Document {
             self.errors.push("RESOLUTION_POLICY=client conflicts with EXTRA_FLAGS --no-client-resolution; remove the legacy flag or select fixed".into());
         }
         // A dedicated setting and an escape-hatch flag must never silently
-        // disagree. Even equal duplicates are rejected: clap rejects them too.
+        // disagree. In particular a stale --bind must not widen an explicit
+        // loopback listener after clap starts accepting repeated scalar flags.
         for (key, flag) in [
+            ("BIND", "--bind"),
             ("DISPLAY_WAKE_TIMEOUT_SECS", "--display-wake-timeout-secs"),
             ("NETWORK_AUTODETECT", "--network-autodetect"),
             ("NETWORK_AUTODETECT", "--no-network-autodetect"),
@@ -316,6 +331,94 @@ impl Document {
             }
         }
         result
+    }
+}
+
+pub(crate) const BRIDGED_ON_OFF_KEYS: &[&str] = &[
+    "AUDIT_LOG",
+    "AUTO_RECONNECT",
+    "BLANK_RECOVERY",
+    "BLANK_RECOVERY_REACTIVATE",
+    "CAMERA_DUMP",
+    "CONN_GUARD",
+    "DETACH_RESTART_ON_STUCK",
+    "GUARD_EXEMPT_LOOPBACK",
+    "HEALTH_CHECK",
+    "MACRDP_AUDIT_JSON",
+    "MIC_DUMP",
+];
+
+/// Deprecated `config.env` keys and what to use instead (docs/compatibility.md,
+/// "How something is deprecated"). A deprecated key keeps working; startup
+/// logs a warning naming the replacement. Remove an entry only together with
+/// the key, in a major release.
+const DEPRECATED_CONFIG_KEYS: &[(&str, &str)] = &[];
+
+/// Deprecated command-line flags (also when given through `EXTRA_FLAGS`) and
+/// what to use instead; same rules as [`DEPRECATED_CONFIG_KEYS`].
+pub(crate) const DEPRECATED_FLAGS: &[(&str, &str)] = &[];
+
+/// Warnings for deprecated flags in `argv` (`--flag` or `--flag=value`).
+pub(crate) fn deprecated_flag_notes(argv: &[String], deprecated: &[(&str, &str)]) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (flag, instead) in deprecated {
+        let used = argv
+            .iter()
+            .any(|a| a == flag || a.strip_prefix(flag).is_some_and(|r| r.starts_with('=')));
+        if used {
+            notes.push(format!("flag {flag} is deprecated; use {instead}"));
+        }
+    }
+    notes
+}
+
+fn key_note(key: &str, known: &[&str], deprecated: &[(&str, &str)]) -> Option<String> {
+    if let Some((_, instead)) = deprecated.iter().find(|(k, _)| *k == key) {
+        Some(format!("{key} is deprecated; use {instead}"))
+    } else if !known.contains(&key) {
+        Some(format!(
+            "unknown key {key} is preserved but ignored by this build"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Match ConfigSupport/configTextValue: strip one pair of outer quotes and
+/// ignore comments after whitespace, preserving # inside individual quoted
+/// EXTRA_FLAGS words. Keep malformed outer quotes visible to preflight.
+fn config_value(raw: &str) -> Option<&str> {
+    let mut quote = None;
+    let mut outer = true;
+    let mut escape = false;
+    let mut prev_space = false;
+    for (i, ch) in raw.char_indices() {
+        if escape {
+            escape = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escape = true;
+        } else if let Some(q) = quote {
+            if ch == q {
+                if outer && raw.starts_with(q) {
+                    let tail = raw[i + 1..].trim_start();
+                    if tail.is_empty() || tail.starts_with('#') {
+                        return Some(&raw[1..i]);
+                    }
+                }
+                outer = false;
+                quote = None;
+            }
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        } else if ch == '#' && prev_space {
+            return Some(raw[..i].trim_end());
+        }
+        prev_space = ch.is_whitespace();
+    }
+    if raw.starts_with(['\'', '"']) && quote.is_some() {
+        None
+    } else {
+        Some(raw)
     }
 }
 
@@ -413,6 +516,7 @@ pub const SUPPORTED_KEYS: &[&str] = &[
     "CAPTURE_NV12",
     "CAPTURE_PRIMARY",
     "CONN_GUARD",
+    "CURSOR_SCALE",
     "DETACH_RESTART_ON_STUCK",
     "DISPLAY_WAKE_TIMEOUT_SECS",
     "ENABLE_AAC",
@@ -443,6 +547,9 @@ pub const SUPPORTED_KEYS: &[&str] = &[
     "LOCK_ON_DISCONNECT",
     "LOCK_ON_DISCONNECT_DELAY_MS",
     "LOG_DIR",
+    "MACRDP_AUDIT_JSON",
+    "MACRDP_AUDIT_LOG_MAX_BYTES",
+    "MACRDP_AUDIT_LOG_MAX_FILES",
     "MAP_CTRL_TO_CMD",
     "MAX_CLIENT_SIZE",
     "MIC_DUMP",
@@ -501,6 +608,7 @@ const BOOL_KEYS: &[&str] = &[
     "ENABLE_UDP_MULTITRANSPORT",
     "ENABLE_USB_REDIRECTION",
     "HIDPI",
+    "LIVE_RESIZE",
     "LOCK_ON_DISCONNECT",
     "MAP_CTRL_TO_CMD",
     "ENABLE_MAC_POINTER_MOVES",
@@ -520,7 +628,10 @@ const BOOL_KEYS: &[&str] = &[
     "VIRTUAL_DISPLAY",
 ];
 
-const ENV_BRIDGE: &[(&str, &str)] = &[
+pub(crate) const ENV_BRIDGE: &[(&str, &str)] = &[
+    ("MACRDP_AUDIT_JSON", "MACRDP_AUDIT_JSON"),
+    ("MACRDP_AUDIT_LOG_MAX_BYTES", "MACRDP_AUDIT_LOG_MAX_BYTES"),
+    ("MACRDP_AUDIT_LOG_MAX_FILES", "MACRDP_AUDIT_LOG_MAX_FILES"),
     ("GUARD_EXEMPT_LOOPBACK", "MACRDP_GUARD_EXEMPT_LOOPBACK"),
     ("GUARD_MAX_PENDING", "MACRDP_GUARD_MAX_PENDING"),
     ("MULTI_MONITOR_MAX", "MACRDP_MULTI_MONITOR_MAX"),
@@ -667,10 +778,10 @@ mod tests {
             "VD_WIDTH=3840\nVD_WIDTH=1920",
             "VD_WIDTH=199",
             "VD_HEIGHT=8193",
-            "VD_HIDPI=true",
+            "VD_HIDPI=unknown",
             "VD_HIDPI=2",
             "RESOLUTION_POLICY=auto",
-            "LIVE_RESIZE=yes",
+            "LIVE_RESIZE=unknown",
         ] {
             assert!(!Document::parse(text).errors.is_empty(), "{text}");
         }
@@ -679,6 +790,8 @@ mod tests {
             "VD_HIDPI=0",
             "VD_HIDPI=1",
             "VD_HIDPI=auto",
+            "VD_HIDPI=true",
+            "LIVE_RESIZE=yes",
             "LIVE_RESIZE=0",
             "LIVE_RESIZE=1",
         ] {
@@ -744,6 +857,47 @@ mod tests {
                 "empty dedicated value must leave EXTRA_FLAGS usable"
             );
         }
+    }
+
+    #[test]
+    fn unknown_and_deprecated_keys_are_reported() {
+        assert!(key_note("BIND", &["BIND"], &[]).is_none());
+        assert!(key_note("BITRAT", &["BIND"], &[])
+            .unwrap()
+            .contains("unknown key BITRAT"));
+        assert!(key_note("OLD_KEY", &["OLD_KEY"], &[("OLD_KEY", "NEW_KEY")])
+            .unwrap()
+            .contains("OLD_KEY is deprecated; use NEW_KEY"));
+    }
+
+    #[test]
+    fn config_value_drops_trailing_comments_like_a_shell() {
+        for (raw, expected) in [
+            ("1", "1"),
+            ("1  # was 0", "1"),
+            ("1\t# note", "1"),
+            ("a#b", "a#b"),
+            ("\"--fps 24\"", "--fps 24"),
+            ("\"--fps 24\"  # flags", "--fps 24"),
+            ("'/tmp/a #b'", "/tmp/a #b"),
+            ("'it''s'", "'it''s'"),
+            ("'value'#comment", "value"),
+            ("", ""),
+        ] {
+            let doc = Document::parse(&format!("USERNAME={raw}"));
+            assert_eq!(doc.values["USERNAME"], expected);
+        }
+        let doc = Document::parse("EXTRA_FLAGS=--username 'two # words' --fps 15 # note");
+        assert_eq!(
+            doc.extra_flags,
+            ["--username", "two # words", "--fps", "15"]
+        );
+        let doc = Document::parse("EXTRA_FLAGS=--username \"two # words\" --fps 15 # note");
+        assert_eq!(
+            doc.extra_flags,
+            ["--username", "two # words", "--fps", "15"]
+        );
+        assert!(!Document::parse("USERNAME=\"unterminated").errors.is_empty());
     }
 
     #[test]

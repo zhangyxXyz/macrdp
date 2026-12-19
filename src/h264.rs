@@ -489,6 +489,26 @@ impl ConnectionContext {
         now.saturating_duration_since(first)
     }
 
+    /// Start the adaptive controller over, as on a new connection: the target
+    /// back at `target_bps`, the congestion history (delay average and trend,
+    /// the current episode, the keyframe backoff) cleared, and a fresh warmup
+    /// once acks are seen, so the burst that follows a resize isn't read as
+    /// congestion. `retransmits` is the shared loss counter's current value,
+    /// so the next step works on a fresh delta.
+    fn restart_adaptive(&mut self, target_bps: u32, retransmits: u64, now: Instant) {
+        self.adaptive_target_bps = target_bps;
+        self.adaptive_last_control = now;
+        self.adaptive_last_retransmits = retransmits;
+        self.idr_backed_off = false;
+        self.adaptive_warmup_until = None;
+        self.adaptive_delay_ewma = 0.0;
+        self.adaptive_delay_samples.clear();
+        self.adaptive_last_decrease_at = None;
+        self.adaptive_congestion_bps = None;
+        self.adaptive_in_decrease_episode = false;
+        self.adaptive_congested = false;
+    }
+
     /// Starts the connection's clocks at `now`, the moment the EGFX channel goes
     /// ready. The context is built when the server attaches channels, which is
     /// at TCP accept, before TLS and authentication. A slow login (a
@@ -942,12 +962,7 @@ fn blank_action(attempt: u32, max_attempts: u32) -> BlankAction {
 /// sessions can report repeated zeros. Keep the legacy recovery heuristic only
 /// for operators who explicitly opt in after observing an actual blank screen.
 fn blank_recovery_opted_in(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        )
-    })
+    value.and_then(crate::config_bool::parse).unwrap_or(false)
 }
 
 fn blank_recovery_action(attempt: u32, params: &BlankRecoveryParams) -> BlankAction {
@@ -2274,10 +2289,7 @@ impl Gfx {
         // remap-first (never healed) and the drop (kills the session): it
         // re-maps the client's retained surface with no disconnect. Set
         // `MACRDP_BLANK_RECOVERY_REACTIVATE=0` to fall back to the drop path.
-        let blank_reactivate = std::env::var("MACRDP_BLANK_RECOVERY_REACTIVATE")
-            .ok()
-            .map(|s| !matches!(s.trim(), "0" | "false" | "off" | "no"))
-            .unwrap_or(true);
+        let blank_reactivate = crate::config_bool::env("MACRDP_BLANK_RECOVERY_REACTIVATE", true);
         let blank_params = BlankRecoveryParams {
             enabled: blank_recovery_enabled,
             min_qoe_reports: u64::from(env_u32("MACRDP_BLANK_RECOVERY_MIN_QOE", 24)),
@@ -4215,6 +4227,16 @@ impl Gfx {
             .is_some_and(|ctx| ctx.is_ready)
     }
 
+    /// Whether this connection's client declined the graphics pipeline (it
+    /// has no AVC420), so every frame goes out as a legacy bitmap update.
+    pub(crate) fn egfx_declined(&self) -> bool {
+        self.ctx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|ctx| ctx.egfx_declined.load(Ordering::Relaxed))
+    }
+
     /// Whether a client is connected whose graphics pipeline is still being
     /// negotiated: neither ready nor declined.
     pub(crate) fn pipeline_pending(&self) -> bool {
@@ -4255,6 +4277,27 @@ impl Gfx {
     pub(crate) fn reset_for_live_resize(&self) {
         let mut guard = self.ctx.lock().unwrap();
         if let Some(ctx) = guard.as_mut() {
+            // The adaptive controller starts over as on a new connection. Its
+            // target is a congestion estimate made for the old picture size;
+            // carried over, the encoder rebuilt below restarted at it, as low
+            // as 0.5 Mbit/s on a LAN. On the Mac mini (2026-11-24 to 12-18)
+            // every resize that mstsc answered by resetting the connection
+            // ("protocol error") had restarted the encoder below 1.5 Mbit/s:
+            // 3 of 16 such resizes, against 0 of 41 at the configured rate.
+            let target = self.initial_target_bps(ctx.link_rtt_ms);
+            let was = ctx.adaptive_target_bps;
+            ctx.restart_adaptive(
+                target,
+                self.congestion_retransmits.load(Ordering::Relaxed),
+                Instant::now(),
+            );
+            if was != target {
+                info!(
+                    was_bps = was,
+                    now_bps = target,
+                    "EGFX live resize: adaptive bitrate restarts as on a new connection"
+                );
+            }
             // Order matters only in that both must be cleared before the
             // post-reactivation submit: encoder drop tears down the old VT
             // session + ship thread now; surface_id=None makes the next
@@ -4267,6 +4310,23 @@ impl Gfx {
             // A refinement frame still being compressed is for the old surface.
             ctx.refine.lock().unwrap().drop_jobs();
             info!("EGFX live resize: connection surface/encoder state reset — the post-reactivation setup will rebuild at the new size");
+        }
+    }
+
+    /// The bitrate a connection's encoder starts at: the configured ceiling,
+    /// or a third of it on a slow link when adaptive bitrate is on
+    /// ([`seeded_initial_bitrate`]). Used at connection start and when a live
+    /// resize restarts the controller.
+    fn initial_target_bps(&self, link_rtt_ms: u32) -> u32 {
+        if self.adaptive_enabled {
+            seeded_initial_bitrate(
+                self.bitrate_bps,
+                self.adaptive_floor_bps,
+                link_rtt_ms,
+                self.adaptive_seed_rtt_ms,
+            )
+        } else {
+            self.bitrate_bps
         }
     }
 
@@ -4634,25 +4694,15 @@ impl Gfx {
         // overshoot a distant pipe (the controller climbs back if there's
         // headroom). Adaptive-off keeps the plain ceiling.
         let link_rtt_ms = self.link_rtt_ms.load(Ordering::Relaxed);
-        let initial_target_bps = if self.adaptive_enabled {
-            let seeded = seeded_initial_bitrate(
-                self.bitrate_bps,
-                self.adaptive_floor_bps,
+        let initial_target_bps = self.initial_target_bps(link_rtt_ms);
+        if initial_target_bps < self.bitrate_bps {
+            info!(
                 link_rtt_ms,
-                self.adaptive_seed_rtt_ms,
+                seed_bps = initial_target_bps,
+                ceiling_bps = self.bitrate_bps,
+                "slow link at connect — seeding adaptive bitrate at ceiling/3 (climbs back if the link has headroom)"
             );
-            if seeded < self.bitrate_bps {
-                info!(
-                    link_rtt_ms,
-                    seed_bps = seeded,
-                    ceiling_bps = self.bitrate_bps,
-                    "slow link at connect — seeding adaptive bitrate at ceiling/3 (climbs back if the link has headroom)"
-                );
-            }
-            seeded
-        } else {
-            self.bitrate_bps
-        };
+        }
         *self.ctx.lock().unwrap() = Some(ConnectionContext {
             server_handle: handle.clone(),
             encoder: None,
@@ -8465,6 +8515,69 @@ mod tests {
         );
         assert!(gfx.build_connection_server().is_some());
         gfx
+    }
+
+    /// Put the controller in the state a congested link leaves it in.
+    fn congest(ctx: &mut ConnectionContext) {
+        let now = Instant::now();
+        ctx.adaptive_target_bps = 500_000;
+        ctx.adaptive_congested = true;
+        ctx.adaptive_delay_ewma = 250.0;
+        ctx.adaptive_delay_samples.push_back(300.0);
+        ctx.adaptive_congestion_bps = Some(3_000_000);
+        ctx.adaptive_in_decrease_episode = true;
+        ctx.adaptive_last_decrease_at = Some(now);
+        ctx.adaptive_warmup_until = Some(now);
+        ctx.idr_backed_off = true;
+    }
+
+    /// A live resize used to rebuild the encoder at the controller's current
+    /// congestion estimate (0.5-0.88 Mbit/s before each resize mstsc answered
+    /// with a reset on the Mac mini). It now starts over as on a new
+    /// connection: the configured ceiling, no congestion history.
+    #[test]
+    fn a_live_resize_restarts_the_adaptive_bitrate() {
+        let gfx = gfx_with_context();
+        congest(gfx.ctx.lock().unwrap().as_mut().unwrap());
+        gfx.reset_for_live_resize();
+        let guard = gfx.ctx.lock().unwrap();
+        let ctx = guard.as_ref().unwrap();
+        assert_eq!(ctx.adaptive_target_bps, 5_000_000);
+        assert!(!ctx.adaptive_congested);
+        assert_eq!(ctx.adaptive_delay_ewma, 0.0);
+        assert!(ctx.adaptive_delay_samples.is_empty());
+        assert_eq!(ctx.adaptive_congestion_bps, None);
+        assert!(!ctx.adaptive_in_decrease_episode);
+        assert_eq!(ctx.adaptive_last_decrease_at, None);
+        assert_eq!(
+            ctx.adaptive_warmup_until, None,
+            "a fresh warmup after the resize"
+        );
+        assert!(!ctx.idr_backed_off);
+        assert!(ctx.encoder.is_none() && ctx.surface_id.is_none());
+    }
+
+    /// On a slow link the restart uses the same seed as a new connection
+    /// (a third of the ceiling), not the full ceiling.
+    #[test]
+    fn a_live_resize_on_a_slow_link_restarts_at_the_connect_seed() {
+        let gfx = gfx_with_context();
+        {
+            let mut guard = gfx.ctx.lock().unwrap();
+            let ctx = guard.as_mut().unwrap();
+            congest(ctx);
+            ctx.link_rtt_ms = 200;
+        }
+        gfx.reset_for_live_resize();
+        let target = gfx
+            .ctx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .adaptive_target_bps;
+        assert_eq!(target, gfx.initial_target_bps(200));
+        assert!(target < 5_000_000 && target > 500_000, "{target}");
     }
 
     /// Every connection-start clock, so a test can't pass by checking only the

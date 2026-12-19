@@ -35,7 +35,8 @@ public enum LaunchAgentStartup {
         let previous = try state()
         let oldPID = previous.flatMap { pid(in: $0) }
         if let previous, !changed && !previous.contains("spawn type = daemon") {
-            try checked(["kickstart", "-k", service])
+            // Only a running service needs a forced restart.
+            try checked(oldPID == nil ? ["kickstart", service] : ["kickstart", "-k", service])
         } else {
             if previous != nil {
                 try checked(["bootout", service])
