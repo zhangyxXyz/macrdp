@@ -166,13 +166,18 @@ class PackagingTargetTests(unittest.TestCase):
                         self.env.pop(key, None)
                     else:
                         self.env[key] = value
+                self.run_script('packaging/make-app.sh')
                 self.run_script('gui/make-tray-app.sh')
+                server = self.root/'target/install/macrdp.app'
+                server_info = plistlib.loads((server/'Contents/Info.plist').read_bytes())
                 controller = self.root/'target/install/macrdpController.app'
                 info = plistlib.loads((controller/'Contents/Info.plist').read_bytes())
                 server_id = (server_prefix or 'com.clintcan') + '.macrdp'
                 controller_id = (controller_prefix or server_prefix or 'com.clintcan') + '.macrdp.controller'
                 self.assertEqual(info['CFBundleIdentifier'], controller_id)
                 self.assertEqual(info['MacrdpServerLaunchAgentLabel'], server_id)
+                self.assertEqual(server_info['CFBundleIdentifier'], server_id)
+                self.assertEqual(server_info['MacrdpControllerBundleIdentifier'], controller_id)
 
     def test_camera_bundle_uses_controller_identity_and_cross_compiled_product(self):
         self.env.update(CAMERA_EXTENSION='1', MACRDP_TARGET=ARM_TARGET,

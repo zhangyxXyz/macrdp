@@ -26,7 +26,8 @@ struct AboutView: View {
                 .accessibilityHidden(true)
             VStack(spacing: 4) {
                 Text("macrdp").font(.title.weight(.semibold))
-                Text(L("Version %@", Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—"))
+                Text(L("Version %@", Bundle.main.infoDictionary?["MacrdpReleaseVersion"] as? String
+                       ?? Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—"))
                     .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
             }
             Text(L("Native RDP server for macOS.\n\nRDP clients connect over TLS to your Mac and get the desktop with keyboard, mouse, clipboard and audio, plus optional H.264 video, headless virtual displays, and drive, smart-card, camera and USB redirection."))

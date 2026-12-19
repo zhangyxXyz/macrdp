@@ -21,7 +21,15 @@ fn preference(server: &str) -> String {
         fn CFPreferencesCopyAppValue(key: CFStringRef, application_id: CFStringRef) -> CFTypeRef;
     }
 
-    let controller = CFString::new(&format!("{server}.controller"));
+    // The camera extension's signing team may require a different controller
+    // prefix. Keep the server identity (and its TCC grants) independent.
+    let controller = core_foundation::bundle::CFBundle::main_bundle()
+        .info_dictionary()
+        .find(CFString::from_static_string(
+            "MacrdpControllerBundleIdentifier",
+        ))
+        .and_then(|id| id.downcast::<CFString>())
+        .unwrap_or_else(|| CFString::new(&format!("{server}.controller")));
     let key = CFString::from_static_string("interfaceLanguage");
     // SAFETY: Copy returns an owned value or null. Check its type before use.
     unsafe {

@@ -76,12 +76,14 @@ mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 sed -e "s/__VERSION__/${VERSION%-dev}/g" -e "s#__BUNDLE_ID__#$BUNDLE_ID#g" \
     "$PKG_DIR/Info.plist" > "$STAGE/Contents/Info.plist"
 SOURCE_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD)"
-python3 - "$STAGE/Contents/Info.plist" "$SOURCE_COMMIT" "$VERSION" <<'PY'
+CONTROLLER_ID="${CONTROLLER_BUNDLE_PREFIX:-$BUNDLE_PREFIX}.macrdp.controller"
+python3 - "$STAGE/Contents/Info.plist" "$SOURCE_COMMIT" "$VERSION" "$CONTROLLER_ID" <<'PY'
 import pathlib, plistlib, sys
 path = pathlib.Path(sys.argv[1])
 info = plistlib.loads(path.read_bytes())
 info['MacrdpSourceCommit'] = sys.argv[2]
 info['MacrdpReleaseVersion'] = sys.argv[3]
+info['MacrdpControllerBundleIdentifier'] = sys.argv[4]
 path.write_bytes(plistlib.dumps(info))
 PY
 cp -R "$PKG_DIR/localizations/server/"*.lproj "$STAGE/Contents/Resources/"
