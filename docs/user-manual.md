@@ -220,6 +220,9 @@ the Mac can use the desktop while it is unlocked.
 - **Bitrate**: the most video data per second. With **Adaptive bitrate** on, macrdp lowers it
   when the network gets congested and raises it again when it clears; leave that on, especially
   over a VPN.
+- **Sharp text**: when the screen is still, macrdp sends text and interface details again
+  without compression, so they look crisp instead of slightly blurred. Leave it on; it works with
+  H.264 and in one-monitor sessions. (Config key `LOSSLESS_TEXT`.)
 - **HiDPI capture**: for the Mac's *physical* screen only (without the virtual display): sends its
   full Retina resolution.
 - **Remote-only playback** is an experimental option on macOS 14.2 or later.

@@ -369,6 +369,12 @@ private struct VideoTab: View {
                 Text(L("The ceiling is the maximum. With Adaptive on, the server drops below it under congestion (thin/lossy link) and climbs back when it clears; on a clean link it stays at the ceiling. H.264 only."))
                     .font(.caption).foregroundColor(.secondary)
             }
+            Section {
+                Toggle(L("Sharp text"), isOn: model.boolBinding("LOSSLESS_TEXT", default: true))
+                    .disabled(!model.bool("ENABLE_H264", default: true))
+                Text(L("When the screen is still, text and interface details are sent again without compression, so they look crisp rather than slightly blurred. H.264 only; one-monitor sessions."))
+                    .font(.caption).foregroundColor(.secondary)
+            }
             if !model.bool("VIRTUAL_DISPLAY") { Section {
                 Toggle(L("HiDPI capture (Retina pixels)"), isOn: model.boolBinding("HIDPI"))
                 Text(L("Captures the primary display at backing (Retina) resolution — crisper, ~4× the pixels. Best with H.264 and a fast client; mstsc can feel laggy at HiDPI."))

@@ -72,6 +72,15 @@ final class SettingsModel: ObservableObject {
         refreshCapabilities()
     }
 
+    /// Sample screenshots must not query this Mac's installed drivers.
+    var smartcardHandlerStatus: AppController.SmartcardHandlerStatus {
+        isSample ? .notInstalled : controller.smartcardHandlerStatus()
+    }
+
+    var micDriverStatus: AppController.MicDriverStatus {
+        isSample ? .notInstalled : controller.micDriverStatus()
+    }
+
     private func refreshCapabilities() {
         capabilities = nil; capabilityError = nil
         let controller = self.controller
