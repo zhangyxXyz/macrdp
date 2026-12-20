@@ -33,8 +33,11 @@ then delete; promote a parked item to *In flight* when work actually starts.
   13 months, not 5 years: renew in December 2027, and regenerate the profiles again then.
 - [ ] **1.0 gates** (`docs/production-readiness-roadmap.md`, "Road to 1.0"): (1) a couple of weeks
   of only patch releases (v0.19.x) in real use; (2) the compatibility promise, drafted in
-  `docs/compatibility.md`, plus its "Before 1.0" list (warn on unknown `config.env` keys, a
-  deprecation mechanism); (3) a copy on the client no longer aborts a file paste in progress. Also
+  `docs/compatibility.md`, plus its "Before 1.0" list: done (unknown-key warnings and the
+  deprecation mechanism, #410/#412); (3) a copy on the client no longer aborts a file paste in
+  progress: done (#422), live-verified 2026-12-20 on the mini with Windows 11 mstsc: a 408 MB file
+  pasted while a new copy was made on the client finished 40 s after that copy, byte-exact (SHA-256
+  matched the original). Also
   before 1.0: a 48 h soak of the release candidate (the last was v0.11.2), and ideally the two
   advisories published.
 - [ ] **The 2026-12-16 mini freeze: follow-up.** Root cause likely, not proven: the server runs on the
