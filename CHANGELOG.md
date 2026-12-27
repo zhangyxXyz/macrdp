@@ -14,7 +14,10 @@ Install both apps together. In **Media**, update the microphone driver once to u
 | Area / 模块 | English | 简体中文 |
 | --- | --- | --- |
 | Controller / 控制器 | Switch between English, Simplified Chinese, Traditional Chinese and Japanese. Use the setup guide to check Screen Recording and Accessibility. The service can apply grants when idle. | 支持英语、简体中文、繁体中文和日语切换。设置向导可检查屏幕录制和辅助功能权限，服务可在空闲时重启以应用新权限。 |
-| Microphone / 麦克风 | Restore voice pitch and timing when a Windows client sends 22.05 kHz mono audio after negotiating 44.1 kHz. No driver update is needed for this fix. | 修复部分 Windows 客户端协商 44.1 kHz 却发送 22.05 kHz 单声道音频时的变调和断续问题。此项修复无需更新驱动。 |
+| Security / 安全 | Keep passwords out of process arguments when saving to Keychain. Restrict local access to redirected drives. See [GHSA-w8w5-9q5x-4v5p](https://github.com/clintcan/macrdp/security/advisories/GHSA-w8w5-9q5x-4v5p). | 写入钥匙串时避免在进程参数中暴露密码，收紧本机其他账号对重定向磁盘的访问。 |
+| Microphone / 麦克风 | Prefer 44.1 kHz stereo. Keep correcting 22.05 kHz mono streams that clients report as 44.1 kHz. Neither change requires a driver update. | 优先协商 44.1 kHz 双声道。单声道仍保留 22.05 kHz 半采样率补偿，避免变调和断续。两项修复均无需更新驱动。 |
+| Connection / 连接 | Skip off-screen windows and the login bandwidth test to reduce startup delay. With disconnect locking active, detect a dead TCP connection in about 10 seconds. Set `TCP_DROP_SECS=0` to use system timeouts. | 跳过屏幕外窗口和登录测速，缩短首帧等待时间。断连锁屏生效时，默认约 10 秒识别失效的 TCP 连接。可设置 `TCP_DROP_SECS=0` 使用系统超时。 |
+| Input and camera / 输入与相机 | Release temporary objects after keyboard and mouse events, fix screenshot selection dragging and reduce camera progress logs to once a minute. | 及时释放键鼠事件产生的临时对象，修复截图选区无法拖动调整的问题，将摄像头常规进度日志降至每分钟一次。 |
 | Media / 音视频 | Optionally hide the microphone when no client is sending audio and no app is recording. Rename it even while hidden. Reduce ScreenCaptureKit overhead during audio capture. | 可选择在客户端停止转发且本机应用结束录音后隐藏麦克风。隐藏时仍可改名。降低 ScreenCaptureKit 采集音频时的开销。 |
 | Display and input / 显示与输入 | Adjust cursor size, switch apps with the mouse and get sharper text on small bitmap clients. Adaptive H.264 resets its bitrate estimate after a live resize. | 支持调节鼠标指针大小、用鼠标选择切换目标，改善小屏位图客户端的文字清晰度。动态调整分辨率时重新估算 H.264 自适应码率。 |
 | Reliability / 稳定性 | Monitor the RDP main thread for stalls, isolate slow shortcut handling and log unresponsive clipboard requests. | 检测 RDP 主线程卡死，避免快捷键处理阻塞会话，并在客户端剪贴板请求无响应时记录警告。 |

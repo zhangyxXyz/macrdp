@@ -183,7 +183,7 @@ mod tests {
     fn only_44_1_khz_16_bit_pcm_is_advertised() {
         let (mut server, _) = server();
         let formats = advertised(&mut server);
-        assert_eq!(formats.len(), 2, "mono and stereo");
+        assert_eq!(formats, [pcm(2, 44_100, 16), pcm(1, 44_100, 16)]);
         for f in &formats {
             assert_eq!(f.format, WaveFormat::PCM);
             assert_eq!(f.n_samples_per_sec, 44_100);
@@ -202,10 +202,24 @@ mod tests {
         assert_eq!(&open[9..], ironrdp_core::encode_vec(&format).unwrap());
     }
 
-    /// A client may list formats the server didn't advertise, in any order. The
-    /// server opens the first acceptable one — by its real index, not 0.
+    /// Prefer stereo even when Windows lists mono first. The Open PDU and
+    /// the microphone sink must agree on the format and its client-side index.
     #[test]
-    fn the_first_acceptable_client_format_is_opened_by_its_index() {
+    fn stereo_open_uses_the_client_index_and_configures_the_sink() {
+        let (mut server, seen) = server();
+        let stereo = pcm(2, 44_100, 16);
+        let reply = feed(
+            &mut server,
+            &formats_message(&[pcm(1, 44_100, 16), stereo.clone()]),
+        );
+        assert_eq!(open_index(&reply[0]), 1);
+        assert_eq!(&reply[0][9..], ironrdp_core::encode_vec(&stereo).unwrap());
+        assert_eq!(seen.lock().unwrap().formats, vec![stereo]);
+    }
+
+    /// Fall back to mono when the client's only stereo format is unsupported.
+    #[test]
+    fn mono_fallback_is_opened_by_its_client_index() {
         let (mut server, seen) = server();
         let reply = feed(
             &mut server,

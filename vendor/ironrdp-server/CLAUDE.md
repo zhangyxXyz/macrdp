@@ -1,7 +1,7 @@
 # Local server changes
 
 This is ironrdp-server 0.14.0 from clintcan/IronRDP commit
-`1977020023ba4ce8cbfb9322d1b56bc78cee983d`. Shared changes are documented in
+`85e4fa1d57023464aedaadd64269b5cf78a6c330`. Shared changes are documented in
 `../../docs/ironrdp-divergences.md`. The local manifest uses adjacent copies of
 ironrdp-acceptor, ironrdp-cliprdr and macrdp-rdpeudp. For standalone authentication
 patches see `../AUTH-SECURITY.md`.

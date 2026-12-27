@@ -278,6 +278,21 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   false-positive risk, raise it on a slow/lossy link.
                           #   Verified on one machine, one macOS version; rests on a
                           #   private lock-state API. macOS-only.
+MACRDP_TCP_DROP_SECS=10   # Config TCP_DROP_SECS. End a direct TCP connection
+                          #   after about this many seconds without a response.
+                          #   An idle client that answers keepalive probes stays
+                          #   connected. Unacknowledged data can take a few
+                          #   seconds longer to time out. Unix relay streams
+                          #   keep the relay's own timing.
+                          #   Defaults to 10 with --lock-on-disconnect and one of
+                          #   --detach-primary, --capture-primary or --shield-primary.
+                          #   Otherwise macOS handles timeouts. Set 0 to keep
+                          #   macOS timing in any mode. Values above 3600 are
+                          #   capped at 3600. A prolonged outage can end a session
+                          #   even if the client cannot reconnect automatically.
+                          #   Disconnect grace, locking and display restoration
+                          #   start after the connection ends. Enabling this
+                          #   without locking can expose the local desktop.
 --auto-unlock             # EXPERIMENTAL, opt-in (default OFF; config AUTO_UNLOCK=1).
                           #   When an RDP client reconnects while the local screen
                           #   happens to be locked — for ANY reason, not just a lock
@@ -442,6 +457,7 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   (audioplugin/macrdp_mic.c) that reads it read-only.
                           #   Float32 stereo 44.1 kHz; ~100 ms latency bound; silence
                           #   when idle. The client must offer 16-bit PCM 44.1 kHz.
+                          #   The server prefers stereo and falls back to mono.
                           #   If a mono stream delivers 22.05 kHz despite that
                           #   negotiation, the server resamples it to 44.1 kHz.
                           #   REQUIRES the driver installed once in
@@ -662,10 +678,11 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
 --no-network-autodetect   # Don't report network characteristics to the client (on by
                           #   default; NETWORK_AUTODETECT=0 in config.env). By default
                           #   macrdp uses IronRDP's AutoDetectManager (MS-RDPBCGR 2.2.14
-                          #   auto-detect): a 256 KiB bandwidth burst and an RTT probe
-                          #   while the client logs in, then an RTT probe each second,
-                          #   bandwidth measurements over ordinary traffic, and a
-                          #   Network Characteristics Result at most once a second,
+                          #   auto-detect). It skips the optional 256 KiB login test.
+                          #   During the session it probes RTT each second and
+                          #   measures bandwidth over large graphics updates or a
+                          #   window of ordinary traffic. It sends a Network
+                          #   Characteristics Result at most once a second,
                           #   e.g. for the Windows connection-quality dialog. Without
                           #   them mstsc and Windows App can warn "Your network might
                           #   be slow" on a fast LAN. Only clients that open the MCS

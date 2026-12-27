@@ -92,14 +92,18 @@ class ReleaseTests(unittest.TestCase):
                 r.stage('owner/repo', tag, SHA, 'unavailable')
 
     def test_notes_require_reviewed_changelog(self):
-        template = '**{tag}**\n[Changes]({changelog_url})\nSource: {source_sha}\n'
+        template = (Path(__file__).resolve().parents[2] / 'packaging/RELEASE_NOTES.md').read_text()
         def read(path, *args, **kwargs):
             return template if path.name == 'RELEASE_NOTES.md' else '## v0.10.5-dev\n\nVerified facts.\n'
         with patch.object(Path, 'read_text', read):
-            text = r.notes('v0.10.5-dev', SHA, 'owner/repo')
-            self.assertIn('CHANGELOG.md#v0105-dev', text)
+            text = r.notes('v0.10.5-dev', SHA)
+            self.assertIn('v0.10.5-dev', text)
+            self.assertIn(f'{r.MARKER}sha={SHA} -->', text)
+            self.assertIn('Install both apps together', text)
+            self.assertIn('请将两个应用一起安装', text)
+            self.assertNotIn('CHANGELOG.md', text)
             self.assertNotIn('Verified facts.', text)
-            with self.assertRaises(ValueError): r.notes('v0.10.6-dev', SHA, 'owner/repo')
+            with self.assertRaises(ValueError): r.notes('v0.10.6-dev', SHA)
 
     def test_failed_uploaded_asset_verification_keeps_release_draft(self):
         import tempfile

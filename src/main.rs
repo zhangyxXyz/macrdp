@@ -74,6 +74,7 @@ mod session_lock;
 mod shield;
 mod stats;
 mod switcher_hud;
+mod tcp_drop;
 #[cfg(any(target_os = "macos", test))]
 mod ui_language;
 mod usb_redirect;
@@ -516,14 +517,13 @@ struct Args {
     relay_socket: bool,
 
     /// Don't report network characteristics to the client. By default macrdp
-    /// does (MS-RDPBCGR 2.2.14 auto-detect): a 256 KiB bandwidth burst and an
-    /// RTT probe while the client logs in, then RTT probes and bandwidth
-    /// measurements on the MCS message channel, and Network Characteristics
-    /// Result PDUs the client can show, for example in the Windows
-    /// connection-quality dialog. Without them mstsc and Windows App can warn
-    /// "Your network might be slow" on a fast LAN. IronRDP's own auto-detect
-    /// does the work; macrdp ticks it once a second. Only for clients that open
-    /// the message channel. Config: NETWORK_AUTODETECT=0.
+    /// uses MS-RDPBCGR 2.2.14 auto-detect during the session. It probes RTT
+    /// once a second and measures bandwidth over large graphics updates or
+    /// other session traffic. It skips the optional login-time bandwidth test.
+    /// Clients that open the MCS message channel can show the results in the
+    /// Windows connection-quality dialog. Without them mstsc and Windows App
+    /// can warn "Your network might be slow" on a fast LAN.
+    /// Config: NETWORK_AUTODETECT=0.
     #[arg(long = "no-network-autodetect", action = clap::ArgAction::SetTrue)]
     no_network_autodetect: bool,
 
@@ -789,12 +789,13 @@ struct Args {
     /// at ~100 ms. Live-verified end-to-end on a real Win11 client. The client must
     /// opt in too (mstsc: Remote audio -> Settings -> "Record from this computer";
     /// FreeRDP: /microphone). REQUIRES the "macrdp Microphone" plug-in to be
-    /// installed once — the menu-bar controller's Settings -> Redirection ->
+    /// installed once — the menu-bar controller's Settings -> Media ->
     /// Microphone, or macrdp.app/Contents/Resources/install-audio-plugin.sh (a
     /// file copy into the system HAL plug-ins dir + a coreaudiod restart, one admin
     /// prompt, no entitlement); without it macrdp still negotiates and receives the
-    /// audio, it just has no device to feed. Only 16-bit PCM at 44.1 kHz is
-    /// accepted (a client that can't offer it gets no mic). Other local accounts can read a live
+    /// audio, it just has no device to feed. Requires 16-bit PCM at 44.1 kHz.
+    /// Stereo is preferred. If a mono client delivers 22.05 kHz after negotiating
+    /// 44.1 kHz, the device feed resamples it. Other local accounts can read a live
     /// stream (docs/macos-gotchas.md). Debug: MACRDP_MIC_DUMP=1 (config MIC_DUMP=1)
     /// writes the received PCM to a WAV under $TMPDIR INSTEAD of feeding the device.
     /// macOS-only (the device half; the protocol half is cross-platform). See
@@ -4992,6 +4993,16 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         args.bind.port(),
         username,
     );
+    // A dead connection delays disconnect locking. Without locking, ending
+    // the session during an outage could expose an unlocked desktop.
+    let tcp_drop = tcp_drop::configured(args.lock_on_disconnect && headless);
+    if let Some(drop) = tcp_drop {
+        info!(
+            secs = drop.as_secs(),
+            "connections are dropped after about this long without hearing from the client \
+             (TCP_DROP_SECS)"
+        );
+    }
     let mut relay_source = if args.relay_socket {
         let path = local_socket::app_support_path(relay_socket::SOCKET_NAME)
             .context("--relay-socket: no home directory for the socket")?;
@@ -4999,14 +5010,26 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
             args.bind,
             &path,
             relay_limit,
+            tcp_drop,
         )?)
     } else {
         None
     };
+    // Without --relay-socket, the TCP listener RdpServer::run would bind,
+    // with the drop time set on each connection.
+    let mut tcp_source = match relay_source {
+        Some(_) => None,
+        None => Some(tcp_drop::TcpDropSource::new(
+            ironrdp_server::TcpConnectionSource::bind(args.bind)
+                .with_context(|| format!("bind {}", args.bind))?,
+            tcp_drop,
+        )),
+    };
     let serve = async {
-        match relay_source.as_mut() {
-            Some(source) => server.serve(source).await,
-            None => server.run().await,
+        match (relay_source.as_mut(), tcp_source.as_mut()) {
+            (Some(source), _) => server.serve(source).await,
+            (None, Some(source)) => server.serve(source).await,
+            (None, None) => unreachable!("one of the two sources is bound"),
         }
     };
     // The server future runs on this (the main) thread; the heartbeat beside

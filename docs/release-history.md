@@ -2,10 +2,18 @@
 
 The fork entries come first. Upstream release notes follow for historical context.
 
-## Fork v0.20.0-dev — localized controller and session-only microphone
+## Fork v0.20.0-dev — controller, microphone and connection reliability
 
-Integrates [upstream through 9b8dd79](https://github.com/clintcan/macrdp/compare/6dea66e...9b8dd79),
-including the configuration and adaptive bitrate changes after v0.19.2.
+Integrates [upstream through 5e82abb](https://github.com/clintcan/macrdp/compare/6dea66e...5e82abb).
+This includes the Keychain and redirected-drive changes from
+[GHSA-w8w5-9q5x-4v5p](https://github.com/clintcan/macrdp/security/advisories/GHSA-w8w5-9q5x-4v5p).
+Display queries skip off-screen windows and network measurement uses session
+traffic. The input and cursor paths release temporary objects after each event.
+When disconnect locking is active, a direct TCP connection that stops responding
+normally enters the disconnect sequence after about ten seconds.
+
+The server prefers stereo microphone input and still corrects sustained
+half-rate mono from clients that negotiate 44.1 kHz but send 22.05 kHz.
 The controller can change the microphone name through the plug-in even
 when the driver hides the device. Existing device names, the remote-only
 audio path and physical display recovery remain available. Service restarts

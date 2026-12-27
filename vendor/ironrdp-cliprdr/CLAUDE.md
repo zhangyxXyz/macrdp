@@ -1,6 +1,6 @@
 # Local CLIPRDR divergence / 本地剪贴板协议改动
 
-Based on IronRDP commit `1977020023ba4ce8cbfb9322d1b56bc78cee983d`.
+Based on IronRDP commit `85e4fa1d57023464aedaadd64269b5cf78a6c330`.
 Standalone manifest pins sibling crates to the same revision. Upstream MIT and
 Apache licenses are retained. This fork is patched from both crates.io and the
 git workspace to ensure a single shared CLIPRDR type.

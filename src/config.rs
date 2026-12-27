@@ -574,6 +574,7 @@ pub const SUPPORTED_KEYS: &[&str] = &[
     "RICH_CLIPBOARD",
     "STATS_ENDPOINT",
     "STATS_PORT",
+    "TCP_DROP_SECS",
     "TLS_CERT",
     "TLS_KEY",
     "UDP_MIGRATE_EGFX",
@@ -752,6 +753,7 @@ pub(crate) const ENV_BRIDGE: &[(&str, &str)] = &[
         "LOCK_ON_DISCONNECT_DELAY_MS",
         "MACRDP_LOCK_ON_DISCONNECT_DELAY_MS",
     ),
+    ("TCP_DROP_SECS", "MACRDP_TCP_DROP_SECS"),
 ];
 
 #[cfg(test)]
@@ -817,6 +819,17 @@ mod tests {
         assert!(!Document::parse("EXTRA_FLAGS=--config nested.env")
             .errors
             .is_empty());
+    }
+
+    #[test]
+    fn tcp_drop_bridge_preserves_explicit_zero_and_custom_timeouts() {
+        assert!(ENV_BRIDGE.contains(&("TCP_DROP_SECS", "MACRDP_TCP_DROP_SECS")));
+        for value in ["0", "10", "3600"] {
+            let doc = Document::parse(&format!("TCP_DROP_SECS={value}\n"));
+            doc.ensure_valid().unwrap();
+            assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+            assert_eq!(doc.values["TCP_DROP_SECS"], value);
+        }
     }
 
     #[test]

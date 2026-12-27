@@ -2519,8 +2519,7 @@ async fn one_soft_sync_moves_lossy_audio_and_egfx_onto_two_tunnels() -> anyhow::
 
 /// Network auto-detect (on by default): with IronRDP's auto-detect enabled and macrdp's
 /// ticker running, a client that opened the MCS message channel receives RTT
-/// Measure Requests on it. Nothing else in macrdp sends auto-detect PDUs, so
-/// without the ticker (or without `enable_autodetect`) none ever arrive.
+/// Measure Requests on it even with the optional login probe disabled.
 #[tokio::test]
 async fn network_autodetect_sends_rtt_probes_on_the_message_channel() -> anyhow::Result<()> {
     use ironrdp_pdu::mcs::McsMessage;
@@ -2617,6 +2616,11 @@ async fn network_autodetect_sends_rtt_probes_on_the_message_channel() -> anyhow:
 /// after the logon but never a continuous bandwidth measurement, so a result
 /// with a bandwidth can only come from the connect-time one; IronRDP's own
 /// auto-detect alone sends no result until a continuous measurement completes.
+///
+/// macrdp leaves the connect-time phase off (it delays the first picture;
+/// clintcan/IronRDP#13), and the figure then comes from the first large
+/// graphics write, which the fork's own tests cover. This test turns the phase
+/// on, so the opt-in path keeps working.
 #[tokio::test]
 async fn network_autodetect_reports_the_connect_time_bandwidth() -> anyhow::Result<()> {
     use ironrdp_pdu::mcs::{McsMessage, SendDataRequest};
@@ -2630,6 +2634,7 @@ async fn network_autodetect_reports_the_connect_time_bandwidth() -> anyhow::Resu
     let mut server =
         build_test_server_full(3389, 1024, 768, false, None, crate::bitmap_codecs(), true);
     server.enable_autodetect();
+    server.enable_connect_time_autodetect();
     let ticker = crate::spawn_autodetect_ticker(
         server.event_sender().clone(),
         std::time::Duration::from_millis(100),

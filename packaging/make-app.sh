@@ -251,8 +251,7 @@ echo "Done. Installed: $APP_DIR/macrdp.app"
 codesign -dv "$APP_DIR/macrdp.app" 2>&1 | sed 's/^/    /'
 echo
 echo "Next:"
-echo "  1. Store the password once:"
-echo "       security add-generic-password -s macrdp -a \"\$(id -un)\" -w 'YOUR_PASSWORD'"
+echo "  1. Use macrdpController to save your password in Keychain."
 echo "  2. Install + load the LaunchAgent:"
 echo "       APP_DIR=\"$APP_DIR\" packaging/install-launchagent.sh"
 echo "  3. Grant Screen Recording + Accessibility to macrdp.app when prompted"

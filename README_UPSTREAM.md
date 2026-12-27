@@ -163,7 +163,7 @@ requires a stable signing identity.
 
 ```bash
 packaging/make-app.sh                                 # build + sign + install to /Applications
-security add-generic-password -s macrdp -a "$(id -un)" -w 'YOUR_PASSWORD'
+security add-generic-password -s macrdp -a "$(id -un)" -w  # Enter the password at the prompt
 packaging/install-launchagent.sh                      # load LaunchAgent (label com.clintcan.macrdp)
 ```
 

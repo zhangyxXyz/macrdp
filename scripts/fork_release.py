@@ -159,14 +159,13 @@ def verify_release(repo, release, expected_tag=None, expected_sha=None):
     return sha
 
 
-def notes(tag, sha, repo):
+def notes(tag, sha):
     changelog = Path('CHANGELOG.md').read_text()
     heading = '## ' + tag + '\n'
     if heading not in changelog:
         raise ValueError('tag must have a reviewed CHANGELOG section')
-    link = f'https://github.com/{repo}/blob/{tag}/CHANGELOG.md#{tag.replace(".", "")}'
     template = Path('packaging/RELEASE_NOTES.md').read_text()
-    return f'{MARKER}sha={sha} -->\n\n' + template.format(tag=tag, changelog_url=link, source_sha=sha)
+    return f'{MARKER}sha={sha} -->\n\n' + template.format(tag=tag, source_sha=sha)
 
 
 def stage(repo, tag, sha, directory):
@@ -192,7 +191,7 @@ def stage(repo, tag, sha, directory):
     old = published[0] if published else None
     old_identity = release_identity(old) if old else None
     release = drafts[0] if drafts else None
-    body = notes(tag, sha, repo)
+    body = notes(tag, sha)
     require_tag_source(repo, tag, sha)
     data = {'tag_name': staged_tag, 'target_commitish': sha, 'name': 'macrdp ' + tag,
             'body': body, 'draft': True, 'prerelease': True}

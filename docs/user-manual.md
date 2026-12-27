@@ -329,6 +329,8 @@ Notes:
   when prompted. A USB trigger device is still needed for the handler.
 - Generic USB forwarding requires a separate server entitlement. The standard
   fork archive uses the camera and microphone channels for those devices.
+  If mstsc shows a grey webcam picture, clear the camera under **Other supported
+  RemoteFX USB devices**, select it under **Video capture devices** and reconnect.
 
 ## Keyboard and shortcuts
 

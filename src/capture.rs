@@ -876,6 +876,34 @@ impl std::fmt::Display for DisplayMissing {
 
 impl std::error::Error for DisplayMissing {}
 
+/// Options for display-only `SCShareableContent` queries.
+///
+/// Every capture and audio caller only reads `content.displays()` and discards
+/// the window list. The default query (`exclude_desktop_windows = false`,
+/// `on_screen_windows_only = false`) asks `replayd` to serialise every
+/// off-screen window across XPC. On macOS, `WindowServer` can accumulate
+/// thousands of off-screen 1×1 `"Packages Display 1..8 Shield"` windows across
+/// display sleep/wake cycles (~12,264 leaked overnight on macOS 26.6.2),
+/// stalling each unfiltered call for ~8.4 s (~16.6 s on connect when video and
+/// audio query back-to-back). Limiting to on-screen, non-desktop windows
+/// returns the same display list in ~20 ms.
+#[cfg(target_os = "macos")]
+pub(crate) fn display_shareable_content_options(
+) -> screencapturekit::async_api::AsyncSCShareableContentOptions {
+    screencapturekit::async_api::AsyncSCShareableContent::create()
+        .with_exclude_desktop_windows(true)
+        .with_on_screen_windows_only(true)
+}
+
+/// Fetch `SCShareableContent` for callers that only inspect `.displays()`.
+#[cfg(target_os = "macos")]
+pub(crate) async fn shareable_content_for_displays() -> std::result::Result<
+    screencapturekit::shareable_content::SCShareableContent,
+    screencapturekit::error::SCError,
+> {
+    display_shareable_content_options().get().await
+}
+
 /// Look up the primary display's pixel dimensions via ScreenCaptureKit.
 ///
 /// Without Screen Recording, use the main display's logical bounds. Querying
@@ -885,7 +913,6 @@ pub async fn primary_display_size() -> Result<Option<(u16, u16)>> {
     #[cfg(target_os = "macos")]
     {
         use anyhow::{anyhow, Context};
-        use screencapturekit::async_api::AsyncSCShareableContent;
 
         let fallback = || {
             let size = core_graphics::display::CGDisplay::main().bounds().size;
@@ -895,7 +922,7 @@ pub async fn primary_display_size() -> Result<Option<(u16, u16)>> {
         if !crate::permissions::screen_allowed() {
             return Ok(fallback());
         }
-        let content = match AsyncSCShareableContent::get().await {
+        let content = match shareable_content_for_displays().await {
             Ok(content) => content,
             Err(e) => {
                 let error =
@@ -909,9 +936,13 @@ pub async fn primary_display_size() -> Result<Option<(u16, u16)>> {
         let displays = content.displays();
         let ids: Vec<u32> = displays.iter().map(|d| d.display_id()).collect();
         let main_id = core_graphics::display::CGDisplay::main().id;
-        let display = mirror_display_index(&ids, main_id)
-            .map(|i| &displays[i])
-            .context("no displays available")?;
+        // A locked Mac can return an empty SCK list even with permission.
+        // This is only the initial size hint. Capture resolves a real display
+        // again after authentication, when the session can be unlocked.
+        let Some(index) = mirror_display_index(&ids, main_id) else {
+            return Ok(fallback());
+        };
+        let display = &displays[index];
         let w = u16::try_from(display.width()).context("display width > u16")?;
         let h = u16::try_from(display.height()).context("display height > u16")?;
         Ok(Some((w, h)))
@@ -2091,7 +2122,6 @@ pub(crate) mod macos {
     use super::*;
 
     use anyhow::{anyhow, Context};
-    use screencapturekit::async_api::AsyncSCShareableContent;
     use screencapturekit::cm::{CMSampleBuffer, SCFrameStatus};
     use screencapturekit::cv::{CVPixelBuffer, CVPixelBufferLockFlags};
     use screencapturekit::error::SCStreamErrorCode;
@@ -2739,7 +2769,7 @@ pub(crate) mod macos {
     ) -> Result<screencapturekit::shareable_content::SCDisplay> {
         let mut attempt = 0;
         loop {
-            let content = AsyncSCShareableContent::get()
+            let content = shareable_content_for_displays()
                 .await
                 .map_err(|e| anyhow!("AsyncSCShareableContent::get failed (likely Screen Recording permission denied): {e:?}"))?;
             let displays = content.displays();
@@ -2935,7 +2965,7 @@ pub(crate) mod macos {
             let timeout = Duration::from_secs(8);
             let deadline = tokio::time::Instant::now() + timeout;
             loop {
-                let content = tokio::time::timeout_at(deadline, AsyncSCShareableContent::get())
+                let content = tokio::time::timeout_at(deadline, shareable_content_for_displays())
                     .await.context("ScreenCaptureKit display enumeration exceeded 8 seconds")?
                     .map_err(|e| anyhow!("ScreenCaptureKit display enumeration failed (check Screen Recording permission): {e:?}"))?;
                 let displays = content.displays();
@@ -3264,7 +3294,7 @@ pub(crate) mod macos {
             if !crate::permissions::screen_allowed() {
                 return Err(CaptureStop::PermissionDenied);
             }
-            let content = match AsyncSCShareableContent::get().await {
+            let content = match shareable_content_for_displays().await {
                 Ok(content) => content,
                 Err(e) => {
                     let error = screen_recording_denied(anyhow!("reopening capture: {e:?}"));
@@ -4250,6 +4280,46 @@ mod stub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn display_shareable_content_query_skips_offscreen_and_desktop_windows() {
+        use screencapturekit::async_api::AsyncSCShareableContent;
+
+        let opts = display_shareable_content_options();
+        assert_eq!(
+            opts,
+            AsyncSCShareableContent::create()
+                .with_exclude_desktop_windows(true)
+                .with_on_screen_windows_only(true),
+        );
+        assert_ne!(opts, AsyncSCShareableContent::create());
+    }
+
+    #[test]
+    fn display_only_sck_callers_do_not_use_unfiltered_get() {
+        // Every call in capture.rs and audio.rs only inspects `.displays()` and
+        // must go through `shareable_content_for_displays()` instead of the
+        // unfiltered `AsyncSCShareableContent::get()`.
+        for (name, src) in [
+            ("src/capture.rs", include_str!("capture.rs")),
+            ("src/audio.rs", include_str!("audio.rs")),
+        ] {
+            // capture.rs has a lost_damage_tests module between production callers.
+            let (prod, _) = src
+                .split_once("\n#[cfg(test)]\nmod tests {")
+                .expect("expected the main tests module");
+            for (idx, line) in prod.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                assert!(
+                    !code.contains("AsyncSCShareableContent::get("),
+                    "{name}:{} calls unfiltered AsyncSCShareableContent::get(); \
+                     use capture::shareable_content_for_displays() instead",
+                    idx + 1,
+                );
+            }
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn locked_display_sleep_with_missing_source_disconnects_without_reopening() {

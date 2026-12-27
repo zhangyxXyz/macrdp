@@ -497,7 +497,7 @@ async fn open_screen_audio(
     is_current: impl Fn() -> bool,
 ) -> anyhow::Result<(CaptureStream, usize)> {
     use anyhow::{anyhow, Context};
-    use screencapturekit::async_api::{AsyncSCShareableContent, AsyncSCStream};
+    use screencapturekit::async_api::AsyncSCStream;
     use screencapturekit::prelude::{
         CMTime, SCContentFilter, SCStreamConfiguration, SCStreamOutputType,
     };
@@ -513,11 +513,13 @@ async fn open_screen_audio(
             loop {
                 anyhow::ensure!(is_current(), "audio session retired");
                 if crate::display_session::audio_ready() {
-                    let content = AsyncSCShareableContent::get().await.map_err(|e| {
-                        crate::capture::screen_recording_denied(anyhow!(
-                            "SCShareableContent for audio: {e:?}"
-                        ))
-                    })?;
+                    let content = crate::capture::shareable_content_for_displays()
+                        .await
+                        .map_err(|e| {
+                            crate::capture::screen_recording_denied(anyhow!(
+                                "SCShareableContent for audio: {e:?}"
+                            ))
+                        })?;
                     let displays = content.displays();
                     let ids: Vec<_> = displays.iter().map(|d| d.display_id()).collect();
                     let id = shared.lock().unwrap().resolve_ready_audio(&ids);
@@ -533,7 +535,7 @@ async fn open_screen_audio(
     } else {
         let content = tokio::time::timeout(
             std::time::Duration::from_secs(8),
-            AsyncSCShareableContent::get(),
+            crate::capture::shareable_content_for_displays(),
         )
         .await
         .context("audio display enumeration exceeded 8 seconds")?

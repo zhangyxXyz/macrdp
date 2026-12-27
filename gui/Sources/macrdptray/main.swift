@@ -338,8 +338,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         print("installed: \(plistURL.path) -> \(serverApp.path)")
         if usesKeychain && !hasKeychainPassword() {
-            print("note: Keychain password not set — store it with:")
-            print("  security add-generic-password -U -s macrdp -a \(keychainAccount) -w '<password>'")
+            print("Open macrdpController to set the Keychain password for \(keychainAccount).")
         }
         return 0
     }
@@ -437,10 +436,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                   L("The password doesn't match the macOS account %@. Nothing was saved. Try again.", account))
             return promptAndStorePassword()
         }
-        let r = run("/usr/bin/security",
-                    ["add-generic-password", "-U", "-s", "macrdp", "-a", account,
-                     "-w", field.stringValue])
-        if r.code != 0 {
+        // Through stdin, never the arguments: every account can read another
+        // user's process arguments with `ps` (GHSA-w8w5-9q5x-4v5p).
+        if !storeKeychainPassword(service: "macrdp", account: account, password: field.stringValue) {
             alert(style: .critical, L("Couldn't save password"), L("Keychain returned an error."))
             return false
         }

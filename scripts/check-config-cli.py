@@ -49,6 +49,9 @@ with tempfile.TemporaryDirectory(prefix="macrdp-config-smoke-") as temporary:
     assert defaults["stats_transport"] == "unix" and "stats_port" not in defaults
     assert defaults["max_client_size"] == "4096x2304"
     assert validate("STATS_PORT=40245\n")["warnings"]
+    assert "TCP_DROP_SECS" in caps["supported_config_keys"]
+    for seconds in [0, 10, 60]:
+        assert not validate(f"TCP_DROP_SECS={seconds}\n")["warnings"]
     multi = validate(base + "MULTI_MONITOR=1\nMULTI_MONITOR_MAX=4\nMAIN_DISPLAY_WHILE_CONNECTED=1\n")
     assert multi["effective"]["multi_monitor"] and multi["effective"]["main_display_while_connected"]
     assert not multi["warnings"]
