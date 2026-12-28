@@ -250,7 +250,9 @@ the Mac can use the desktop while it is unlocked.
   to quit, an on-screen app switcher, and un-minimizing with Cmd+Tab.
 - **UDP multitransport**: lets mstsc on the same network use a UDP connection for sound, which
   copes better with a busy link. *Move video onto UDP* is experimental. Slow links (VPNs) stay on
-  TCP automatically, and other clients ignore it.
+  TCP automatically, and other clients ignore it. Turning on *Move video onto UDP* enables
+  H.264. Turning off H.264 also turns off video migration and leaves the UDP tunnel enabled
+  if it was already on.
 - **Live statistics endpoint** is off by default. It makes runtime information
   available to the server account via `~/Library/Application Support/macrdp/stats.sock`.
   Upgrade both apps together when switching from the older TCP endpoint.

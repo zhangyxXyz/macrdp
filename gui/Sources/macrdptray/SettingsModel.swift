@@ -166,6 +166,11 @@ final class SettingsModel: ObservableObject {
 
     func setBool(_ key: String, _ value: Bool) {
         reviewWarnings = []
+        // Video migration requires H.264. Clear it before normalize() can
+        // turn H.264 back on, leaving the UDP tunnel available for audio.
+        if key == "ENABLE_H264", !value, bool("UDP_MIGRATE_EGFX") {
+            draft["UDP_MIGRATE_EGFX"] = "0"
+        }
         draft[key] = value ? "1" : "0"
         normalize()
     }

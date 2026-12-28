@@ -13,6 +13,8 @@ Install both apps together. In **Media**, update the microphone driver once to u
 
 | Area / 模块 | English | 简体中文 |
 | --- | --- | --- |
+| Mouse / 鼠标 | Fix sliders reverting on release in Chromium apps when the pointer stops before mouse-up. | 修复在 Chromium 应用中拖动滑块、停稳后松手时滑块回弹的问题。 |
+| Video / 视频 | Turning off H.264 also turns off video migration while keeping UDP available for audio. | 关闭 H.264 时一并关闭 UDP 视频迁移，保留已开启的 UDP 音频通道。 |
 | Controller / 控制器 | Switch between English, Simplified Chinese, Traditional Chinese and Japanese. Use the setup guide to check Screen Recording and Accessibility. The service can apply grants when idle. | 支持英语、简体中文、繁体中文和日语切换。设置向导可检查屏幕录制和辅助功能权限，服务可在空闲时重启以应用新权限。 |
 | Security / 安全 | Keep passwords out of process arguments when saving to Keychain. Restrict local access to redirected drives. See [GHSA-w8w5-9q5x-4v5p](https://github.com/clintcan/macrdp/security/advisories/GHSA-w8w5-9q5x-4v5p). | 写入钥匙串时避免在进程参数中暴露密码，收紧本机其他账号对重定向磁盘的访问。 |
 | Microphone / 麦克风 | Prefer 44.1 kHz stereo. Keep correcting 22.05 kHz mono streams that clients report as 44.1 kHz. Neither change requires a driver update. | 优先协商 44.1 kHz 双声道。单声道仍保留 22.05 kHz 半采样率补偿，避免变调和断续。两项修复均无需更新驱动。 |

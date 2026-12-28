@@ -34,7 +34,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           # Linux runners can block. Allowed: crates.io and the Rust toolchain, GitHub
           # (the clintcan/IronRDP clone in check-ironrdp-pin.sh), and the Actions cache
@@ -140,7 +140,7 @@ jobs:
       # Bound monitoring startup separately so a stalled agent fails before
       # consuming the time reserved for builds and tests.
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         timeout-minutes: 3
         with:
           egress-policy: audit

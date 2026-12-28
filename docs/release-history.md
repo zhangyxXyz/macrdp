@@ -4,7 +4,11 @@ The fork entries come first. Upstream release notes follow for historical contex
 
 ## Fork v0.20.0-dev — controller, microphone and connection reliability
 
-Integrates [upstream through 5e82abb](https://github.com/clintcan/macrdp/compare/6dea66e...5e82abb).
+Integrates [upstream through ec5bc8d](https://github.com/clintcan/macrdp/compare/6dea66e...ec5bc8d).
+Turning off H.264 in the controller also turns off video migration while
+keeping the UDP tunnel available for audio. Releasing a mouse button at
+the last reported position no longer sends a duplicate drag that could
+make Chromium sliders discard a change.
 This includes the Keychain and redirected-drive changes from
 [GHSA-w8w5-9q5x-4v5p](https://github.com/clintcan/macrdp/security/advisories/GHSA-w8w5-9q5x-4v5p).
 Display queries skip off-screen windows and network measurement uses session
