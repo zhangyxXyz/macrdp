@@ -509,6 +509,15 @@ fn move_origin(
     }
 }
 
+/// A release often repeats the last remote point. A stationary drag posted
+/// immediately before the up can reach Chromium with buttons=0, causing it to
+/// release pointer capture before the slider gets the up. Compare the mapped
+/// points before rounding. The local cursor can move independently.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn move_before_button(pressed: bool, last: (f64, f64), target: (f64, f64)) -> bool {
+    pressed || last != target
+}
+
 /// The client's wheel delta, inverted when `reverse` is set.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn wheel_delta(raw: i32, reverse: bool) -> i32 {
@@ -566,6 +575,28 @@ mod coord_tests {
         scroll_lines, should_alt_q_quit, should_remap_click, switcher_click_step, wheel_delta,
         HeldKeys, LayoutRoute, ResyncPlan, ResyncTrigger,
     };
+
+    #[test]
+    fn mouse_up_at_the_last_point_does_not_synthesize_a_drag() {
+        let end = (300.0, 80.0);
+        // An absolute release and zero relative motion both resolve here.
+        assert!(!super::move_before_button(false, end, end));
+        // A standalone button-down must still position the cursor for taps.
+        assert!(super::move_before_button(true, end, end));
+        assert!(super::move_before_button(true, (20.0, 30.0), end));
+        // Only the release carries the last part of this drag.
+        assert!(super::move_before_button(false, (280.0, 80.0), end));
+        assert!(super::move_before_button(false, (300.0, 75.0), end));
+    }
+
+    #[test]
+    fn dragging_keeps_subpoint_motion_but_skips_clamped_repeats() {
+        let map = |x| map_client_to_display(x, 0, 300, 150, 100.0, 50.0, false);
+        let (a, b) = (map(30), map(31));
+        assert_eq!(move_delta(a, b), (0, 0));
+        assert!(super::move_before_button(false, a, b));
+        assert!(!super::move_before_button(false, map(299), map(305)));
+    }
 
     #[test]
     fn a_point_maps_onto_its_monitors_display() {
@@ -2621,18 +2652,18 @@ mod macos {
             mark_input_activity();
             self.resync_modifiers_if_stale();
             match event {
-                MouseEvent::Move { x, y } => self.move_to(x, y, desktop_w, desktop_h, letterbox),
-                // A button event carries the pointer position: apply it first, or a
-                // client that sends a tap as a lone button PDU (the iOS Windows App
-                // in touch mode) clicks wherever the cursor last was.
+                MouseEvent::Move { x, y } => {
+                    let point = self.absolute_point(x, y, desktop_w, desktop_h, letterbox);
+                    self.post_move(point);
+                }
                 MouseEvent::Button {
                     x,
                     y,
                     button,
                     pressed,
                 } => {
-                    self.move_to(x, y, desktop_w, desktop_h, letterbox);
-                    self.mouse_button(button, pressed);
+                    let point = self.absolute_point(x, y, desktop_w, desktop_h, letterbox);
+                    self.mouse_button(button, pressed, point);
                 }
                 MouseEvent::ButtonRel {
                     x,
@@ -2640,20 +2671,28 @@ mod macos {
                     button,
                     pressed,
                 } => {
-                    self.move_rel(x, y);
-                    self.mouse_button(button, pressed);
+                    let point = self.relative_point(x, y);
+                    self.mouse_button(button, pressed, point);
                 }
                 MouseEvent::VerticalScroll { value } => self.scroll(i32::from(value), 0),
                 // RDP's horizontal wheel is positive to the right; macOS's
                 // horizontal scroll delta is positive to the left.
                 MouseEvent::HorizontalScroll { value } => self.scroll(0, -i32::from(value)),
                 MouseEvent::Scroll { x, y } => self.ainput_scroll(x, y),
-                MouseEvent::RelMove { x, y } => self.move_rel(x, y),
+                MouseEvent::RelMove { x, y } => {
+                    let point = self.relative_point(x, y);
+                    self.post_move(point);
+                }
                 _ => trace!(?event, "mouse event not implemented"),
             }
         }
 
-        fn mouse_button(&mut self, button: MouseButton, pressed: bool) {
+        fn mouse_button(&mut self, button: MouseButton, pressed: bool, point: (f64, f64)) {
+            // A tap can arrive without a preceding move (iOS touch mode), and
+            // a release can carry the only report of the final drag position.
+            if super::move_before_button(pressed, (self.last_x, self.last_y), point) {
+                self.post_move(point);
+            }
             match button {
                 MouseButton::Left => self.button(CGMouseButton::Left, pressed),
                 MouseButton::Right => self.button(CGMouseButton::Right, pressed),
@@ -2682,10 +2721,16 @@ mod macos {
             ))
         }
 
-        fn move_to(&mut self, x: u16, y: u16, desktop_w: u16, desktop_h: u16, letterbox: bool) {
-            if let Some((gx, gy)) = self.multi_monitor_point(x, y) {
-                self.post_move(gx, gy);
-                return;
+        fn absolute_point(
+            &mut self,
+            x: u16,
+            y: u16,
+            desktop_w: u16,
+            desktop_h: u16,
+            letterbox: bool,
+        ) -> (f64, f64) {
+            if let Some(point) = self.multi_monitor_point(x, y) {
+                return point;
             }
             // Scale desktop coords → screen points, then translate into the
             // target display's slot in the global coord space. The origin
@@ -2695,7 +2740,7 @@ mod macos {
             let (ox, oy, sw, sh) = self.target_bounds();
             let (mx, my) =
                 super::map_client_to_display(x, y, desktop_w, desktop_h, sw, sh, letterbox);
-            self.post_move(ox + mx, oy + my);
+            (ox + mx, oy + my)
         }
 
         /// Relative mouse motion (MS-RDPBCGR `TS_POINTERREL_EVENT` / the
@@ -2711,14 +2756,14 @@ mod macos {
         /// dropped entirely (`trace!` no-op), which — on a client that relies
         /// on it for some or all pointer motion — left the cursor unable to
         /// reach the screen edge at all.
-        fn move_rel(&mut self, dx: i32, dy: i32) {
+        fn relative_point(&mut self, dx: i32, dy: i32) -> (f64, f64) {
             let (ox, oy, sw, sh) = self.target_bounds();
             let sx = (self.last_x + f64::from(dx)).clamp(ox, ox + sw - 1.0);
             let sy = (self.last_y + f64::from(dy)).clamp(oy, oy + sh - 1.0);
-            self.post_move(sx, sy);
+            (sx, sy)
         }
 
-        fn post_move(&mut self, sx: f64, sy: f64) {
+        fn post_move(&mut self, (sx, sy): (f64, f64)) {
             let now = std::time::Instant::now();
             let cursor = CGEvent::new(self.source.clone())
                 .ok()
