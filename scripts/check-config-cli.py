@@ -48,6 +48,29 @@ with tempfile.TemporaryDirectory(prefix="macrdp-config-smoke-") as temporary:
     assert defaults["enable_h264"] and defaults["network_autodetect"] and defaults["lossless_text"]
     assert defaults["stats_transport"] == "unix" and "stats_port" not in defaults
     assert defaults["max_client_size"] == "4096x2304"
+    assert {"AUDIO_CAPTURE_SCOPE", "AUDIO_OUTPUT_UID"} <= set(caps["supported_config_keys"])
+    assert not defaults["audio_remote_only"] and defaults["audio_capture_scope"] == "default"
+    assert validate("AUDIO_REMOTE_ONLY=1")["effective"]["audio_capture_scope"] == "default"
+    uid = "--offline:设备 #2=Out"
+    for scope in ["default", "all", "device"]:
+        report = validate(f"AUDIO_REMOTE_ONLY=1\nAUDIO_CAPTURE_SCOPE={scope}\nAUDIO_OUTPUT_UID='{uid}'\n")
+        assert not report["warnings"]
+        assert report["effective"]["audio_capture_scope"] == scope
+        assert report["effective"]["audio_output_uid"] == (uid if scope == "device" else None)
+    extra = validate('EXTRA_FLAGS="--audio-remote-only --audio-capture-scope device --audio-output-uid USB:2"')
+    assert extra["effective"]["audio_output_uid"] == "USB:2"
+    assert validate("AUDIO_REMOTE_ONLY=0\nAUDIO_CAPTURE_SCOPE=device")["effective"]["audio_output_uid"] is None
+    for invalid in [
+        "AUDIO_CAPTURE_SCOPE=any",
+        "AUDIO_CAPTURE_SCOPE=device",
+        "AUDIO_CAPTURE_SCOPE=device\nAUDIO_OUTPUT_UID='  '",
+        "AUDIO_OUTPUT_UID=bad\x00uid",
+        "AUDIO_CAPTURE_SCOPE=default\nEXTRA_FLAGS=--audio-capture-scope all",
+        "AUDIO_OUTPUT_UID=USB:1\nEXTRA_FLAGS=--audio-output-uid=USB:2",
+        "EXTRA_FLAGS=--audio-capture-scope=device",
+    ]:
+        validate("AUDIO_REMOTE_ONLY=1\n" + invalid, valid=False)
+    validate("AUDIO_REMOTE_ONLY=0\nEXTRA_FLAGS=--audio-remote-only", valid=False)
     assert validate("STATS_PORT=40245\n")["warnings"]
     assert "TCP_DROP_SECS" in caps["supported_config_keys"]
     for seconds in [0, 10, 60]:

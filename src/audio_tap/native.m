@@ -9,8 +9,20 @@
 #include <math.h>
 
 #define CAPACITY 8192
+// The stream index for CATapDescription is relative to the output scope, not
+// an AudioStreamID. Refuse ambiguous multi-stream devices rather than muting
+// one stream while playing another locally.
+struct Output {
+    AudioDeviceID id;
+    AudioStreamID stream;
+    Float64 rate;
+    UInt32 channels;
+};
 struct Tap {
     AudioObjectID tap, device;
+    struct Output output; // zero for the explicit all-outputs mix
+    bool follow_default;
+    CFStringRef output_uid;
     AudioDeviceIOProcID proc;
     pthread_mutex_t mutex;
     float left[CAPACITY], right[CAPACITY];
@@ -31,7 +43,8 @@ static OSStatus receive(AudioObjectID device, const AudioTimeStamp *now,
     const AudioBuffer *b = input->mNumberBuffers == 2 ? &input->mBuffers[1] : a;
     bool planar = input->mNumberBuffers == 2 && a->mNumberChannels == 1 && b->mNumberChannels == 1;
     bool interleaved = input->mNumberBuffers == 1 && a->mNumberChannels == 2;
-    if ((!planar && !interleaved) || a->mDataByteSize % (sizeof(float) * a->mNumberChannels) ||
+    bool mono = input->mNumberBuffers == 1 && a->mNumberChannels == 1;
+    if ((!planar && !interleaved && !mono) || a->mDataByteSize % (sizeof(float) * a->mNumberChannels) ||
         (planar && b->mDataByteSize != a->mDataByteSize)) {
         atomic_store(&t->invalid, true); return noErr;
     }
@@ -44,8 +57,8 @@ static OSStatus receive(AudioObjectID device, const AudioTimeStamp *now,
     for (size_t i = start; i < frames; i++) {
         if (t->count == CAPACITY) { t->head = (t->head + 1) % CAPACITY; t->count--; }
         size_t dst = (t->head + t->count++) % CAPACITY;
-        t->left[dst] = l[planar ? i : 2*i];
-        t->right[dst] = r[planar ? i : 2*i+1];
+        t->left[dst] = l[interleaved ? 2*i : i];
+        t->right[dst] = r[interleaved ? 2*i+1 : i];
     }
     pthread_mutex_unlock(&t->mutex);
     return noErr;
@@ -55,10 +68,67 @@ static bool supported_format(AudioStreamBasicDescription f) {
     return f.mFormatID == kAudioFormatLinearPCM &&
         (f.mFormatFlags & kAudioFormatFlagIsFloat) &&
         !(f.mFormatFlags & kAudioFormatFlagIsBigEndian) &&
-        f.mBitsPerChannel == 32 && f.mChannelsPerFrame == 2 &&
-        f.mBytesPerFrame == ((f.mFormatFlags & kAudioFormatFlagIsNonInterleaved) ? 4 : 8) &&
+        f.mBitsPerChannel == 32 && (f.mChannelsPerFrame == 1 || f.mChannelsPerFrame == 2) &&
+        f.mBytesPerFrame == ((f.mFormatFlags & kAudioFormatFlagIsNonInterleaved) ? 4 : 4*f.mChannelsPerFrame) &&
         isfinite(f.mSampleRate) && f.mSampleRate >= 8000 && f.mSampleRate <= 192000 &&
         floor(f.mSampleRate) == f.mSampleRate;
+}
+
+static OSStatus property(AudioObjectID object, UInt32 selector, UInt32 scope, UInt32 size, void *value) {
+    AudioObjectPropertyAddress address = {selector, scope, kAudioObjectPropertyElementMain};
+    UInt32 actual = size;
+    OSStatus status = AudioObjectGetPropertyData(object, &address, 0, NULL, &actual, value);
+    if (status) return status;
+    return actual == size ? noErr : kAudioHardwareBadPropertySizeError;
+}
+
+// Query only. No tap is created until an output is available, so an offline
+// pinned device may safely be polled without triggering a permission prompt.
+static OSStatus resolve_output(CFStringRef uid, struct Output *output) {
+    const UInt32 global = kAudioObjectPropertyScopeGlobal;
+    AudioDeviceID id = kAudioObjectUnknown;
+    OSStatus status;
+    if (uid) {
+        AudioObjectPropertyAddress address = {kAudioHardwarePropertyTranslateUIDToDevice, global, 0};
+        UInt32 size = sizeof(id);
+        status = AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, sizeof(uid),
+                                            &uid, &size, &id);
+    } else {
+        status = property(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice,
+                          global, sizeof(id), &id);
+    }
+    if (status) return status;
+    UInt32 alive = 0;
+    if (!id || property(id, kAudioDevicePropertyDeviceIsAlive, global, sizeof(alive), &alive) || !alive)
+        return kAudioHardwareBadDeviceError;
+    AudioStreamID stream = kAudioObjectUnknown;
+    AudioObjectPropertyAddress streams = {kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput, 0};
+    UInt32 bytes = 0;
+    if (AudioObjectGetPropertyDataSize(id, &streams, 0, NULL, &bytes) || bytes != sizeof(stream))
+        return kAudioDeviceUnsupportedFormatError;
+    status = property(id, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput,
+                      sizeof(stream), &stream);
+    if (status || !stream) return kAudioDeviceUnsupportedFormatError;
+    AudioStreamBasicDescription format = {0};
+    status = property(stream, kAudioStreamPropertyVirtualFormat, global, sizeof(format), &format);
+    if (status) return status;
+    if (!supported_format(format)) return kAudioDeviceUnsupportedFormatError;
+    *output = (struct Output){id, stream, format.mSampleRate, format.mChannelsPerFrame};
+    return noErr;
+}
+
+static bool same_output(struct Output a, struct Output b) {
+    return a.id == b.id && a.stream == b.stream && a.rate == b.rate && a.channels == b.channels;
+}
+
+bool macrdp_tap_route_unchanged(void *handle) {
+    struct Tap *t = handle;
+    if (!t->output.id) return true;
+    @autoreleasepool {
+        struct Output current;
+        return resolve_output(t->follow_default ? NULL : t->output_uid, &current) == noErr &&
+            same_output(t->output, current);
+    }
 }
 
 static OSStatus close_tap(struct Tap *t) {
@@ -80,19 +150,44 @@ static OSStatus close_tap(struct Tap *t) {
             if (status) failure = status;
         }
     }
+    if (t->output_uid) CFRelease(t->output_uid);
     if (callback_removed) { pthread_mutex_destroy(&t->mutex); free(t); }
     return failure;
 }
 
-void *macrdp_tap_open(double *rate, int32_t *error) {
+// Only an explicit all_outputs request can create a global tap. A null UID
+// otherwise means follow the current system default, even on older configs.
+void *macrdp_tap_open(bool all_outputs, const char *uid, double *rate, int32_t *error, bool *unavailable) {
     *error = kAudioHardwareUnsupportedOperationError;
+    *unavailable = false;
     if (@available(macOS 14.2, *)) {
         @autoreleasepool {
+            NSString *selected = uid ? [NSString stringWithUTF8String:uid] : nil;
+            if (uid && (all_outputs || !selected.length)) return NULL;
             struct Tap *t = calloc(1, sizeof(*t));
             if (!t) { *error = -108; return NULL; }
             pthread_mutex_init(&t->mutex, NULL);
             atomic_init(&t->invalid, false);
-            CATapDescription *description = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:@[]];
+            CATapDescription *description;
+            if (all_outputs) {
+                description = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:@[]];
+            } else {
+                t->follow_default = !uid;
+                OSStatus result = resolve_output((__bridge CFStringRef)selected, &t->output);
+                if (!result) {
+                    result = property(t->output.id, kAudioDevicePropertyDeviceUID,
+                                      kAudioObjectPropertyScopeGlobal, sizeof(t->output_uid), &t->output_uid);
+                }
+                NSString *resolved = (__bridge NSString *)t->output_uid;
+                if (result || !resolved.length || (selected && ![selected isEqualToString:resolved])) {
+                    *unavailable = true;
+                    *error = result ?: kAudioHardwareBadDeviceError;
+                    close_tap(t);
+                    return NULL;
+                }
+                description = [[CATapDescription alloc] initExcludingProcesses:@[]
+                                                                  andDeviceUID:resolved withStream:0];
+            }
             description.name = @"macrdp remote audio";
             description.privateTap = YES;
             description.muteBehavior = CATapMutedWhenTapped;
@@ -118,6 +213,10 @@ void *macrdp_tap_open(double *rate, int32_t *error) {
                 status = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)aggregate, &t->device);
             }
             if (!status) status = AudioDeviceCreateIOProcID(t->device, receive, t, &t->proc);
+            if (!status && !macrdp_tap_route_unchanged(t)) {
+                status = kAudioHardwareBadDeviceError;
+                *unavailable = true;
+            }
             if (!status) status = AudioDeviceStart(t->device, t->proc);
             if (status) { OSStatus cleanup = close_tap(t); if (cleanup) NSLog(@"macrdp audio tap initialization cleanup failed: %d", cleanup); *error = status; return NULL; }
             *rate = t->rate; *error = 0;

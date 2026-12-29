@@ -703,11 +703,21 @@ struct Args {
     #[arg(long = "no-mute-on-minimize", action = clap::ArgAction::SetTrue)]
     no_mute_on_minimize: bool,
 
-    /// Capture via a private Core Audio tap and suppress local playback while
-    /// streaming to the client. Requires macOS 14.2+ and audio capture permission.
+    /// Capture and silence the selected output while streaming to the client.
+    /// Requires macOS 14.2+ and system audio recording permission.
     /// Does not change system volume, mute or the default output device.
     #[arg(long)]
     audio_remote_only: bool,
+
+    /// With --audio-remote-only, follow the default output, include all
+    /// outputs, or select a device by UID. Other outputs can still play locally.
+    #[arg(long, value_enum, default_value = "default")]
+    audio_capture_scope: AudioCaptureScope,
+
+    /// Core Audio output device UID for --audio-capture-scope=device.
+    /// A disconnected device keeps its selection until it returns.
+    #[arg(long)]
+    audio_output_uid: Option<String>,
 
     /// Compress forwarded audio as AAC-LC over RDPSND (MS-RDPEA
     /// WAVE_FORMAT_AAC_MS) instead of raw 16-bit PCM — ~11x less audio
@@ -1636,6 +1646,14 @@ enum VdHidpiArg {
 enum ResolutionPolicy {
     Client,
     Fixed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum AudioCaptureScope {
+    Default,
+    All,
+    Device,
 }
 
 /// Expiry classification for an operator-supplied cert. Pure (testable) split
@@ -3133,7 +3151,34 @@ fn client_resolution_enabled(args: &Args) -> bool {
     }
 }
 
+// Resolve policy without querying Core Audio. An offline device is valid and
+// must never broaden the tap to the default output or to all devices.
+fn audio_capture_route(args: &Args) -> Result<Option<audio::CaptureRoute>> {
+    use audio::CaptureRoute;
+    if let Some(uid) = &args.audio_output_uid {
+        if uid.trim().is_empty()
+            || uid.chars().any(char::is_control)
+            || uid.contains(['\u{2028}', '\u{2029}'])
+        {
+            return Err(anyhow!(
+                "AUDIO_OUTPUT_UID (--audio-output-uid) must be a nonempty, single-line device UID without control characters"
+            ));
+        }
+    }
+    if !args.audio_remote_only {
+        return Ok(None);
+    }
+    Ok(Some(match args.audio_capture_scope {
+        AudioCaptureScope::Default => CaptureRoute::Default,
+        AudioCaptureScope::All => CaptureRoute::All,
+        AudioCaptureScope::Device => CaptureRoute::Device(args.audio_output_uid.clone().context(
+            "AUDIO_CAPTURE_SCOPE=device requires AUDIO_OUTPUT_UID (--audio-output-uid) for remote-only playback",
+        )?),
+    }))
+}
+
 fn validate_config_args(args: &Args) -> Result<()> {
+    audio_capture_route(args)?;
     if args.cert.is_some() != args.key.is_some() {
         return Err(anyhow!(
             "--cert and --key must be supplied together (or neither, for the self-signed default)"
@@ -3235,6 +3280,8 @@ fn effective_config(args: &Args) -> serde_json::Value {
         "hidpi": args.hidpi, "fps": args.fps.unwrap_or(if args.enable_h264 { 60 } else { 15 }),
         "enable_h264": args.enable_h264, "bitrate": args.bitrate,
         "cursor_scale": args.cursor_scale, "audio_remote_only": args.audio_remote_only,
+        "audio_capture_scope": args.audio_capture_scope,
+        "audio_output_uid": args.audio_output_uid.as_ref().filter(|_| args.audio_remote_only && args.audio_capture_scope == AudioCaptureScope::Device),
         "h264_max_unacked_frames_requested": args.h264_max_unacked_frames,
         "h264_max_unacked_frames": if args.enable_h264 { args.h264_max_unacked_frames } else { 0 },
         "capture_nv12_requested": args.capture_nv12,
@@ -3377,6 +3424,13 @@ fn args_from_config_values(path: &Path, document: &config::Document) -> Result<A
     }
     if on("AUDIO_REMOTE_ONLY", false) {
         argv.push("--audio-remote-only".into());
+    }
+    if let Some(scope) = cfg.get("AUDIO_CAPTURE_SCOPE") {
+        argv.push(format!("--audio-capture-scope={scope}"));
+    }
+    if let Some(uid) = cfg.get("AUDIO_OUTPUT_UID").filter(|uid| !uid.is_empty()) {
+        // Keep even a UID beginning with '-' a single opaque argument.
+        argv.push(format!("--audio-output-uid={uid}"));
     }
     if on("ENABLE_AAC", false) {
         argv.push("--enable-aac".into());
@@ -4619,7 +4673,7 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
     let sound: Box<dyn ironrdp_server::SoundServerFactory> = Box::new(audio::MacRdpsnd::new(
         Some(display_suppressed.clone()),
         !args.no_mute_on_minimize,
-        args.audio_remote_only,
+        audio_capture_route(&args)?,
         args.enable_aac,
         args.aac_bitrate,
         // Bind audio to the same display the video captures so --detach-primary
@@ -5332,7 +5386,55 @@ mod config_tests {
         let argv = args_from_config(&path).unwrap();
         assert!(argv.audio_remote_only);
         assert!(!argv.enable_aac);
+        assert!(matches!(
+            audio_capture_route(&argv).unwrap(),
+            Some(audio::CaptureRoute::Default)
+        ));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn remote_audio_keeps_an_offline_uid_but_only_targets_it_in_device_mode() {
+        let uid = "--offline:音频 #2=Out";
+        let path = write_temp(
+            "audio-device",
+            &format!("AUDIO_REMOTE_ONLY=1\nAUDIO_CAPTURE_SCOPE=device\nAUDIO_OUTPUT_UID='{uid}'\n"),
+        );
+        let mut args = args_from_config(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(matches!(
+            audio_capture_route(&args).unwrap(),
+            Some(audio::CaptureRoute::Device(id)) if id == uid
+        ));
+        assert_eq!(effective_config(&args)["audio_output_uid"], uid);
+
+        args.audio_capture_scope = AudioCaptureScope::All;
+        assert!(matches!(
+            audio_capture_route(&args).unwrap(),
+            Some(audio::CaptureRoute::All)
+        ));
+        assert!(effective_config(&args)["audio_output_uid"].is_null());
+        args.audio_remote_only = false;
+        assert!(audio_capture_route(&args).unwrap().is_none());
+        assert_eq!(args.audio_output_uid.as_deref(), Some(uid));
+    }
+
+    #[test]
+    fn audio_cli_validates_the_route_before_server_start() {
+        let flags = [
+            "macrdp",
+            "--audio-remote-only",
+            "--audio-capture-scope=device",
+        ];
+        let mut args = Args::try_parse_from(flags).unwrap();
+        assert!(validate_config_args(&args).is_err());
+        for uid in ["", "   ", "bad\0uid", "bad\nuid", "bad\u{2028}uid"] {
+            args.audio_output_uid = Some(uid.into());
+            assert!(validate_config_args(&args).is_err(), "{uid:?}");
+        }
+        args.audio_output_uid = Some("USB:01:02 + L/R".into());
+        validate_config_args(&args).unwrap();
+        assert!(Args::try_parse_from(["macrdp", "--audio-capture-scope=any"]).is_err());
     }
 
     #[test]

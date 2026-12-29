@@ -21,6 +21,7 @@
 "Adjust virtual display scaling in Display." = "Adjust virtual display scaling in Display.";
 "Advanced" = "Advanced";
 "After a short reconnect delay, Detach mode confirms the lock before restoring the displays. Automatic unlock uses your password. Anyone at the Mac can access the unlocked desktop." = "After a short reconnect delay, Detach mode confirms the lock before restoring the displays. Automatic unlock uses your password. Anyone at the Mac can access the unlocked desktop.";
+"All output devices" = "All output devices";
 "Allow" = "Allow";
 "Allow access to this Mac" = "Allow access to this Mac";
 "Allow connections from the network" = "Allow connections from the network";
@@ -35,6 +36,7 @@
 "Applying changes disconnects remote sessions" = "Applying changes disconnects remote sessions";
 "Applying settings — please wait" = "Applying settings — please wait";
 "Approve “macrdp Camera”" = "Approve “macrdp Camera”";
+"Apps using other outputs may still play sound on this Mac." = "Apps using other outputs may still play sound on this Mac.";
 "Ask Again" = "Ask Again";
 "At 200% HiDPI, macOS may show 1080p while RDP transmits 3840 × 2160 pixels." = "At 200% HiDPI, macOS may show 1080p while RDP transmits 3840 × 2160 pixels.";
 "At 200%, a 4K display has a 1920 × 1080 point workspace. Auto selects a scale supported by macOS." = "At 200%, a 4K display has a 1920 × 1080 point workspace. Auto selects a scale supported by macOS.";
@@ -53,6 +55,7 @@
 "Camera redirection" = "Camera redirection";
 "Can't find macrdp.app" = "Can't find macrdp.app";
 "Cancel" = "Cancel";
+"Capture and mute" = "Capture and mute";
 "Capture mode" = "Capture mode";
 "Capture state" = "Capture state";
 "Capture state does not confirm that the client can hear sound." = "Capture state does not confirm that the client can hear sound.";
@@ -62,7 +65,9 @@
 "Check permissions" = "Check permissions";
 "Check that the server is running and try again." = "Check that the server is running and try again.";
 "Check these display overrides in Advanced → Extra flags before applying changes. They will be preserved. %@" = "Check these display overrides in Advanced → Extra flags before applying changes. They will be preserved. %@";
+"Choose a device…" = "Choose a device…";
 "Choose an app to keep Ctrl unmapped in" = "Choose an app to keep Ctrl unmapped in";
+"Choose an output device in Media before applying changes." = "Choose an output device in Media before applying changes.";
 "Choose the USB trigger device" = "Choose the USB trigger device";
 "Clear list" = "Clear list";
 "Client identity" = "Client identity";
@@ -84,6 +89,7 @@
 "Creates a display for authenticated remote sessions and removes it after restoring the physical displays on disconnect." = "Creates a display for authenticated remote sessions and removes it after restoring the physical displays on disconnect.";
 "Ctrl → Control, Windows → Command, Alt → Option." = "Ctrl → Control, Windows → Command, Alt → Option.";
 "Ctrl+Alt+G and Ctrl+Alt+Shift+R always use the same physical keys." = "Ctrl+Alt+G and Ctrl+Alt+Shift+R always use the same physical keys.";
+"Current output" = "Current output";
 "Cursor pointer scale" = "Cursor pointer scale";
 "Cut" = "Cut";
 "Czech" = "Czech";
@@ -122,8 +128,10 @@
 "Fixed pixel size" = "Fixed pixel size";
 "Follow client scale — experimental" = "Follow client scale — experimental";
 "Follow remote client's request" = "Follow remote client's request";
+"Follow system output (recommended)" = "Follow system output (recommended)";
 "For a Mac with natural scrolling on, if remote scrolling comes out backwards." = "For a Mac with natural scrolling on, if remote scrolling comes out backwards.";
 "For a tunnel or reverse proxy running on this Mac: it forwards connections through a private socket and tells macrdp each client's real address, so sign-in limits and the audit log see the actual client. Only your account can use the socket. Takes effect after Apply." = "For a tunnel or reverse proxy running on this Mac: it forwards connections through a private socket and tells macrdp each client's real address, so sign-in limits and the audit log see the actual client. Only your account can use the socket. Takes effect after Apply.";
+"Forwarding and muting will resume when the saved output is available and supported." = "Forwarding and muting will resume when the saved output is available and supported.";
 "Frame rate" = "Frame rate";
 "Frames sent" = "Frames sent";
 "French (AZERTY)" = "French (AZERTY)";
@@ -189,12 +197,14 @@
 "Move video onto UDP (experimental, clean link only)" = "Move video onto UDP (experimental, clean link only)";
 "Move windows to the remote session while connected" = "Move windows to the remote session while connected";
 "Moving video onto the reliable UDP tunnel helps on a clean, low-latency link. Under packet loss the picture can stall for a few seconds until it moves back to TCP. Auto-enables H.264. High-latency links never get UDP." = "Moving video onto the reliable UDP tunnel helps on a clean, low-latency link. Under packet loss the picture can stall for a few seconds until it moves back to TCP. Auto-enables H.264. High-latency links never get UDP.";
+"Mutes the selected output while forwarding audio. Minimizing the RDP window may pause playback. Requires macOS 14.2 or later and permission to record system audio." = "Mutes the selected output while forwarding audio. Minimizing the RDP window may pause playback. Requires macOS 14.2 or later and permission to record system audio.";
 "Name saved. Reopen apps that still show the previous name." = "Name saved. Reopen apps that still show the previous name.";
 "Native RDP server for macOS.\n\nRDP clients connect over TLS to your Mac and get the desktop with keyboard, mouse, clipboard and audio, plus optional H.264 video, headless virtual displays, and drive, smart-card, camera and USB redirection." = "Native RDP server for macOS.\n\nRDP clients connect over TLS to your Mac and get the desktop with keyboard, mouse, clipboard and audio, plus optional H.264 video, headless virtual displays, and drive, smart-card, camera and USB redirection.";
 "Native pixel capture" = "Native pixel capture";
 "Needs access" = "Needs access";
 "Needs one of the Detach/Blank modes above." = "Needs one of the Detach/Blank modes above.";
 "Network" = "Network";
+"No compatible output device is available." = "No compatible output device is available.";
 "No" = "No";
 "No TCP connection detected. RDP session unknown." = "No TCP connection detected. RDP session unknown.";
 "No bundled microphone driver and installer were found." = "No bundled microphone driver and installer were found.";
@@ -218,6 +228,7 @@
 "Operation failed" = "Operation failed";
 "Option+Q quits apps" = "Option+Q quits apps";
 "Option+Tab switches apps" = "Option+Tab switches apps";
+"Output device" = "Output device";
 "Passed verbatim to the server for anything not covered above." = "Passed verbatim to the server for anything not covered above.";
 "Paste" = "Paste";
 "Permissions" = "Permissions";
@@ -250,6 +261,7 @@
 "Remove --display-wake-timeout-secs from Advanced → Extra flags to edit the timeout here." = "Remove --display-wake-timeout-secs from Advanced → Extra flags to edit the timeout here.";
 "Remove --relay-socket from Extra flags to edit this setting here." = "Remove --relay-socket from Extra flags to edit this setting here.";
 "Remove conflicting keyboard options from Extra flags before applying these settings." = "Remove conflicting keyboard options from Extra flags before applying these settings.";
+"Remove the audio routing options from Advanced → Extra flags to edit them here." = "Remove the audio routing options from Advanced → Extra flags to edit them here.";
 "Remove the network auto-detection option from Advanced → Extra flags to edit this setting here." = "Remove the network auto-detection option from Advanced → Extra flags to edit this setting here.";
 "Remove…" = "Remove…";
 "Reopen this guide anytime from the display icon in the menu bar." = "Reopen this guide anytime from the display icon in the menu bar.";
@@ -272,6 +284,7 @@
 "Russian" = "Russian";
 "Save" = "Save";
 "Save name" = "Save name";
+"Saved device unavailable" = "Saved device unavailable";
 "Screen Recording" = "Screen Recording";
 "Screen Recording will be verified on the next connection." = "Screen Recording will be verified on the next connection.";
 "Section" = "Section";
@@ -297,12 +310,12 @@
 "Show macrdp…" = "Show macrdp…";
 "Show microphone only during a session" = "Show microphone only during a session";
 "Show the device during redirection or recording. This takes effect immediately. Some apps may need to select it again." = "Show the device during redirection or recording. This takes effect immediately. Some apps may need to select it again.";
-"Silences local playback while sending audio to the client. Disconnecting restores local playback. Minimizing the RDP window may pause audio. Requires macOS 14.2 or later and permission to record system audio." = "Silences local playback while sending audio to the client. Disconnecting restores local playback. Minimizing the RDP window may pause audio. Requires macOS 14.2 or later and permission to record system audio.";
 "Smart card" = "Smart card";
 "Smart-card handler installed" = "Smart-card handler installed";
 "Smart-card redirection" = "Smart-card redirection";
 "Some settings haven't been applied yet. Close and discard them?" = "Some settings haven't been applied yet. Close and discard them?";
 "Spanish" = "Spanish";
+"Specific output device" = "Specific output device";
 "Standard (Windows → Command, Alt → Option)" = "Standard (Windows → Command, Alt → Option)";
 "Standing queue" = "Standing queue";
 "Start" = "Start";
@@ -329,6 +342,7 @@
 "The client's drive mounts on the Mac as a real volume (read-write)." = "The client's drive mounts on the Mac as a real volume (read-write).";
 "The connecting client must also opt in to each redirection." = "The connecting client must also opt in to each redirection.";
 "The default name is “Remote Camera”. Photo Booth, Zoom and FaceTime show a test pattern until a client redirects a webcam." = "The default name is “Remote Camera”. Photo Booth, Zoom and FaceTime show a test pattern until a client redirects a webcam.";
+"The default output is unavailable or unsupported. Audio will not be forwarded or muted." = "The default output is unavailable or unsupported. Audio will not be forwarded or muted.";
 "The handler must be installed once (needs admin + a USB trigger device)." = "The handler must be installed once (needs admin + a USB trigger device).";
 "The installed handler is too old. Update it to use smart cards." = "The installed handler is too old. Update it to use smart cards.";
 "The installer exited with code %@." = "The installer exited with code %@.";
@@ -339,8 +353,10 @@
 "The server reports its own permissions. Use the setup guide to add macrdp.app." = "The server reports its own permissions. Use the setup guide to add macrdp.app.";
 "The server will restart after the remote session ends." = "The server will restart after the remote session ends.";
 "The server will restart automatically to apply access." = "The server will restart automatically to apply access.";
+"This includes virtual audio devices and may interrupt audio routed between apps." = "This includes virtual audio devices and may interrupt audio routed between apps.";
 "This macrdp.app build doesn't bundle the smart-card handler installer." = "This macrdp.app build doesn't bundle the smart-card handler installer.";
 "This server has not advertised support for display policies. Update the server to edit these settings." = "This server has not advertised support for display policies. Update the server to edit these settings.";
+"This server mutes all outputs. Update the server to select an output device." = "This server mutes all outputs. Update the server to select an output device.";
 "To copy protected files from Mac to Windows, add macrdp.app in System Settings, enable access and restart the server." = "To copy protected files from Mac to Windows, add macrdp.app in System Settings, enable access and restart the server.";
 "Turn on “Live statistics endpoint” in Advanced (then Apply) to see bitrate, link RTT and frame-rate here. Shown only over H.264." = "Turn on “Live statistics endpoint” in Advanced (then Apply) to see bitrate, link RTT and frame-rate here. Shown only over H.264.";
 "UDP multitransport" = "UDP multitransport";

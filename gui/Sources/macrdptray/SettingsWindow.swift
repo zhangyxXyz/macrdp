@@ -259,6 +259,9 @@ struct SettingsView: View {
         if model.isApplying {
             ProgressView().controlSize(.small)
             Text(L("Validating and applying…")).font(.callout)
+        } else if model.audioRoute.needsDevice {
+            Text(L("Choose an output device in Media before applying changes."))
+                .font(.caption).foregroundColor(.orange)
         } else if let message = model.applyMessage {
             Text(message).font(.caption).foregroundColor(.secondary)
         } else if model.isDirty {
@@ -390,16 +393,95 @@ private struct VideoTab: View {
 private struct AudioTab: View {
     @ObservedObject var model: SettingsModel
     var body: some View {
+        let route = model.audioRoute
         // Sections only: the Media or Advanced pane supplies the Form.
         Group {
             Section {
-                Toggle(L("Remote-only playback (experimental)"), isOn: model.boolBinding("AUDIO_REMOTE_ONLY"))
-                Text(L("Silences local playback while sending audio to the client. Disconnecting restores local playback. Minimizing the RDP window may pause audio. Requires macOS 14.2 or later and permission to record system audio."))
-                    .font(.caption).foregroundColor(.secondary)
+                Toggle(isOn: route.forcedRemote ? .constant(true) : model.boolBinding("AUDIO_REMOTE_ONLY")) {
+                    Text(L("Remote-only playback (experimental)"))
+                    Text(L("Mutes the selected output while forwarding audio. Minimizing the RDP window may pause playback. Requires macOS 14.2 or later and permission to record system audio."))
+                }
+                .disabled(route.forcedRemote)
+                if route.remoteOnly {
+                    if model.capabilities?.keys.isSuperset(of: ["AUDIO_CAPTURE_SCOPE", "AUDIO_OUTPUT_UID"]) == true {
+                        AudioCaptureSettings(model: model, route: route)
+                            .disabled(route.forcedRoute)
+                    } else if model.capabilities != nil {
+                        Text(L("This server mutes all outputs. Update the server to select an output device."))
+                            .font(.caption).foregroundColor(.orange)
+                    }
+                    if route.forcedRemote || route.forcedRoute {
+                        Text(L("Remove the audio routing options from Advanced → Extra flags to edit them here."))
+                            .font(.caption).foregroundColor(.orange)
+                    }
+                }
                 Toggle(L("AAC audio"), isOn: model.boolBinding("ENABLE_AAC"))
                 Text(L("Compresses forwarded audio as AAC-LC (~11× less bandwidth than PCM). Clients without AAC fall back to PCM. Adds ~40–50 ms latency, so it's off by default."))
                     .font(.caption).foregroundColor(.secondary)
             }
+        }
+    }
+}
+
+private struct AudioCaptureSettings: View {
+    @ObservedObject var model: SettingsModel
+    let route: SettingsModel.AudioRoute
+    @State private var outputs: AudioOutputs?
+
+    var body: some View {
+        Picker(L("Capture and mute"), selection: Binding(
+            get: { route.scope }, set: { model.setString("AUDIO_CAPTURE_SCOPE", $0) })) {
+            Text(L("Follow system output (recommended)")).tag("default")
+            Text(L("All output devices")).tag("all")
+            Text(L("Specific output device")).tag("device")
+        }
+        .task(id: route.scope) {
+            // Check only while this pane is visible. This also catches changes
+            // to a device's name or availability without a default-route change.
+            guard !model.isSample, route.scope != "all" else { return }
+            while !Task.isCancelled {
+                let snapshot = await AudioOutputs.read()
+                guard !Task.isCancelled else { return }
+                if outputs != snapshot { outputs = snapshot }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        if route.scope == "all" {
+            Text(L("This includes virtual audio devices and may interrupt audio routed between apps."))
+                .font(.caption).foregroundColor(.orange)
+        } else {
+            if route.scope == "device" {
+                Picker(L("Output device"), selection: Binding(
+                    get: { route.uid }, set: { model.setString("AUDIO_OUTPUT_UID", $0) })) {
+                    if route.needsDevice {
+                        Text(L("Choose a device…")).tag("")
+                    } else if outputs?.label(for: route.uid) == nil {
+                        Text(L("Saved device unavailable")).tag(route.uid)
+                    }
+                    ForEach(outputs?.devices ?? []) { device in
+                        Text(verbatim: outputs?.label(for: device.uid) ?? device.name).tag(device.uid)
+                    }
+                }
+                .disabled(outputs?.devices.isEmpty != false)
+                .lineLimit(1).truncationMode(.middle)
+                if let outputs, route.needsDevice && outputs.devices.isEmpty {
+                    Text(L("No compatible output device is available."))
+                        .font(.caption).foregroundColor(.orange)
+                } else if let outputs, !route.needsDevice && outputs.label(for: route.uid) == nil {
+                    Text(L("Forwarding and muting will resume when the saved output is available and supported."))
+                        .font(.caption).foregroundColor(.orange)
+                }
+            } else if let outputs {
+                if let name = outputs.defaultLabel {
+                    LabeledContent(L("Current output"), value: name)
+                        .lineLimit(1).truncationMode(.middle)
+                } else {
+                    Text(L("The default output is unavailable or unsupported. Audio will not be forwarded or muted."))
+                        .font(.caption).foregroundColor(.orange)
+                }
+            }
+            Text(L("Apps using other outputs may still play sound on this Mac."))
+                .font(.caption).foregroundColor(.secondary)
         }
     }
 }

@@ -13,11 +13,28 @@ The capture loop also **self-heals a dead SCK audio stream**: over a long sessio
 
 ## Remote-only playback
 
-Enable **Media → Remote-only playback** or `AUDIO_REMOTE_ONLY=1` to hear Mac
-audio only on the client while capturing. This experimental option uses a
-private Core Audio tap on macOS 14.2 or newer and requires system audio
-recording permission. It preserves the system volume and default output.
-Disconnecting releases the tap. Minimizing may pause playback.
+Enable **Media → Remote-only playback** or `AUDIO_REMOTE_ONLY=1` to forward
+the selected output while muting its local playback. This requires macOS
+14.2 or newer and system audio recording permission. Disconnecting releases
+the private Core Audio tap. Minimizing may pause remote playback.
+
+| Capture and mute | `AUDIO_CAPTURE_SCOPE` | What happens |
+| --- | --- | --- |
+| Follow system output | `default` | Follows the default playback device, including when headphones connect. This also applies to existing configurations without a scope. |
+| All output devices | `all` | Restores the previous global mix. It also captures and silences virtual outputs, which can break audio between apps. |
+| Specific output device | `device` | The controller saves the selected Core Audio UID in `AUDIO_OUTPUT_UID`. If it goes offline, forwarding waits for that UID to return. |
+
+For voice software that sends sound to BlackHole, keep the default output on
+the speakers or headphones and use **Follow system output**. The virtual
+device can still serve as a microphone. Setting the default input is independent
+of selecting the playback output.
+
+Only the selected route is muted while capture is active. Apps or alerts
+routed elsewhere can still play locally. Audio may play locally while an
+output is unavailable or being switched. Device-specific capture supports
+a single mono or stereo Float32 output stream. Check `audio.phase` and
+`audio.last_error` in status if an output is missing or unsupported.
+The server never changes the system volume, mute switch or default device.
 
 ## Microphone redirection (experimental)
 

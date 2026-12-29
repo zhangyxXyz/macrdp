@@ -34,6 +34,16 @@ public struct ConfigDocument {
                 throw ConfigError.invalid("Invalid key or control character in setting: \(key)")
             }
         }
+        // A HAL device UID is opaque. In particular, " #2" may be part of
+        // the UID, even though the config grammar reads it as a comment.
+        var changes = changes
+        if let uid = changes["AUDIO_OUTPUT_UID"] {
+            let options = [uid, "'\(uid)'", "\"\(uid)\""]
+            guard let literal = options.first(where: {
+                configTextValue($0.trimmingCharacters(in: .whitespaces)) == uid
+            }) else { throw ConfigError.invalid("Cannot represent this audio device UID in config.env.") }
+            changes["AUDIO_OUTPUT_UID"] = literal
+        }
         // Replace the effective (last) assignment, removing duplicates of changed
         // keys. Preserve unrelated lines, including their original line endings.
         var result = ""

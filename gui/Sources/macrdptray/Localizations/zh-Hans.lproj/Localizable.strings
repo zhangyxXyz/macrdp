@@ -21,6 +21,7 @@
 "Adjust virtual display scaling in Display." = "请在“显示”中调整虚拟显示器缩放。";
 "Advanced" = "高级";
 "After a short reconnect delay, Detach mode confirms the lock before restoring the displays. Automatic unlock uses your password. Anyone at the Mac can access the unlocked desktop." = "断开屏幕模式会短暂等待重连，确认锁屏后再恢复实体显示器。自动解锁会使用你的密码。解锁后，在场的人都能操作这台 Mac。";
+"All output devices" = "所有输出设备";
 "Allow" = "允许";
 "Allow access to this Mac" = "允许 macrdp 访问这台 Mac";
 "Allow connections from the network" = "允许通过网络连接";
@@ -35,6 +36,7 @@
 "Applying changes disconnects remote sessions" = "应用更改会断开远程会话";
 "Applying settings — please wait" = "正在应用设置，请稍候";
 "Approve “macrdp Camera”" = "批准“macrdp Camera”";
+"Apps using other outputs may still play sound on this Mac." = "使用其他输出设备的应用仍可能在这台 Mac 上发出声音。";
 "Ask Again" = "再次请求";
 "At 200% HiDPI, macOS may show 1080p while RDP transmits 3840 × 2160 pixels." = "缩放为 200% 时，macOS 可能显示 1080p，而 RDP 实际传输 3840 × 2160 像素。";
 "At 200%, a 4K display has a 1920 × 1080 point workspace. Auto selects a scale supported by macOS." = "4K 屏幕在 200% 缩放下的工作区为 1920 × 1080 点。自动模式会选择 macOS 支持的缩放比例。";
@@ -53,6 +55,7 @@
 "Camera redirection" = "摄像头重定向";
 "Can't find macrdp.app" = "找不到 macrdp.app";
 "Cancel" = "取消";
+"Capture and mute" = "捕获与静音范围";
 "Capture mode" = "采集模式";
 "Capture state" = "采集状态";
 "Capture state does not confirm that the client can hear sound." = "仅凭采集状态无法确认客户端能否听到声音。";
@@ -62,7 +65,9 @@
 "Check permissions" = "检查权限";
 "Check that the server is running and try again." = "无法请求服务端检查，请确认服务已启动。";
 "Check these display overrides in Advanced → Extra flags before applying changes. They will be preserved. %@" = "应用前请检查“高级 → 附加参数”中的以下显示选项。系统会保留这些参数。%@";
+"Choose a device…" = "选择设备…";
 "Choose an app to keep Ctrl unmapped in" = "选择保留 Ctrl 原有功能的应用";
+"Choose an output device in Media before applying changes." = "应用更改前，请先在「媒体」中选择输出设备。";
 "Choose the USB trigger device" = "选择用于加载驱动的 USB 设备";
 "Clear list" = "清空列表";
 "Client identity" = "客户端身份";
@@ -84,6 +89,7 @@
 "Creates a display for authenticated remote sessions and removes it after restoring the physical displays on disconnect." = "为通过认证的远程会话创建显示器。断开连接后，先恢复实体显示器，再移除虚拟显示器。";
 "Ctrl → Control, Windows → Command, Alt → Option." = "Ctrl → Control，Windows → Command，Alt → Option。";
 "Ctrl+Alt+G and Ctrl+Alt+Shift+R always use the same physical keys." = "Ctrl+Alt+G 和 Ctrl+Alt+Shift+R 始终使用原来的实体按键。";
+"Current output" = "当前输出";
 "Cursor pointer scale" = "鼠标指针缩放";
 "Cut" = "剪切";
 "Czech" = "捷克语";
@@ -122,8 +128,10 @@
 "Fixed pixel size" = "固定像素尺寸";
 "Follow client scale — experimental" = "跟随客户端缩放（实验性）";
 "Follow remote client's request" = "跟随远程客户端请求";
+"Follow system output (recommended)" = "跟随系统默认输出（推荐）";
 "For a Mac with natural scrolling on, if remote scrolling comes out backwards." = "Mac 启用自然滚动后，若远程滚动方向相反，请开启此项。";
 "For a tunnel or reverse proxy running on this Mac: it forwards connections through a private socket and tells macrdp each client's real address, so sign-in limits and the audit log see the actual client. Only your account can use the socket. Takes effect after Apply." = "供这台 Mac 上的隧道或反向代理使用。它们通过仅你的账户可访问的私有套接字转发连接，并向 macrdp 报告客户端真实地址，用于登录限制和审计日志。点击“应用”后生效。";
+"Forwarding and muting will resume when the saved output is available and supported." = "已保存的输出设备恢复可用且格式受支持后，才会继续转发和静音。";
 "Frame rate" = "帧率";
 "Frames sent" = "已发送帧数";
 "French (AZERTY)" = "法语（AZERTY）";
@@ -189,12 +197,14 @@
 "Move video onto UDP (experimental, clean link only)" = "通过 UDP 发送视频（实验性，仅适用于稳定网络）";
 "Move windows to the remote session while connected" = "连接时将窗口移到远程桌面";
 "Moving video onto the reliable UDP tunnel helps on a clean, low-latency link. Under packet loss the picture can stall for a few seconds until it moves back to TCP. Auto-enables H.264. High-latency links never get UDP." = "在低延迟且稳定的链路上，使用可靠 UDP 隧道可改善视频传输。发生丢包时，画面可能停顿几秒后才切回 TCP。此项会自动启用 H.264。高延迟链路不会使用 UDP。";
+"Mutes the selected output while forwarding audio. Minimizing the RDP window may pause playback. Requires macOS 14.2 or later and permission to record system audio." = "转发音频时将所选输出静音。最小化 RDP 窗口可能暂停播放。需要 macOS 14.2 或更高版本及系统音频录制权限。";
 "Name saved. Reopen apps that still show the previous name." = "名称已保存。如果应用仍显示旧名称，请重新打开该应用。";
 "Native RDP server for macOS.\n\nRDP clients connect over TLS to your Mac and get the desktop with keyboard, mouse, clipboard and audio, plus optional H.264 video, headless virtual displays, and drive, smart-card, camera and USB redirection." = "适用于 macOS 的原生 RDP 服务。\n\nRDP 客户端通过 TLS 连接到这台 Mac，可使用远程桌面、键盘、鼠标、剪贴板和音频。还可选用 H.264 视频、无头虚拟屏，以及驱动器、智能卡、摄像头和 USB 重定向。";
 "Native pixel capture" = "原生像素采集";
 "Needs access" = "待授权";
 "Needs one of the Detach/Blank modes above." = "需要先在上方选择断开屏幕或黑屏。";
 "Network" = "网络";
+"No compatible output device is available." = "没有可用的兼容输出设备。";
 "No" = "否";
 "No TCP connection detected. RDP session unknown." = "未检测到 TCP 连接。RDP 会话状态未知。";
 "No bundled microphone driver and installer were found." = "找不到随附的麦克风驱动和安装程序。";
@@ -218,6 +228,7 @@
 "Operation failed" = "操作失败";
 "Option+Q quits apps" = "用 Option+Q 退出应用";
 "Option+Tab switches apps" = "用 Option+Tab 切换应用";
+"Output device" = "输出设备";
 "Passed verbatim to the server for anything not covered above." = "在此填写其他选项。内容将原样传给服务端。";
 "Paste" = "粘贴";
 "Permissions" = "权限";
@@ -250,6 +261,7 @@
 "Remove --display-wake-timeout-secs from Advanced → Extra flags to edit the timeout here." = "要在这里调整超时，请从“高级 → 附加参数”移除 --display-wake-timeout-secs。";
 "Remove --relay-socket from Extra flags to edit this setting here." = "要在这里修改此设置，请从附加参数中移除 --relay-socket。";
 "Remove conflicting keyboard options from Extra flags before applying these settings." = "应用前请从附加参数中移除冲突的键盘选项。";
+"Remove the audio routing options from Advanced → Extra flags to edit them here." = "请先移除「高级 → 附加参数」中的音频路由选项，再在此处编辑。";
 "Remove the network auto-detection option from Advanced → Extra flags to edit this setting here." = "要在这里修改此设置，请从“高级 → 附加参数”移除网络自动检测选项。";
 "Remove…" = "移除…";
 "Reopen this guide anytime from the display icon in the menu bar." = "你可以随时从菜单栏的显示器图标重新打开此向导。";
@@ -272,6 +284,7 @@
 "Russian" = "俄语";
 "Save" = "保存";
 "Save name" = "保存名称";
+"Saved device unavailable" = "已保存的设备不可用";
 "Screen Recording" = "屏幕录制";
 "Screen Recording will be verified on the next connection." = "将在下次连接时验证屏幕录制权限。";
 "Section" = "设置分类";
@@ -297,12 +310,12 @@
 "Show macrdp…" = "显示 macrdp 设置…";
 "Show microphone only during a session" = "仅在会话期间显示麦克风";
 "Show the device during redirection or recording. This takes effect immediately. Some apps may need to select it again." = "仅在麦克风重定向或录音期间显示设备。立即生效，部分应用可能需要重新选择设备。";
-"Silences local playback while sending audio to the client. Disconnecting restores local playback. Minimizing the RDP window may pause audio. Requires macOS 14.2 or later and permission to record system audio." = "向客户端传送音频期间暂停本地播放，断开后恢复。最小化 RDP 窗口可能暂停音频。需要 macOS 14.2 或更高版本及系统音频录制权限。";
 "Smart card" = "智能卡";
 "Smart-card handler installed" = "已安装智能卡驱动";
 "Smart-card redirection" = "智能卡重定向";
 "Some settings haven't been applied yet. Close and discard them?" = "部分设置尚未应用。要关闭窗口并放弃这些更改吗？";
 "Spanish" = "西班牙语";
+"Specific output device" = "指定输出设备";
 "Standard (Windows → Command, Alt → Option)" = "标准（Windows → Command，Alt → Option）";
 "Standing queue" = "排队延迟";
 "Start" = "启动";
@@ -329,6 +342,7 @@
 "The client's drive mounts on the Mac as a real volume (read-write)." = "将客户端驱动器挂载为 Mac 上可读写的宗卷。";
 "The connecting client must also opt in to each redirection." = "每项重定向也需要在连接的客户端上开启。";
 "The default name is “Remote Camera”. Photo Booth, Zoom and FaceTime show a test pattern until a client redirects a webcam." = "默认名称为“Remote Camera”。客户端转发摄像头之前，Photo Booth、Zoom 和 FaceTime 会显示测试图案。";
+"The default output is unavailable or unsupported. Audio will not be forwarded or muted." = "系统默认输出不可用或不受支持，无法转发音频或将本地输出静音。";
 "The handler must be installed once (needs admin + a USB trigger device)." = "首次安装驱动需要管理员权限和一个用于加载驱动的 USB 设备。";
 "The installed handler is too old. Update it to use smart cards." = "已安装的驱动版本过旧，更新后才能使用智能卡。";
 "The installer exited with code %@." = "安装程序已退出，错误代码为 %@。";
@@ -339,8 +353,10 @@
 "The server reports its own permissions. Use the setup guide to add macrdp.app." = "此处显示服务端报告的权限。请通过向导将 macrdp.app 添加到权限列表。";
 "The server will restart after the remote session ends." = "远程会话结束后，服务会自动重启。";
 "The server will restart automatically to apply access." = "服务将自动重启，让新权限生效。";
+"This includes virtual audio devices and may interrupt audio routed between apps." = "虚拟声卡也会静音，可能中断应用间的音频传输。";
 "This macrdp.app build doesn't bundle the smart-card handler installer." = "此版本的 macrdp.app 未附带智能卡驱动安装程序。";
 "This server has not advertised support for display policies. Update the server to edit these settings." = "服务器未声明支持显示策略。请先更新服务器再修改这些设置。";
+"This server mutes all outputs. Update the server to select an output device." = "当前服务端会将所有输出静音。更新服务端后即可选择输出设备。";
 "To copy protected files from Mac to Windows, add macrdp.app in System Settings, enable access and restart the server." = "要从 Mac 向 Windows 复制受保护的文件，请在系统设置中添加 macrdp.app，允许访问后重启服务器。";
 "Turn on “Live statistics endpoint” in Advanced (then Apply) to see bitrate, link RTT and frame-rate here. Shown only over H.264." = "在“高级”中开启“实时统计接口”并点击“应用”，即可查看码率、网络往返延迟和帧率。仅支持 H.264 会话。";
 "UDP multitransport" = "UDP 多传输";

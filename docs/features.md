@@ -1,6 +1,6 @@
 # Features / status — what works today
 
-**Fork v0.18.1-dev.** H.264 and connection quality reporting are enabled by default.
+**Fork v0.20.0-dev.** H.264 and connection quality reporting are enabled by default.
 Use `ENABLE_H264=0` or `NETWORK_AUTODETECT=0` to disable them individually.
 For multiple monitors, use `VIRTUAL_DISPLAY=1`, `MULTI_MONITOR=1`, client-controlled
 resolution and `PRIMARY_MODE=none`. The client must request multiple monitors.
@@ -99,13 +99,13 @@ The pipeline: the client's PCM arrives over `AUDIO_INPUT` → macrdp writes it i
 
 **Fork lock lifecycle correction (pending manual Windows verification).** With a headless display mode and AUTO_UNLOCK=1, authenticated capture preparation precedes SCK enumeration rather than waiting for a session to exist. Unsafe/unknown lock state and exhausted password-submission budget stop capture explicitly. LOCK_ON_DISCONNECT requests a true immediate lock and independently checks its state. After reactivation grace and bounded reconnect protection, Detach confirms the lock before restoring physical screens; Capture/Shield retain restore-before-lock ordering. It does not change the screen-saver password policy. See [CLI](cli.md) and [quirks](known-quirks.md).
 
-**Pending fork audio/lock follow-up:** optional `AUDIO_REMOTE_ONLY=1` uses a private
-Core Audio tap (macOS 14.2+, system audio recording permission) with
-`CATapMutedWhenTapped`. It leaves hardware volume/mute/default-device settings
-untouched. The default SCK path retains local playback. The Status endpoint reports
-capture state/error and a recent signal peak, not client audibility. An isolated
-native probe captured a nonzero 48 kHz tone and cleaned up successfully; the rebuilt
-server still needs mstsc playback/reconnect/route-change/crash verification.
+**Remote-only playback.** The optional private tap follows the system output
+by default. You can also select a device by UID or capture all outputs,
+including virtual devices. Other routes can play locally. The ordinary SCK
+path retains local playback. See [audio routing](audio.md#remote-only-playback)
+for requirements and upgrade behavior.
+
+**Disconnect locking.**
 Disconnect locks now have no default extra 22.5s wait, reject stale capture epochs,
 handle merged transitions and serialize with auto-unlock. Detach locks before
 physical restoration and keeps the serial guard and virtual surface through it;

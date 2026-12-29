@@ -89,6 +89,25 @@ impl TapRecovery {
     }
 }
 
+/// None selects the original ScreenCaptureKit path. Only All may take a
+/// global tap. A named route never falls back when its device goes offline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureRoute {
+    Default,
+    All,
+    Device(String),
+}
+
+impl CaptureRoute {
+    pub(crate) fn scope(&self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::All => "all",
+            Self::Device(_) => "device",
+        }
+    }
+}
+
 type Sender = Arc<Mutex<Option<mpsc::UnboundedSender<ServerEvent>>>>;
 type AudioSender = Arc<Mutex<Option<mpsc::Sender<AudioWave>>>>;
 
@@ -98,6 +117,7 @@ struct AudioStatus {
     generation: u64,
     phase: &'static str,
     remote_only: Option<bool>,
+    capture_scope: Option<&'static str>,
     last_error: Option<String>,
     peak: Option<f32>,
 }
@@ -108,7 +128,7 @@ fn audio_status() -> &'static Mutex<AudioStatus> {
 pub fn status() -> serde_json::Value {
     let s = audio_status().lock().unwrap_or_else(|e| e.into_inner());
     serde_json::json!({"phase": if s.phase.is_empty() { "idle" } else { s.phase },
-        "remote_only": s.remote_only, "last_error": s.last_error,
+        "remote_only": s.remote_only, "capture_scope": s.capture_scope, "last_error": s.last_error,
         "source_peak_last_window": s.peak})
 }
 fn update_status(generation: u64, update: impl FnOnce(&mut AudioStatus)) {
@@ -156,7 +176,7 @@ pub struct MacRdpsnd {
     /// the client's audio renderer drains naturally. Pass
     /// `--no-mute-on-minimize` on the CLI to flip this off.
     mute_on_minimize: bool,
-    remote_only: bool,
+    route: Option<CaptureRoute>,
     /// When true (`--enable-aac`), advertise AAC-LC ahead of PCM so clients
     /// that decode it negotiate compressed audio (~11x smaller than PCM).
     /// PCM stays in the list as the automatic fallback.
@@ -173,7 +193,7 @@ impl MacRdpsnd {
     pub fn new(
         display_suppressed: Option<crate::capture::SuppressedFlag>,
         mute_on_minimize: bool,
-        remote_only: bool,
+        route: Option<CaptureRoute>,
         enable_aac: bool,
         aac_bitrate: u32,
         virtual_display: Option<crate::display_session::WeakDisplay>,
@@ -184,7 +204,7 @@ impl MacRdpsnd {
             generation: Arc::new(AtomicU64::new(0)),
             display_suppressed,
             mute_on_minimize,
-            remote_only,
+            route,
             enable_aac,
             aac_bitrate,
             virtual_display,
@@ -212,7 +232,7 @@ impl SoundServerFactory for MacRdpsnd {
             formats,
             display_suppressed: self.display_suppressed.clone(),
             mute_on_minimize: self.mute_on_minimize,
-            remote_only: self.remote_only,
+            route: self.route.clone(),
             aac_bitrate: self.aac_bitrate,
             virtual_display: self.virtual_display.clone(),
         })
@@ -281,7 +301,7 @@ struct MacRdpsndBackend {
     display_suppressed: Option<crate::capture::SuppressedFlag>,
     /// Default-on opt-out via `--no-mute-on-minimize`.
     mute_on_minimize: bool,
-    remote_only: bool,
+    route: Option<CaptureRoute>,
     /// Target AAC bitrate (bits/sec); only consulted when the negotiated
     /// format is `WAVE_FORMAT_AAC_MS`.
     aac_bitrate: u32,
@@ -334,7 +354,8 @@ impl RdpsndServerHandler for MacRdpsndBackend {
         *audio_status().lock().unwrap_or_else(|e| e.into_inner()) = AudioStatus {
             generation: self.my_gen,
             phase: "starting",
-            remote_only: Some(self.remote_only),
+            remote_only: Some(self.route.is_some()),
+            capture_scope: self.route.as_ref().map(CaptureRoute::scope),
             ..AudioStatus::default()
         };
 
@@ -344,7 +365,7 @@ impl RdpsndServerHandler for MacRdpsndBackend {
         let my_gen = self.my_gen;
         let display_suppressed = self.display_suppressed.clone();
         let mute_on_minimize = self.mute_on_minimize;
-        let remote_only = self.remote_only;
+        let route = self.route.clone();
         let aac_bitrate = self.aac_bitrate;
         // A virtual display may exist before SCK can enumerate it. Resolve
         // READY in capture_loop instead of capturing its provisional ID here.
@@ -385,7 +406,7 @@ impl RdpsndServerHandler for MacRdpsndBackend {
                         my_gen,
                         display_suppressed,
                         mute_on_minimize,
-                        remote_only,
+                        route,
                         use_aac,
                         aac_bitrate,
                         virtual_display,
@@ -587,7 +608,7 @@ async fn capture_loop(
     my_gen: u64,
     display_suppressed: Option<crate::capture::SuppressedFlag>,
     mute_on_minimize: bool,
-    remote_only: bool,
+    route: Option<CaptureRoute>,
     use_aac: bool,
     aac_bitrate: u32,
     virtual_display: Option<crate::display_session::WeakDisplay>,
@@ -644,6 +665,8 @@ async fn capture_loop(
     const RESTART_BACKOFF_BASE_MS: u64 = 250;
     const RESTART_BACKOFF_MAX_MS: u64 = 5000;
     let mut consecutive_failures: u32 = 0;
+    let remote_only = route.is_some();
+    let mut waiting_for_output = false;
     let mut tap_recovery = TapRecovery::default();
     // Capped exponential backoff for capture (re)start failures (250ms→5s).
     let backoff_ms = |failures: u32| {
@@ -665,7 +688,7 @@ async fn capture_loop(
     // Capture diagnostics do not prove client audibility; peak distinguishes
     // actual signal from a healthy-looking stream of zero samples.
     let mut samples_received: u64 = 0;
-    let mut source_peak = 0.0_f32;
+    let mut source_peak: f32;
     let mut last_rate_log = std::time::Instant::now();
     // Output-side counters. If output samples don't match 44.1 kHz × elapsed
     // (after warm-up), the resampler is producing less audio than it should.
@@ -694,8 +717,8 @@ async fn capture_loop(
         // (Re)build the audio SCStream. On a start_capture error, back off and
         // retry rather than ending the loop — a transient failure mid-session
         // must not silence the rest of the connection.
-        let opened = if remote_only {
-            crate::audio_tap::Tap::open().map(|tap| {
+        let opened = if let Some(route) = &route {
+            crate::audio_tap::Tap::open(route).map(|tap| {
                 let rate = tap.rate as usize;
                 (CaptureStream::Tap(tap), rate)
             })
@@ -716,6 +739,21 @@ async fn capture_loop(
             Err(e) => {
                 if !capture_is_current(&generation, my_gen) {
                     break 'reconnect;
+                }
+                // An offline output is not a failed tap. Resolve the same route
+                // until it returns, without opening a tap or requesting TCC.
+                if e.is::<crate::audio_tap::RouteUnavailable>() {
+                    if !waiting_for_output {
+                        waiting_for_output = true;
+                        warn!(my_gen, "waiting for audio output: {e}");
+                        update_status(my_gen, |s| {
+                            s.phase = "waiting_for_output";
+                            s.last_error = Some(e.to_string());
+                            s.peak = None;
+                        });
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue 'reconnect;
                 }
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 let backoff = if remote_only {
@@ -748,13 +786,16 @@ async fn capture_loop(
         if !capture_is_current(&generation, my_gen) {
             break 'reconnect;
         }
+        waiting_for_output = false;
         let mut resampler = new_resampler(input_rate)?;
+        source_peak = 0.0;
         debug!(my_gen, "audio capture started");
         // A fresh format line per (re)start doubles as a "stream healthy again"
         // marker in the log.
         info!(input_rate, remote_only, "audio capture source ready");
         update_status(my_gen, |s| {
             s.phase = "capturing";
+            s.peak = None;
             s.last_error = None;
         });
         // Drop any partial pre-gap chunk so we don't stitch samples across the
@@ -813,6 +854,10 @@ async fn capture_loop(
                         drop(stream); // Release local muting BEFORE any backoff.
                         if !capture_is_current(&generation, my_gen) {
                             break 'reconnect;
+                        }
+                        if error.is::<crate::audio_tap::RouteChanged>() {
+                            info!(my_gen, "audio output changed, rebinding remote playback");
+                            continue 'reconnect;
                         }
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         let backoff = if remote_only {
@@ -1102,7 +1147,7 @@ async fn capture_loop(
     _my_gen: u64,
     _display_suppressed: Option<crate::capture::SuppressedFlag>,
     _mute_on_minimize: bool,
-    _remote_only: bool,
+    _route: Option<CaptureRoute>,
     _use_aac: bool,
     _aac_bitrate: u32,
     _virtual_display: Option<crate::display_session::WeakDisplay>,
@@ -1390,7 +1435,7 @@ mod tests {
     }
     #[test]
     fn stale_backend_stop_does_not_retire_new_session() {
-        let factory = MacRdpsnd::new(None, true, false, false, 128_000, None);
+        let factory = MacRdpsnd::new(None, true, None, false, 128_000, None);
         let mut backend = MacRdpsndBackend {
             sender: factory.sender.clone(),
             audio_sender: factory.audio_sender.clone(),
@@ -1399,7 +1444,7 @@ mod tests {
             formats: server_audio_formats(false, 128_000),
             display_suppressed: None,
             mute_on_minimize: true,
-            remote_only: false,
+            route: None,
             aac_bitrate: 128_000,
             virtual_display: None,
         };

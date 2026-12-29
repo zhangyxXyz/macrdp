@@ -183,8 +183,10 @@ src/audio_stale.rs  Detect prolonged zero samples during system playback and
 src/audio_tap/    Optional remote-only Core Audio process tap. native.m owns the
                   private tap/aggregate/IOProc and a bounded stereo ring; realtime
                   callbacks neither allocate nor wait for the reader. mod.rs owns
-                  lifetime and polls from the audio worker. No system volume/mute
-                  or default-device writes. The normal SCK source stays default.
+                  lifetime and polls from the audio worker. Default and pinned
+                  routes recheck the output device, stream and format even if
+                  callbacks stop. Only all-output mode creates a global mix.
+                  No system volume, mute or default-device writes.
 src/aac.rs        AudioToolbox AAC-LC encoder (--enable-aac). AudioConverter
                   FFI: interleaved i16 PCM → raw AAC access units for the
                   WAVE_FORMAT_AAC_MS RDPSND path. macOS-only.

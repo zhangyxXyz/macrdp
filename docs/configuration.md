@@ -29,7 +29,9 @@ applying a draft.
 | `AUTO_UNLOCK=1` | `--auto-unlock` | Opt in to password-based unlock after remote authentication. See the [security considerations](../README.md#locked-connections-and-disconnect-locking). |
 | `DISPLAY_WAKE_TIMEOUT_SECS=3` | `--display-wake-timeout-secs 3` | Wait 1–15 seconds for display wake during automatic unlock. |
 | `MODIFIER_LAYOUT=standard` | `--modifier-layout standard` | Also accepts `swap-left-win-alt` and `swap-win-alt`. Ctrl editing shortcuts remain independent. |
-| `AUDIO_REMOTE_ONLY=1` | `--audio-remote-only` | Experimental playback suppression during capture, requires macOS 14.2 or newer. |
+| `AUDIO_REMOTE_ONLY=1` | `--audio-remote-only` | Mute the captured output during forwarding on macOS 14.2 or newer. |
+| `AUDIO_CAPTURE_SCOPE=default` | `--audio-capture-scope default` | Follow system playback, use `all` for all outputs or `device` to pin an output. [Audio routing](audio.md#remote-only-playback) |
+| `AUDIO_OUTPUT_UID` | `--audio-output-uid UID` | Required for remote-only playback with `device`. A missing device keeps its selection. |
 
 ## Flag reference
 

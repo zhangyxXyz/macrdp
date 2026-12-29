@@ -140,6 +140,14 @@ connection quality reporting. **Media** contains H.264, audio and device
 redirection. New configurations enable H.264 and network quality reporting by
 default. Existing explicit settings remain in effect.
 
+In **Media**, **Remote-only playback** follows the Mac's default output unless
+you choose a different scope under **Capture and mute**. Other outputs may
+still play locally. **Specific output device** remembers the selected device
+by UID and waits for it to reconnect if it goes offline. Both modes require one
+mono or stereo Float32 output stream. Forwarding and muting pause while the
+target is unavailable or unsupported. **All output devices**
+also mutes virtual devices, which can interrupt audio routed between apps.
+
 Open **Display** for the options below. Changes stay in a draft until **Save** (server
 stopped) or **Apply & restart**. Applying while running disconnects remote
 sessions. **Reload** discards the draft and reads external edits.

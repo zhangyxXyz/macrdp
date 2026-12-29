@@ -21,6 +21,7 @@
 "Adjust virtual display scaling in Display." = "仮想ディスプレイの拡大率は「ディスプレイ」で設定できます。";
 "Advanced" = "詳細";
 "After a short reconnect delay, Detach mode confirms the lock before restoring the displays. Automatic unlock uses your password. Anyone at the Mac can access the unlocked desktop." = "切り離しモードでは再接続を少し待ち、ロックを確認してから実際のディスプレイを復元します。自動ロック解除にはパスワードを使います。解除中は Mac の前にいる人も操作できます。";
+"All output devices" = "すべての出力装置";
 "Allow" = "許可";
 "Allow access to this Mac" = "この Mac へのアクセスを許可";
 "Allow connections from the network" = "ネットワーク経由の接続を許可";
@@ -35,6 +36,7 @@
 "Applying changes disconnects remote sessions" = "適用するとリモート接続が切断されます";
 "Applying settings — please wait" = "設定を適用しています。お待ちください";
 "Approve “macrdp Camera”" = "「macrdp Camera」を許可";
+"Apps using other outputs may still play sound on this Mac." = "ほかの出力装置を使うアプリでは、この Mac から音が出る場合があります。";
 "Ask Again" = "再度要求";
 "At 200% HiDPI, macOS may show 1080p while RDP transmits 3840 × 2160 pixels." = "200% HiDPI では RDP が 3840 × 2160 ピクセルを送信していても、macOS に 1080p と表示される場合があります。";
 "At 200%, a 4K display has a 1920 × 1080 point workspace. Auto selects a scale supported by macOS." = "4K を 200% にすると作業領域は 1920 × 1080 ポイントです。自動では macOS が対応する倍率を選びます。";
@@ -53,6 +55,7 @@
 "Camera redirection" = "カメラのリダイレクト";
 "Can't find macrdp.app" = "macrdp.app が見つかりません";
 "Cancel" = "キャンセル";
+"Capture and mute" = "録音と消音の対象";
 "Capture mode" = "キャプチャモード";
 "Capture state" = "キャプチャの状態";
 "Capture state does not confirm that the client can hear sound." = "キャプチャの状態だけではクライアントで音が聞こえるかは確認できません。";
@@ -62,7 +65,9 @@
 "Check permissions" = "権限を確認";
 "Check that the server is running and try again." = "サーバの起動を確認してから、もう一度お試しください。";
 "Check these display overrides in Advanced → Extra flags before applying changes. They will be preserved. %@" = "適用する前に「詳細 → 追加オプション」のディスプレイ設定を確認してください。以下の指定は維持されます。%@";
+"Choose a device…" = "装置を選択…";
 "Choose an app to keep Ctrl unmapped in" = "Ctrl を変換しないアプリを選択";
+"Choose an output device in Media before applying changes." = "変更を適用する前に、「メディア」で出力装置を選択してください。";
 "Choose the USB trigger device" = "ドライバの読み込みに使う USB デバイスを選択";
 "Clear list" = "リストを消去";
 "Client identity" = "クライアント識別情報";
@@ -84,6 +89,7 @@
 "Creates a display for authenticated remote sessions and removes it after restoring the physical displays on disconnect." = "認証済みのリモートセッション用にディスプレイを作成します。切断時は実際のディスプレイを復元してから仮想ディスプレイを削除します。";
 "Ctrl → Control, Windows → Command, Alt → Option." = "Ctrl → Control、Windows → Command、Alt → Option。";
 "Ctrl+Alt+G and Ctrl+Alt+Shift+R always use the same physical keys." = "Ctrl+Alt+G と Ctrl+Alt+Shift+R は常に同じ物理キーを使用します。";
+"Current output" = "現在の出力";
 "Cursor pointer scale" = "カーソルポインタの拡大率";
 "Cut" = "カット";
 "Czech" = "チェコ語";
@@ -122,8 +128,10 @@
 "Fixed pixel size" = "ピクセル数を固定";
 "Follow client scale — experimental" = "クライアントの拡大率に合わせる（実験的）";
 "Follow remote client's request" = "クライアントの要求に合わせる";
+"Follow system output (recommended)" = "システムのデフォルト出力に追従（推奨）";
 "For a Mac with natural scrolling on, if remote scrolling comes out backwards." = "Mac のナチュラルなスクロールがオンで、リモート操作で逆向きに動く場合に有効にします。";
 "For a tunnel or reverse proxy running on this Mac: it forwards connections through a private socket and tells macrdp each client's real address, so sign-in limits and the audit log see the actual client. Only your account can use the socket. Takes effect after Apply." = "この Mac のトンネルやリバースプロキシ用です。自分のアカウント専用のソケットで接続を転送し、ログイン制限や監査ログに使うクライアントの実際のアドレスを macrdp に伝えます。「適用」で有効になります。";
+"Forwarding and muting will resume when the saved output is available and supported." = "保存済みの出力装置が対応形式で利用可能になると、音声転送と消音が再開します。";
 "Frame rate" = "フレームレート";
 "Frames sent" = "送信フレーム数";
 "French (AZERTY)" = "フランス語（AZERTY）";
@@ -189,12 +197,14 @@
 "Move video onto UDP (experimental, clean link only)" = "UDP でビデオを送信（試験中、安定回線のみ）";
 "Move windows to the remote session while connected" = "接続時にウインドウをリモート画面に移動";
 "Moving video onto the reliable UDP tunnel helps on a clean, low-latency link. Under packet loss the picture can stall for a few seconds until it moves back to TCP. Auto-enables H.264. High-latency links never get UDP." = "安定した低遅延の回線では、再送機能付き UDP トンネルによって映像転送を改善できます。パケット損失時は TCP に戻るまで数秒間、映像が止まることがあります。H.264 が自動的に有効になります。遅延の大きい回線では UDP を使いません。";
+"Mutes the selected output while forwarding audio. Minimizing the RDP window may pause playback. Requires macOS 14.2 or later and permission to record system audio." = "音声の転送中は選択した出力を消音します。RDP ウインドウを最小化すると再生が止まる場合があります。macOS 14.2 以降とシステムオーディオの録音権限が必要です。";
 "Name saved. Reopen apps that still show the previous name." = "名前を保存しました。古い名前が表示されるアプリは開き直してください。";
 "Native RDP server for macOS.\n\nRDP clients connect over TLS to your Mac and get the desktop with keyboard, mouse, clipboard and audio, plus optional H.264 video, headless virtual displays, and drive, smart-card, camera and USB redirection." = "macOS 用のネイティブ RDP サーバです。\n\nRDP クライアントから TLS 経由でこの Mac に接続し、デスクトップ、キーボード、マウス、クリップボード、オーディオを利用できます。H.264 ビデオ、ヘッドレス仮想ディスプレイ、ドライブ、スマートカード、カメラ、USB のリダイレクトにも対応します。";
 "Native pixel capture" = "ネイティブピクセルのキャプチャ";
 "Needs access" = "許可が必要";
 "Needs one of the Detach/Blank modes above." = "上で切り離しまたは黒画面を選択してください。";
 "Network" = "ネットワーク";
+"No compatible output device is available." = "利用可能な対応出力装置がありません。";
 "No" = "いいえ";
 "No TCP connection detected. RDP session unknown." = "TCP 接続が見つかりません。RDP セッションの状態は不明です。";
 "No bundled microphone driver and installer were found." = "同梱のマイクドライバとインストーラが見つかりません。";
@@ -218,6 +228,7 @@
 "Operation failed" = "操作できませんでした";
 "Option+Q quits apps" = "Option+Q でアプリを終了";
 "Option+Tab switches apps" = "Option+Tab でアプリを切り替える";
+"Output device" = "出力装置";
 "Passed verbatim to the server for anything not covered above." = "ここに入力した追加オプションはそのままサーバに渡されます。";
 "Paste" = "ペースト";
 "Permissions" = "アクセス権";
@@ -250,6 +261,7 @@
 "Remove --display-wake-timeout-secs from Advanced → Extra flags to edit the timeout here." = "ここで待ち時間を変更するには「詳細 → 追加オプション」から --display-wake-timeout-secs を削除してください。";
 "Remove --relay-socket from Extra flags to edit this setting here." = "ここで設定を変更するには追加オプションから --relay-socket を削除してください。";
 "Remove conflicting keyboard options from Extra flags before applying these settings." = "適用前に追加オプションから競合するキーボード設定を削除してください。";
+"Remove the audio routing options from Advanced → Extra flags to edit them here." = "ここで変更するには、「詳細 → 追加オプション」からオーディオルーティングのオプションを削除してください。";
 "Remove the network auto-detection option from Advanced → Extra flags to edit this setting here." = "ここで設定を変更するには「詳細 → 追加オプション」からネットワーク自動検出の指定を削除してください。";
 "Remove…" = "削除…";
 "Reopen this guide anytime from the display icon in the menu bar." = "メニューバーのディスプレイアイコンからいつでもこのガイドを開けます。";
@@ -272,6 +284,7 @@
 "Russian" = "ロシア語";
 "Save" = "保存";
 "Save name" = "名前を保存";
+"Saved device unavailable" = "保存済みの装置は使用できません";
 "Screen Recording" = "画面収録";
 "Screen Recording will be verified on the next connection." = "次回の接続時に画面収録の権限を確認します。";
 "Section" = "設定項目";
@@ -297,12 +310,12 @@
 "Show macrdp…" = "macrdp の設定を表示…";
 "Show microphone only during a session" = "セッション中のみマイクを表示";
 "Show the device during redirection or recording. This takes effect immediately. Some apps may need to select it again." = "転送中または録音中のみデバイスを表示します。すぐに反映されます。一部のアプリでは再選択が必要です。";
-"Silences local playback while sending audio to the client. Disconnecting restores local playback. Minimizing the RDP window may pause audio. Requires macOS 14.2 or later and permission to record system audio." = "音声送信中はローカルの音を消し、切断時に元に戻します。RDP ウインドウを最小化すると音声が止まる場合があります。macOS 14.2 以降とシステムオーディオ録音の許可が必要です。";
 "Smart card" = "スマートカード";
 "Smart-card handler installed" = "スマートカードドライバをインストールしました";
 "Smart-card redirection" = "スマートカードのリダイレクト";
 "Some settings haven't been applied yet. Close and discard them?" = "まだ適用していない設定があります。変更を破棄して閉じますか？";
 "Spanish" = "スペイン語";
+"Specific output device" = "特定の出力装置";
 "Standard (Windows → Command, Alt → Option)" = "標準（Windows → Command、Alt → Option）";
 "Standing queue" = "キューの待ち時間";
 "Start" = "起動";
@@ -329,6 +342,7 @@
 "The client's drive mounts on the Mac as a real volume (read-write)." = "クライアントのドライブを Mac に読み書き可能なボリュームとしてマウントします。";
 "The connecting client must also opt in to each redirection." = "各リダイレクトは接続元のクライアント側でも有効にしてください。";
 "The default name is “Remote Camera”. Photo Booth, Zoom and FaceTime show a test pattern until a client redirects a webcam." = "デフォルト名は「Remote Camera」です。クライアントがカメラを転送するまでは、Photo Booth、Zoom、FaceTime にテストパターンが表示されます。";
+"The default output is unavailable or unsupported. Audio will not be forwarded or muted." = "デフォルトの出力が利用できないか、非対応の形式です。音声の転送と消音はできません。";
 "The handler must be installed once (needs admin + a USB trigger device)." = "初回はドライバのインストールに管理者権限とドライバの読み込みに使う USB デバイスが必要です。";
 "The installed handler is too old. Update it to use smart cards." = "ドライバのバージョンが古いため、更新するまでスマートカードは使えません。";
 "The installer exited with code %@." = "インストーラが終了しました（終了コード %@）。";
@@ -339,8 +353,10 @@
 "The server reports its own permissions. Use the setup guide to add macrdp.app." = "サーバ自身が報告したアクセス権です。設定ガイドから macrdp.app を許可リストに追加できます。";
 "The server will restart after the remote session ends." = "リモートセッションの終了後にサーバが自動で再起動します。";
 "The server will restart automatically to apply access." = "権限を反映するためサーバが自動で再起動します。";
+"This includes virtual audio devices and may interrupt audio routed between apps." = "仮想オーディオ装置も消音されるため、アプリ間の音声転送が途切れる場合があります。";
 "This macrdp.app build doesn't bundle the smart-card handler installer." = "このバージョンの macrdp.app にはスマートカードドライバのインストーラが含まれていません。";
 "This server has not advertised support for display policies. Update the server to edit these settings." = "サーバから対応する表示設定の情報が届いていません。設定を変更するにはサーバを更新してください。";
+"This server mutes all outputs. Update the server to select an output device." = "現在のサーバはすべての出力を消音します。出力装置を選ぶにはサーバを更新してください。";
 "To copy protected files from Mac to Windows, add macrdp.app in System Settings, enable access and restart the server." = "保護されたファイルを Mac から Windows にコピーするには、システム設定で macrdp.app を追加し、アクセスを許可してサーバを再起動してください。";
 "Turn on “Live statistics endpoint” in Advanced (then Apply) to see bitrate, link RTT and frame-rate here. Shown only over H.264." = "「詳細」で「リアルタイム統計用ソケット」をオンにして「適用」をクリックすると、ビットレート、往復時間、フレームレートが表示されます。H.264 接続時のみ利用できます。";
 "UDP multitransport" = "UDP マルチトランスポート";

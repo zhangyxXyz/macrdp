@@ -238,6 +238,9 @@ impl Document {
         // disagree. In particular a stale --bind must not widen an explicit
         // loopback listener after clap starts accepting repeated scalar flags.
         for (key, flag) in [
+            ("AUDIO_REMOTE_ONLY", "--audio-remote-only"),
+            ("AUDIO_CAPTURE_SCOPE", "--audio-capture-scope"),
+            ("AUDIO_OUTPUT_UID", "--audio-output-uid"),
             ("BIND", "--bind"),
             ("DISPLAY_WAKE_TIMEOUT_SECS", "--display-wake-timeout-secs"),
             ("NETWORK_AUTODETECT", "--network-autodetect"),
@@ -488,6 +491,9 @@ pub const SUPPORTED_KEYS: &[&str] = &[
     "ALT_SPACE_SPOTLIGHT",
     "ALT_TAB_SWITCH",
     "APP_SWITCHER_HUD",
+    "AUDIO_CAPTURE_SCOPE",
+    "AUDIO_OUTPUT_UID",
+    "AUDIO_REMOTE_ONLY",
     "AUDIT_FILE",
     "AUDIT_LOG",
     "AUTO_RECONNECT",
@@ -520,7 +526,6 @@ pub const SUPPORTED_KEYS: &[&str] = &[
     "DETACH_RESTART_ON_STUCK",
     "DISPLAY_WAKE_TIMEOUT_SECS",
     "ENABLE_AAC",
-    "AUDIO_REMOTE_ONLY",
     "ENABLE_CAMERA_REDIRECTION",
     "ENABLE_DRIVE_REDIRECTION",
     "ENABLE_H264",

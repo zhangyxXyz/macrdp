@@ -4,7 +4,11 @@ The fork entries come first. Upstream release notes follow for historical contex
 
 ## Fork v0.20.0-dev — controller, microphone and connection reliability
 
-Integrates [upstream through ec5bc8d](https://github.com/clintcan/macrdp/compare/6dea66e...ec5bc8d).
+Integrates [upstream through ec5bc8d](https://github.com/clintcan/macrdp/compare/6dea66e...ec5bc8d)
+and the changes in [#459](https://github.com/clintcan/macrdp/pull/459) and
+[#460](https://github.com/clintcan/macrdp/pull/460). The listener reports
+readiness after binding. Remote-only playback follows the default output
+unless the user selects all devices or pins a specific output.
 Turning off H.264 in the controller also turns off video migration while
 keeping the UDP tunnel available for audio. Releasing a mouse button at
 the last reported position no longer sends a duplicate drag that could

@@ -361,8 +361,13 @@ MACRDP_TCP_DROP_SECS=10   # Config TCP_DROP_SECS. End a direct TCP connection
                           #   change system volume/mute/default output. Startup
                           #   errors are reported; no automatic SCK fallback.
                           #   Disconnect releases the private tap. Minimize still
-                          #   follows --no-mute-on-minimize. End-to-end mstsc,
-                          #   route changes and crash recovery await live testing.
+                          #   follows --no-mute-on-minimize.
+--audio-capture-scope MODE # AUDIO_CAPTURE_SCOPE=default follows system output.
+                          #   all includes virtual outputs. device pins one UID.
+                          #   Applies only with --audio-remote-only. Other outputs
+                          #   may still play locally.
+--audio-output-uid UID    # AUDIO_OUTPUT_UID is required for device mode.
+                          #   An offline device pauses forwarding until it returns.
 --no-lossless-text        # Do not send text losslessly (default ON, H.264
                           #   only): each H.264 frame updates only the changed 32-px
                           #   tiles, and 200 ms after the screen stops changing, the

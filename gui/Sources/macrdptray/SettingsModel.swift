@@ -53,7 +53,7 @@ final class SettingsModel: ObservableObject {
         {"schema_version":1,"features":["config_validation","modifier_layout"],
          "supported_config_keys":["NETWORK_AUTODETECT","MODIFIER_LAYOUT","RESOLUTION_POLICY",
          "LIVE_RESIZE","VD_HIDPI","DISPLAY_WAKE_TIMEOUT_SECS","MAIN_DISPLAY_WHILE_CONNECTED","MULTI_MONITOR",
-         "RELAY_SOCKET","CURSOR_SCALE"]}
+         "RELAY_SOCKET","CURSOR_SCALE","AUDIO_CAPTURE_SCOPE","AUDIO_OUTPUT_UID"]}
         """.utf8))
     }
 
@@ -97,7 +97,7 @@ final class SettingsModel: ObservableObject {
 
     /// True when the draft diverges from the on-disk config, i.e. Apply has work.
     var isDirty: Bool { draft != saved }
-    var canApply: Bool { savedData != nil && capabilities?.canValidate == true }
+    var canApply: Bool { savedData != nil && capabilities?.canValidate == true && !audioRoute.needsDevice }
 
     func reload() {
         do {
@@ -115,6 +115,10 @@ final class SettingsModel: ObservableObject {
 
     /// Write every changed key, then kickstart once (if the server is running).
     func apply(acceptWarnings: Bool = false) {
+        guard !audioRoute.needsDevice else {
+            applyError = L("Choose an output device in Media before applying changes.")
+            return
+        }
         guard !isApplying, let expected = savedData, capabilities?.canValidate == true else {
             applyError = "A server with configuration validation is required. Reload the settings after updating the server."
             return
@@ -187,6 +191,29 @@ final class SettingsModel: ObservableObject {
 
     func stringBinding(_ key: String, default def: String = "") -> Binding<String> {
         Binding(get: { self.string(key, default: def) }, set: { self.setString(key, $0) })
+    }
+
+    struct AudioRoute {
+        let remoteOnly: Bool
+        let scope: String
+        let uid: String
+        let forcedRemote: Bool
+        let forcedRoute: Bool
+        var needsDevice: Bool {
+            remoteOnly && scope == "device" && uid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    var audioRoute: AudioRoute {
+        let flags = try? ExtraFlags(string("EXTRA_FLAGS"))
+        let forced = flags?.contains("--audio-remote-only") == true
+        return AudioRoute(
+            remoteOnly: forced || bool("AUDIO_REMOTE_ONLY"),
+            scope: flags?.value("--audio-capture-scope") ?? string("AUDIO_CAPTURE_SCOPE", default: "default"),
+            uid: flags?.value("--audio-output-uid") ?? string("AUDIO_OUTPUT_UID"),
+            forcedRemote: forced,
+            forcedRoute: flags?.contains("--audio-capture-scope") == true || flags?.contains("--audio-output-uid") == true
+        )
     }
 
     // MARK: - Dependent-key constraints (mirror the old menu auto-enable logic)

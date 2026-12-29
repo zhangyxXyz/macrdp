@@ -13,6 +13,8 @@ Install both apps together. In **Media**, update the microphone driver once to u
 
 | Area / 模块 | English | 简体中文 |
 | --- | --- | --- |
+| Audio / 音频 | Remote-only playback now follows system output, keeping separate virtual routes such as BlackHole available. Select a specific device or all outputs in Media. | 仅远程播放默认跟随系统输出，保留 BlackHole 等独立虚拟声卡的传音。在「媒体」中可指定设备或选择全部输出。 |
+| Server / 服务端 | Report readiness after binding and correct the macOS port 3389 instructions. | 端口绑定成功后再记录监听状态，修正 macOS 上 3389 端口的权限说明。 |
 | Mouse / 鼠标 | Fix sliders reverting on release in Chromium apps when the pointer stops before mouse-up. | 修复在 Chromium 应用中拖动滑块、停稳后松手时滑块回弹的问题。 |
 | Video / 视频 | Turning off H.264 also turns off video migration while keeping UDP available for audio. | 关闭 H.264 时一并关闭 UDP 视频迁移，保留已开启的 UDP 音频通道。 |
 | Controller / 控制器 | Switch between English, Simplified Chinese, Traditional Chinese and Japanese. Use the setup guide to check Screen Recording and Accessibility. The service can apply grants when idle. | 支持英语、简体中文、繁体中文和日语切换。设置向导可检查屏幕录制和辅助功能权限，服务可在空闲时重启以应用新权限。 |
