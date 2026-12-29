@@ -4986,13 +4986,6 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         domain: None,
     }));
 
-    info!(
-        addr = %args.bind,
-        user = %username,
-        "macrdp listening — connect with: mstsc / xfreerdp at port {} as {}",
-        args.bind.port(),
-        username,
-    );
     // A dead connection delays disconnect locking. Without locking, ending
     // the session during an outage could expose an unlocked desktop.
     let tcp_drop = tcp_drop::configured(args.lock_on_disconnect && headless);
@@ -5025,6 +5018,13 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
             tcp_drop,
         )),
     };
+    info!(
+        addr = %args.bind,
+        user = %username,
+        "macrdp listening — connect with: mstsc / xfreerdp at port {} as {}",
+        args.bind.port(),
+        username,
+    );
     let serve = async {
         match (relay_source.as_mut(), tcp_source.as_mut()) {
             (Some(source), _) => server.serve(source).await,
