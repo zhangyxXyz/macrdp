@@ -34,7 +34,8 @@ applying a draft.
 ## Flag reference
 
 ```
---bind 0.0.0.0:3390       Listen address (3390 by default; 3389 needs root)
+--bind 0.0.0.0:3390       Listen address (CLI default 127.0.0.1:3390).
+                          Port 3389 works without root on macOS.
 --username NAME           Defaults to $USER
 --password PASS           Skip the interactive prompt (visible in `ps`)
 --password-file PATH      Read the password from a file (mode 600, owned by
