@@ -130,7 +130,7 @@ final class SettingsModel: ObservableObject {
 
     /// Write every changed key, then kickstart once (if the server is running).
     func apply(acceptWarnings: Bool = false) {
-        guard !isApplying, !isSample, isDirty else { return }
+        guard !isApplying, isDirty else { return }
         guard !audioRoute.needsDevice else {
             applyError = L("Choose an output device in Media before applying changes.")
             return
