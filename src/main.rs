@@ -1908,23 +1908,51 @@ fn try_reserve_submission(counter: &std::sync::atomic::AtomicU32, max: u32) -> b
 }
 
 /// Outcome of one [`attempt_auto_unlock`] call.
+#[derive(Debug, PartialEq, Eq)]
 enum AutoUnlockOutcome {
     /// The screen wasn't locked (or, on non-macOS, locking doesn't apply
     /// here) — nothing was attempted, and the per-lock budget/alert state
     /// was reset since a lock cycle boundary was just observed.
     NotLocked,
-    /// A password was submitted and the screen is now unlocked.
+    /// The screen unlocked during preparation, possibly by local input.
     Unlocked,
-    /// Nothing was typed because doing so wasn't safe right now (the lock
-    /// state couldn't be determined, Caps Lock is on, the active layout
-    /// can't produce every character, or the layout couldn't be read) —
-    /// no submission was spent, so the next reconnect simply tries again.
+    /// Input could not safely start or continue. Keep any submission already
+    /// spent against this lock, even if a later state lookup fails.
     SkippedUnsafe,
     /// The shared submission budget for this lock is exhausted (by this
     /// call, or an earlier one) — no further Return presses will be sent
     /// until the lock cycle resets (screen observed unlocked) or macrdp
     /// restarts.
     BudgetExhausted,
+}
+
+/// Check immediately before each key. The screen saver can still be in
+/// its grace period, so an active screen flag alone cannot authorize input.
+/// Only a confirmed unlock replenishes the budget. An ambiguous state stops
+/// capture preparation without spending a Return or resetting prior attempts.
+#[cfg(any(target_os = "macos", test))]
+fn authorize_unlock_key(
+    authentication_required: Option<bool>,
+    screen_locked: impl FnOnce() -> Option<bool>,
+    submitting: bool,
+    submissions: &std::sync::atomic::AtomicU32,
+    gave_up: &std::sync::atomic::AtomicBool,
+) -> Result<(), AutoUnlockOutcome> {
+    use std::sync::atomic::Ordering::SeqCst;
+    match authentication_required {
+        Some(true) => {
+            if submitting && !try_reserve_submission(submissions, AUTO_UNLOCK_MAX_SUBMISSIONS) {
+                return Err(AutoUnlockOutcome::BudgetExhausted);
+            }
+            Ok(())
+        }
+        Some(false) if screen_locked() == Some(false) => {
+            submissions.store(0, SeqCst);
+            gave_up.store(false, SeqCst);
+            Err(AutoUnlockOutcome::Unlocked)
+        }
+        _ => Err(AutoUnlockOutcome::SkippedUnsafe),
+    }
 }
 
 /// Best-effort, loud alert that auto-unlock has given up for this lock —
@@ -1961,8 +1989,7 @@ fn alert_auto_unlock_gave_up() {}
 /// mechanism Apple's own Screen Sharing/VNC and Apple Remote Desktop use to
 /// unlock a screensaver-locked Mac remotely — see docs/known-quirks.md for
 /// the SecureEventInput research behind why synthetic input is accepted here
-/// at all. Returns `true` if nothing needed to be done or the unlock
-/// succeeded; `false` if it was locked and is still locked afterward.
+/// at all. Only send text while the lock still requires authentication.
 ///
 /// **Three failed live iterations are baked into the current shape — read
 /// before changing any of it (full write-up in docs/known-quirks.md):**
@@ -1983,7 +2010,8 @@ fn alert_auto_unlock_gave_up() {}
 ///    make the field accept a submit.
 #[cfg(target_os = "macos")]
 fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
-    // Serialize real password submissions, including future alternate callers.
+    // CapturePreparation already serializes reconnects across cancellation.
+    // Also exclude disconnect locking until input and verification finish.
     let _serial = SESSION_LOCK_SERIAL
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -2112,17 +2140,40 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
     post_flags(CGEventFlags::empty());
     std::thread::sleep(std::time::Duration::from_millis(250));
 
-    // Clear anything the wake (or a previous rejected attempt) may have left
-    // behind, so a stray character can't corrupt the password we're about to
-    // type. Backspace on an empty field is a harmless no-op, which is why
-    // this is safe to do unconditionally.
+    let authorize = |submitting| {
+        authorize_unlock_key(
+            virtual_display::screen_authentication_is_required(),
+            virtual_display::screen_is_locked,
+            submitting,
+            &AUTO_UNLOCK_SUBMISSIONS,
+            &AUTO_UNLOCK_GAVE_UP,
+        )
+    };
+    // Prepare the pair before checking. Once a down goes out, always release
+    // it, even if the desktop unlocks in between. A failed event allocation
+    // must not cause submission of an incomplete password.
+    let post_key = |vk, flags: Option<CGEventFlags>| {
+        let (Ok(down), Ok(up)) = (
+            CGEvent::new_keyboard_event(source.clone(), vk, true),
+            CGEvent::new_keyboard_event(source.clone(), vk, false),
+        ) else {
+            return Err(AutoUnlockOutcome::SkippedUnsafe);
+        };
+        if let Some(flags) = flags {
+            down.set_flags(flags);
+            up.set_flags(flags);
+        }
+        authorize(vk == VK_RETURN)?;
+        down.post(CGEventTapLocation::HID);
+        up.post(CGEventTapLocation::HID);
+        Ok(())
+    };
+
+    // Clear anything the wake or a previous rejected attempt left behind.
     const VK_DELETE: u16 = 0x33;
     for _ in 0..(plan.len() + 4).min(64) {
-        if let Ok(down) = CGEvent::new_keyboard_event(source.clone(), VK_DELETE, true) {
-            down.post(CGEventTapLocation::HID);
-        }
-        if let Ok(up) = CGEvent::new_keyboard_event(source.clone(), VK_DELETE, false) {
-            up.post(CGEventTapLocation::HID);
+        if let Err(outcome) = post_key(VK_DELETE, None) {
+            return outcome;
         }
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
@@ -2137,41 +2188,30 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
     // fill. Modifiers are held across runs via real FlagsChanged events (not
     // just per-event flags) so a shifted character can't come out unshifted
     // — same reasoning as `input.rs::post_flags_changed`.
-    let mut shift_held = false;
-    let mut option_held = false;
-    let flags_for = |shift: bool, option: bool| {
-        let mut f = CGEventFlags::empty();
-        if shift {
-            f |= CGEventFlags::CGEventFlagShift;
-        }
-        if option {
-            f |= CGEventFlags::CGEventFlagAlternate;
-        }
-        f
-    };
-    for (vk, shift, option) in &plan {
-        let (shift, option) = (*shift, *option);
-        if shift != shift_held || option != option_held {
-            post_flags(flags_for(shift, option));
-            shift_held = shift;
-            option_held = option;
+    let mut held = CGEventFlags::empty();
+    let typed = plan.iter().try_for_each(|&(vk, shift, option)| {
+        let mut flags = CGEventFlags::empty();
+        flags.set(CGEventFlags::CGEventFlagShift, shift);
+        flags.set(CGEventFlags::CGEventFlagAlternate, option);
+        if flags != held {
+            authorize(false)?;
+            post_flags(flags);
+            held = flags;
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
-        let flags = flags_for(shift, option);
-        if let Ok(down) = CGEvent::new_keyboard_event(source.clone(), *vk, true) {
-            down.set_flags(flags);
-            down.post(CGEventTapLocation::HID);
-        }
-        if let Ok(up) = CGEvent::new_keyboard_event(source.clone(), *vk, false) {
-            up.set_flags(flags);
-            up.post(CGEventTapLocation::HID);
-        }
+        // Check again after the modifier delay, as well as on unshifted keys.
+        post_key(vk, Some(flags))?;
         // Inter-key gap so the field processes each keystroke in order and
         // two identical adjacent characters aren't coalesced into one.
         std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    if shift_held || option_held {
+        Ok(())
+    });
+    // Release Shift/Option even if the lock disappeared during a run.
+    if !held.is_empty() {
         post_flags(CGEventFlags::empty());
+    }
+    if let Err(outcome) = typed {
+        return outcome;
     }
     std::thread::sleep(std::time::Duration::from_millis(150));
 
@@ -2210,18 +2250,8 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
     const RETURN_ATTEMPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
     const UNLOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
     loop {
-        if !try_reserve_submission(&AUTO_UNLOCK_SUBMISSIONS, AUTO_UNLOCK_MAX_SUBMISSIONS) {
-            tracing::debug!(
-                "auto-unlock: submission budget exhausted — stopping without a \
-                 further Return"
-            );
-            return AutoUnlockOutcome::BudgetExhausted;
-        }
-        if let Ok(down) = CGEvent::new_keyboard_event(source.clone(), VK_RETURN, true) {
-            down.post(CGEventTapLocation::HID);
-        }
-        if let Ok(up) = CGEvent::new_keyboard_event(source.clone(), VK_RETURN, false) {
-            up.post(CGEventTapLocation::HID);
+        if let Err(outcome) = post_key(VK_RETURN, None) {
+            return outcome;
         }
         let deadline = std::time::Instant::now() + RETURN_ATTEMPT_BUDGET;
         loop {
@@ -4562,7 +4592,7 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
         session_lock::CapturePreparation::new(move || {
             match attempt_auto_unlock(password.as_str()) {
                 AutoUnlockOutcome::NotLocked => Ok(false),
-                AutoUnlockOutcome::Unlocked => { info!("auto-unlock: succeeded before capture"); Ok(true) }
+                AutoUnlockOutcome::Unlocked => { info!("auto-unlock: desktop confirmed unlocked before capture"); Ok(true) }
                 AutoUnlockOutcome::SkippedUnsafe => anyhow::bail!("auto-unlock: unsafe or unknown lock state; capture was not started"),
                 AutoUnlockOutcome::BudgetExhausted => {
                     if !AUTO_UNLOCK_GAVE_UP.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -5240,8 +5270,67 @@ mod auto_unlock_flag_tests {
 
 #[cfg(test)]
 mod auto_unlock_submission_budget_tests {
-    use super::try_reserve_submission;
-    use std::sync::atomic::AtomicU32;
+    use super::{authorize_unlock_key, try_reserve_submission, AutoUnlockOutcome};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+
+    #[test]
+    fn unlock_during_typing_or_before_return_ends_input_and_resets_the_budget() {
+        for submitting in [false, true] {
+            let spent = AtomicU32::new(1);
+            let gave_up = AtomicBool::new(true);
+            assert_eq!(
+                authorize_unlock_key(Some(false), || Some(false), submitting, &spent, &gave_up),
+                Err(AutoUnlockOutcome::Unlocked)
+            );
+            assert_eq!(spent.load(SeqCst), 0);
+            assert!(!gave_up.load(SeqCst));
+        }
+    }
+
+    #[test]
+    fn unknown_lock_or_saver_grace_cannot_authorize_input_or_reset_attempts() {
+        for (required, locked) in [
+            (None, None),
+            (None, Some(true)),
+            (None, Some(false)),
+            (Some(false), Some(true)),
+            (Some(false), None),
+        ] {
+            let spent = AtomicU32::new(1);
+            let gave_up = AtomicBool::new(true);
+            for submitting in [false, true] {
+                assert_eq!(
+                    authorize_unlock_key(required, || locked, submitting, &spent, &gave_up),
+                    Err(AutoUnlockOutcome::SkippedUnsafe)
+                );
+                assert_eq!(spent.load(SeqCst), 1);
+                assert!(gave_up.load(SeqCst));
+            }
+        }
+    }
+
+    #[test]
+    fn a_confirmed_password_lock_spends_budget_only_for_return() {
+        let spent = AtomicU32::new(0);
+        let gave_up = AtomicBool::new(false);
+        let check = |submit| {
+            authorize_unlock_key(
+                Some(true),
+                || panic!("already confirmed"),
+                submit,
+                &spent,
+                &gave_up,
+            )
+        };
+        for _ in 0..64 {
+            assert_eq!(check(false), Ok(()));
+        }
+        assert_eq!(spent.load(SeqCst), 0);
+        assert_eq!(check(true), Ok(()));
+        assert_eq!(check(true), Ok(()));
+        assert_eq!(check(true), Err(AutoUnlockOutcome::BudgetExhausted));
+        assert_eq!(spent.load(SeqCst), 2);
+    }
 
     #[test]
     fn reserves_up_to_the_max_then_refuses() {
