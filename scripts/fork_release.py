@@ -14,7 +14,7 @@ from urllib.parse import quote
 MARKER = '<!-- macrdp-fork-release:v1 '
 TAG = re.compile(r'v\d+\.\d+\.\d+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?\Z')
 # Read legacy tags for verified cleanup, but publish only fork development builds.
-DEV_TAG = re.compile(r'v0\.[0-9]+\.[0-9]+-dev\Z')
+DEV_TAG = re.compile(r'v[01]\.[0-9]+\.[0-9]+-dev\Z')
 SHA = re.compile(r'[a-f0-9]{40}\Z')
 
 

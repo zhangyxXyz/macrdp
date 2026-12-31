@@ -85,6 +85,12 @@ class ReleaseTests(unittest.TestCase):
         self.assertIsNone(r.owner_sha(release('v0.10.5', 1, owned=False)))
         self.assertEqual(r.owner_sha(release('v0.10.5-dev', 1)), SHA)
 
+    def test_local_dev_release_accepts_both_major_lines(self):
+        for tag in ('v0.20.0-dev', 'v1.1.0-dev'):
+            self.assertIsNotNone(r.DEV_TAG.fullmatch(tag))
+        for tag in ('v1.1.0', 'v1.1.0-beta', 'v1.1.0-dev.1', 'v1.1-dev'):
+            self.assertIsNone(r.DEV_TAG.fullmatch(tag))
+
     def test_only_dev_tags_can_stage_and_legacy_tags_can_still_be_cleaned(self):
         self.assertEqual(r.owner_sha(release('v0.18.0', 1)), SHA)
         for tag in ['v0.18.0', 'v0.18.0-dev.1', 'v0.18.0-beta', 'v0.18-dev', 'v0.18.0-dev-extra']:

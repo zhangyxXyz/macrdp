@@ -25,7 +25,7 @@ Mac 重启后，需要先登录一次用户账户。
 
 本仓库基于 [clintcan/macrdp](https://github.com/clintcan/macrdp)。
 `main` 与上游 `upstream/main` 同步，默认分支 `dev` 在此基础上维护显示器、剪贴板、音视频和控制器等扩展功能。
-开发版使用 `v0.x.y-dev` 标签发布。原项目介绍见[上游 README](README_UPSTREAM.md)。
+开发版使用 `vMAJOR.MINOR.PATCH-dev` 标签发布。原项目介绍见[上游 README](README_UPSTREAM.md)。
 
 ## 文档
 

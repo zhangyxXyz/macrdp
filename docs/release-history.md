@@ -2,6 +2,25 @@
 
 The fork entries come first. Upstream release notes follow for historical context.
 
+## Fork v1.1.0-dev — selective upstream integration
+
+Adopts [selected changes through v1.0.2](https://github.com/clintcan/macrdp/compare/ec5bc8d...6a73002).
+Automatic unlock checks for a password-required lock before each key. Smart-card
+reset requires the protocol 3 handler. UDP includes the vendored listener from
+IronRDP `7972a21a`. Print Screen maps to F13 and mouse side buttons are forwarded.
+The controller keeps newer edits across Apply and verifies the new listener.
+
+Blank recovery follows upstream defaults and client identification (#435).
+Set `BLANK_RECOVERY=0` and restart to restore the previous default. The heuristic
+can disconnect a working session. Existing explicit settings are respected.
+Bitmap changes (#391) retain the local capture recovery path. The upstream
+idle resize (#415) is excluded. The authenticated lease coordinator continues
+to retire virtual displays after lock and physical recovery. No desktop
+resolution change is scheduled after release.
+
+See the [upgrade notes](../CHANGELOG.md#v110-dev). Upstream v0.19.6 made
+screenshot selections resizable over RDP for the first time (#433, #472).
+
 ## Fork v0.20.0-dev — controller, microphone and connection reliability
 
 Integrates [upstream through ec5bc8d](https://github.com/clintcan/macrdp/compare/6dea66e...ec5bc8d)

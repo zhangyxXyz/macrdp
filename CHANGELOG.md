@@ -1,9 +1,20 @@
 # Changelog / 更新记录
 
-This fork uses `v0.x.y-dev` for development releases. Older packages may omit
+This fork uses `vMAJOR.MINOR.PATCH-dev` for development releases. Older packages may omit
 `-dev`. Check `SOURCE_COMMIT` in the archive to identify the exact build.
 
-本仓库的开发版统一使用 `v0.x.y-dev`。部分旧包未带 `-dev` 后缀，可通过包内的 `SOURCE_COMMIT` 确认具体构建。
+本仓库的开发版统一使用 `vMAJOR.MINOR.PATCH-dev`。部分旧包未带 `-dev` 后缀，可通过包内的 `SOURCE_COMMIT` 确认具体构建。
+
+## v1.1.0-dev
+
+| Area / 模块 | English | 简体中文 |
+| --- | --- | --- |
+| Connection / 连接 | Blank recovery now defaults on for eligible H.264 clients. Platform detection distinguishes macOS from iOS. Set `BLANK_RECOVERY=0` if a working session unexpectedly reactivates or disconnects. | H.264 黑屏恢复默认开启，结合客户端平台区分 macOS 和 iOS。若正常会话出现误重连，可设 `BLANK_RECOVERY=0` 关闭。 |
+| Security / 安全 | Automatic unlock rechecks the lock before each key. UDP changes isolate video feedback and limit unauthenticated peers. | 自动解锁逐键确认锁定状态，UDP 按传输路径处理视频反馈并限制未认证连接。 |
+| Smart cards / 智能卡 | Update the handler to bridge protocol 3 to reset the client card. The installer preserves a custom USB trigger. | 使用智能卡时请同步更新处理程序至桥接协议 3，使复位传递到客户端卡片。升级保留自定义 USB 触发设备。 |
+| Video / 画面 | Preserve the final bitmap update on idle desktops and reduce traffic for scaled displays. Keep the existing Detach lock, physical display recovery and headless lifecycle. | 位图模式保留静止前的最后一次更新，减少缩放画面的传输量。保留现有 Detach 锁屏、实体屏恢复及无显示器连接流程。 |
+| Controller / 控制器 | Keep draft edits during Apply and check the restarted listener alongside configuration validation and rollback. | 应用设置期间保留新编辑，重启后检查监听端口，继续提供配置校验和失败回滚。 |
+| Input and permissions / 输入与权限 | Forward Print Screen as F13 and mouse side buttons as back and forward. Fix Screen Recording recognition on Intel Macs. | Print Screen 映射到 F13，支持鼠标侧键前进和后退。修复 Intel Mac 上的录屏权限识别。 |
 
 ## v0.20.0-dev
 

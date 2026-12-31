@@ -1,6 +1,8 @@
 # Features / status — what works today
 
-**Fork v0.20.0-dev.** H.264 and connection quality reporting are enabled by default.
+**Fork v1.1.0-dev.** H.264 and connection quality reporting are enabled by default.
+QoE blank recovery defaults on for eligible clients. Set `BLANK_RECOVERY=0`
+to turn it off if a working session unexpectedly reactivates or disconnects.
 Use `ENABLE_H264=0` or `NETWORK_AUTODETECT=0` to disable them individually.
 For multiple monitors, use `VIRTUAL_DISPLAY=1`, `MULTI_MONITOR=1`, client-controlled
 resolution and `PRIMARY_MODE=none`. The client must request multiple monitors.

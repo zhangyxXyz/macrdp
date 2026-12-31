@@ -52,7 +52,7 @@ Use a trusted LAN or VPN. Keep the RDP port off the public internet.
 This fork tracks [clintcan/macrdp](https://github.com/clintcan/macrdp).
 `main` mirrors `upstream/main`. The default branch, `dev`, integrates upstream
 changes with this fork's display, clipboard, media and controller features.
-Development releases use `v0.x.y-dev` tags. See the [upstream README](README_UPSTREAM.md)
+Development releases use `vMAJOR.MINOR.PATCH-dev` tags. See the [upstream README](README_UPSTREAM.md)
 for the original project.
 
 ## Documentation

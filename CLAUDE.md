@@ -26,7 +26,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-**Fork v0.20.0-dev** integrates upstream through `ec5bc8d`.
+**Fork v1.1.0-dev** integrates selected fixes through upstream `6a73002` (v1.0.2).
+Keep #415 pending. Idle virtual displays are retired by the lease coordinator.
 Keep virtual display creation behind authentication. This fork does not enable
 upstream `deferred_setup`. Configuration validation, display recovery and
 device naming have fork-specific tests and UI paths. The service
@@ -37,10 +38,10 @@ Virtual copies can retain the same serial numbers and bounds.
 During upstream merges, keep upstream implementations and tests where behavior
 matches. Keep fork changes narrow and document the regression they prevent.
 
-For release cuts, add a standalone `## v0.x.y-dev` heading to `CHANGELOG.md`
+For release cuts, add a standalone `## vMAJOR.MINOR.PATCH-dev` heading to `CHANGELOG.md`
 and update `docs/release-history.md` and this status. Keep the READMEs focused
 on features, setup and the relationship between branches. Refresh
-`README_UPSTREAM.md` from the synced upstream revision. The fork's tag workflow
+`README_UPSTREAM.md` from the synced upstream revision. For v1.1.0-dev both apps are built and signed locally. The v0 tag workflow
 uses the tag-restricted `release-signing` environment to sign and notarize the
 server and controller, including the embedded camera extension. Check both
 bundles, provenance and checksums after downloading the draft. The historical
