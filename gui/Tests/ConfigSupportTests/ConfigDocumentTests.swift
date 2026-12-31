@@ -253,6 +253,64 @@ final class ConfigDocumentTests {
             return args[0] == "print" ? missing : (0, "")
         })
     }
+    func testListenerVerification() throws {
+        var clock = 0.0
+        var current = 100
+        let config = ["BIND": "[::1]:4321"]
+        let result = try RestartVerification.wait(
+            previousPID: 100, config: config, revision: "rev",
+            pid: { current }, snapshot: { fatalError("statistics disabled") },
+            listening: { pid, port in
+                checkEqual(port, 4321)
+                // A restarted process during lsof invalidates that observation.
+                if pid == 101 { current = 102 }
+                return true
+            }, now: { clock }, pause: { clock += $0; if current == 100 { current += 1 } })
+        checkEqual(result, .listeningOnly)
+        checkEqual(current, 102)
+        func failed(_ pid: Int, _ listening: Bool) throws -> RestartVerification {
+            try RestartVerification.wait(
+                previousPID: 100, config: ["EXTRA_FLAGS": "--bind [::]:4322"], revision: "rev",
+                pid: { pid }, snapshot: { fatalError("unexpected stats") },
+                listening: { _, port in
+                    check(pid != 100)
+                    checkEqual(port, 4322)
+                    return listening
+                }, now: { clock }, pause: { clock += $0 })
+        }
+        checkThrows(try failed(100, true))
+        checkThrows(try failed(101, false))
+    }
+
+    func testListenerAndPermissionsAreIndependent() throws {
+        func verify(_ phase: String, _ listening: Bool?, pid: Int = 99, revision: String = "latest",
+                    fallback: Bool = false) throws -> RestartVerification {
+            var startup: [String: Any] = ["phase": phase]
+            if let listening { startup["listening"] = listening }
+            let snapshot = try DisplaySnapshot(data: JSONSerialization.data(withJSONObject: [
+                "schema_version": 2, "process": ["pid": pid],
+                "startup": startup, "config_revision": revision
+            ]))
+            var clock = 0.0
+            return try RestartVerification.wait(
+                previousPID: 98, config: ["STATS_ENDPOINT": "1"], revision: "latest",
+                pid: { 99 }, snapshot: { snapshot },
+                listening: { _, port in
+                    check(listening == nil)
+                    checkEqual(port, 3390)
+                    return fallback
+                }, now: { clock }, pause: { clock += $0 })
+        }
+        checkEqual(try verify("ready", true), .ready)
+        checkEqual(try verify("permission_required", true), .permissionRequired)
+        checkEqual(try verify("permission_required", nil, fallback: true), .permissionRequired)
+        checkThrows(try verify("permission_required", nil))
+        checkThrows(try verify("permission_required", false))
+        checkThrows(try verify("ready", true, pid: 98))
+        checkThrows(try verify("ready", true, revision: "stale"))
+        checkThrows(try verify("failed", true))
+    }
+
     func testDisplayWakeTimeoutDraftAndRoundTrip() throws {
         let doc = try ConfigDocument(data: Data("VD_WIDTH=3840\nVD_HEIGHT=2160\nVD_HIDPI=1\nMODIFIER_LAYOUT=swap-left-win-alt\nAUTO_UNLOCK=1\n".utf8))
         let legacy = DisplayWakeTimeout(config: doc.values)
@@ -296,6 +354,8 @@ private func checkThrows<T>(_ expression: @autoclosure () throws -> T, file: Sta
         try tests.testExistingAgentRestartsWithoutReload()
         tests.testStartupFailsClosedOnLaunchctlErrors()
         try tests.testStartupTimeoutAndFirstInstall()
-        print("ConfigSupport: 20 tests passed (no server or user configuration touched)")
+        try tests.testListenerVerification()
+        try tests.testListenerAndPermissionsAreIndependent()
+        print("ConfigSupport: 22 tests passed (no server or user configuration touched)")
     }
 }

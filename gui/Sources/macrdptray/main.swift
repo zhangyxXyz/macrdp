@@ -229,7 +229,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let running = st.pid != nil
         if configurationIsApplying {
-            let pending = NSMenuItem(title: L("Applying settings — please wait"), action: nil, keyEquivalent: "")
+            let title = settingsWindowController?.model.isRestarting == true ? L("Saved — restarting server…") : L("Applying settings — please wait")
+            let pending = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             pending.isEnabled = false
             menu.addItem(pending)
         } else if running {

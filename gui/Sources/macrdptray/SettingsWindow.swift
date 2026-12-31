@@ -193,7 +193,7 @@ struct SettingsView: View {
 
                 Divider()
 
-                detail.frame(maxWidth: .infinity, maxHeight: .infinity).disabled(model.isApplying)
+                detail.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
             Divider()
@@ -249,7 +249,7 @@ struct SettingsView: View {
             Form {
                 InputTab(model: model)
                 AdvancedTab(model: model)
-                PermissionsTab(model: model)
+                PermissionsTab(model: model).disabled(model.isApplying)
             }
             .formStyle(.grouped)
         }
@@ -258,11 +258,11 @@ struct SettingsView: View {
     @ViewBuilder private var status: some View {
         if model.isApplying {
             ProgressView().controlSize(.small)
-            Text(L("Validating and applying…")).font(.callout)
+            Text(model.isRestarting ? L("Saved — restarting server…") : L("Validating and applying…")).font(.callout)
         } else if model.audioRoute.needsDevice {
             Text(L("Choose an output device in Media before applying changes."))
                 .font(.caption).foregroundColor(.orange)
-        } else if let message = model.applyMessage {
+        } else if let message = model.applyMessage, !model.isDirty {
             Text(message).font(.caption).foregroundColor(.secondary)
         } else if model.isDirty {
             Label(model.serverRunning ? L("Applying changes disconnects remote sessions") : L("Unsaved changes"),
@@ -324,7 +324,7 @@ private struct ConnectionTab: View {
                     Button(!model.isSample && model.controller.hasKeychainPassword()
                         ? L("Change Account Password…") : L("Set Account Password…")) {
                         model.controller.setPassword()
-                    }
+                    }.disabled(model.isApplying)
                     Text(L("Your password is stored in the login Keychain. RDP clients sign in with your Mac account."))
                         .font(.caption).foregroundColor(.secondary)
                 case .file(let path):
@@ -826,7 +826,7 @@ private struct RedirectionTab: View {
                            : L("Install Smart-Card Handler…")) {
                     model.controller.installSmartcardHandler()
                     scardRefresh += 1
-                }
+                }.disabled(model.isApplying)
                 if status == .updateRequired {
                     Text(L("The installed handler is too old. Update it to use smart cards."))
                         .font(.caption)
@@ -839,10 +839,12 @@ private struct RedirectionTab: View {
             Section(L("Camera")) {
                 Toggle(L("Camera redirection"), isOn: model.boolBinding("ENABLE_CAMERA_REDIRECTION"))
                 Button(L("Enable macrdp Camera…")) { model.controller.enableCameraRedirection() }
+                    .disabled(model.isApplying)
                 Text(L("Enable the camera extension once. Close apps using the camera before renaming it."))
                     .font(.caption).foregroundColor(.secondary)
                     .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
                 DeviceNameEditor(device: .camera, isSample: model.isSample)
+                    .disabled(model.isApplying)
             }
             Section(L("Microphone")) {
                 let status: AppController.MicDriverStatus = {
@@ -863,7 +865,7 @@ private struct RedirectionTab: View {
                             micRefresh += 1
                         }
                     }
-                }
+                }.disabled(model.isApplying)
                 Text(status == .notInstalled ? L("Driver not installed")
                         : status == .updateAvailable ? L("Driver installed. A newer version is available.")
                         : L("Driver installed"))
@@ -876,7 +878,7 @@ private struct RedirectionTab: View {
                     Toggle(L("Show microphone only during a session"), isOn: Binding(
                         get: { sessionOnly ?? false },
                         set: { model.controller.setMicSessionOnly($0); micRefresh += 1 }))
-                        .disabled(sessionOnly == nil)
+                        .disabled(sessionOnly == nil || model.isApplying)
                     Text(sessionOnly == nil
                          ? L("Update macrdp Microphone to use this.")
                          : L("Show the device during redirection or recording. This takes effect immediately. Some apps may need to select it again."))
@@ -886,7 +888,8 @@ private struct RedirectionTab: View {
                 Text(L("Installing the microphone driver requires administrator access and briefly interrupts sound. Other accounts on this Mac can listen to the live stream."))
                     .font(.caption).foregroundColor(.secondary)
                     .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
-                DeviceNameEditor(device: .microphone, isSample: model.isSample).id(micRefresh)
+                DeviceNameEditor(device: .microphone, isSample: model.isSample)
+                    .disabled(model.isApplying).id(micRefresh)
             }
         }
     }
@@ -932,6 +935,7 @@ private struct AdvancedTab: View {
             }
             Section {
                 Button(L("Edit config.env Directly…")) { model.controller.editConfig() }
+                    .disabled(model.isApplying)
                 Button(L("Open Logs")) { model.controller.openLogs() }
             }
         }
@@ -1042,9 +1046,12 @@ private struct StatusView: View {
                 HStack {
                     Text(L("Status"))
                     Spacer()
-                    Text(stats.running ? L("Running (PID %@)", String(stats.pid)) : L("Stopped"))
+                    Text(model.isRestarting ? L("Saved — restarting server…") :
+                        (stats.running ? L("Running (PID %@)", String(stats.pid)) : L("Stopped")))
                         .foregroundColor(.secondary).textSelection(.enabled)
-                    if stats.running {
+                    if model.isApplying {
+                        ProgressView().controlSize(.small)
+                    } else if stats.running {
                         Button(L("Restart")) { act { $0.restart() } }
                         Button(L("Stop")) { act { $0.stop() } }
                     } else {

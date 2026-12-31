@@ -88,7 +88,8 @@ impl SessionStats {
             "build_commit": metadata.build_commit,
             "config_revision": metadata.config_revision,
             "process": { "pid": std::process::id() },
-            "startup": { "phase": metadata.phase, "screen_recording": metadata.screen_recording,
+            "startup": { "phase": metadata.phase, "listening": metadata.listening,
+                         "screen_recording": metadata.screen_recording,
                          "accessibility": metadata.accessibility },
             "connected": self.connected.load(Ordering::Relaxed),
             "width": self.width.load(Ordering::Relaxed),
@@ -366,6 +367,7 @@ mod tests {
         assert!(j.starts_with('{') && j.ends_with('}'));
         let v: serde_json::Value = serde_json::from_str(&j).unwrap();
         assert_eq!(v["schema_version"], 2);
+        assert!(v["startup"]["listening"].is_boolean());
         assert!(v["display"]["actual"]["backing_width"].is_null());
         assert!(!j.contains('\n'));
         assert!(j.contains("\"connected\":true"));

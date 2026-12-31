@@ -144,6 +144,13 @@ connected clients. The controller checks the candidate configuration first and
 asks you to review any warnings. **Reload** discards the draft. Device names
 have separate **Save name** buttons.
 
+You can keep editing while the controller saves and restarts. Any changes you
+make after clicking **Apply & restart** stay in the draft for the next save.
+The controller verifies that the new server is listening on its TCP port.
+If startup verification fails, it tries to restore the previous configuration.
+Check **Status** and the log before reconnecting. A running listener may still
+need Screen Recording or Accessibility permission.
+
 ### Status
 
 ![The Status section](images/manual/settings-status.png)
@@ -160,7 +167,8 @@ whether authentication succeeded. Missing measurements appear as unknown.
 
 - **Allow connections from the network**: on to accept other computers; off for this Mac only.
 - **Report connection quality to the client**: lets Windows clients show the real connection
-  quality. The fork enables reporting by default.
+  quality. The server measures delay with small probes and estimates bandwidth from
+  large updates during the session. Reporting is on by default.
 - **Change Account Password…**: update the stored password after you change your Mac password.
   With `PASSWORD_FILE` in `config.env` the server reads the password from that file instead,
   and this section shows the file rather than the button.

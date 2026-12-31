@@ -42,39 +42,32 @@ extension AppController {
         return try DisplaySnapshot(data: data)
     }
 
-    /// Runs only after candidate validation and atomic replacement. It never authenticates
-    /// as an RDP user or sends RDP traffic. A listening port alone is not display readiness.
-    func restartAndVerifyConfiguration() throws -> String {
+    /// A failed launchctl query must not silently turn an Apply into Save.
+    func configurationPID() throws -> Int? {
+        let (code, output) = try runConfigurationCommand("/bin/launchctl", ["print", service], timeout: 2)
+        let text = String(decoding: output, as: UTF8.self)
+        if code == 113 || text.contains("Could not find service") { return nil }
+        guard code == 0 else { throw ConfigError.invalid("Could not inspect the server process.") }
+        return LaunchAgentStartup.pid(in: text)
+    }
+
+    func restartAndVerifyConfiguration() throws -> RestartVerification {
         let expected = try validateConfiguration(configURL)
-        let cfg = readConfig()
-        let oldPID = agentState().pid
+        let cfg = try ConfigDocument(data: Data(contentsOf: configURL)).values
+        let oldPID = try configurationPID()
         let (code, output) = try runConfigurationCommand("/bin/launchctl", ["kickstart", "-k", service], timeout: ServiceTiming.restartCommandTimeout)
         guard code == 0 else { throw ConfigError.invalid("Restart failed: \(String(decoding: output, as: UTF8.self))") }
-        // kickstart waits for old-process cleanup; only now start the new-process budget.
-        let deadline = Date().addingTimeInterval(ServiceTiming.startupVerificationTimeout)
-        var stablePID: Int?
-        var stableSince = Date()
-        var lastStatus = "Server did not start."
-        while Date() < deadline {
-            let pid = agentState().pid
-            if let pid = pid, pid != oldPID {
-                if stablePID != pid { stablePID = pid; stableSince = Date() }
-                if parseConfigBool(cfg["STATS_ENDPOINT"] ?? "") == true {
-                    if let snapshot = try? displaySnapshot(config: cfg), snapshot.pid == pid,
-                       snapshot.revision == expected.revision {
-                        switch snapshot.startup["phase"] as? String {
-                        case "ready": return "Settings saved; server startup verified. Remote display is verified separately after connection."
-                        case "permission_required": return "Settings saved; server restarted, but screen recording or accessibility permission is required."
-                        case "failed": throw ConfigError.invalid("Server reported startup failure.")
-                        default: lastStatus = "Server is still starting."
-                        }
-                    } else { lastStatus = "Could not verify the new process and configuration through its status endpoint." }
-                } else if Date().timeIntervalSince(stableSince) >= 1 {
-                    return "Settings saved; process restarted. Runtime display unverified (statistics endpoint is off)."
-                }
-            }
-            Thread.sleep(forTimeInterval: 0.2)
-        }
-        throw ConfigError.invalid(lastStatus + " See server logs for details.")
+        // Allow a full startup window after waiting for the previous process to clean up.
+        return try RestartVerification.wait(
+            previousPID: oldPID, config: cfg, revision: expected.revision,
+            pid: configurationPID, snapshot: { try? self.displaySnapshot(config: cfg) },
+            listening: { pid, port in
+                let (code, data) = try self.runConfigurationCommand("/usr/sbin/lsof", [
+                    "-nP", "-a", "-p", String(pid), "-iTCP:\(port)", "-sTCP:LISTEN", "-Fp"
+                ], timeout: 2)
+                if code == 1 && data.isEmpty { return false }
+                guard code == 0 else { throw ConfigError.invalid("Could not inspect the server's TCP listener.") }
+                return String(decoding: data, as: UTF8.self).split(separator: "\n").contains("p\(pid)")
+            })
     }
 }

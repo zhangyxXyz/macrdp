@@ -4,6 +4,14 @@ import ConfigSupport
 
 private struct ConfigurationReview: Error { let warnings: [String] }
 
+/// Injectable service boundary. Tests write only to a temporary configuration.
+struct SettingsApply {
+    let url: URL
+    let pid: () throws -> Int?
+    let validate: (URL) throws -> ConfigValidation
+    let restart: () throws -> RestartVerification
+}
+
 // Draft model backing the tabbed Settings window (SettingsWindow.swift).
 //
 // Everything the old menu toggled lands in config.env as KEY=value, applied by
@@ -31,6 +39,8 @@ final class SettingsModel: ObservableObject {
     @Published var applyMessage: String?
     @Published var applyError: String?
     @Published var isApplying = false
+    @Published private(set) var isRestarting = false
+    private var reviewedDraft: [String: String]?
     @Published var capabilities: ServerCapabilities?
     @Published var capabilityError: String?
     @Published var reviewWarnings: [String] = []
@@ -68,7 +78,6 @@ final class SettingsModel: ObservableObject {
         self.draft = cfg
         self.savedData = document?.data
         if case .failure(let error) = loaded { self.applyError = "Could not read configuration: " + error.localizedDescription }
-        self.serverRunning = controller.agentState().pid != nil
         refreshCapabilities()
     }
 
@@ -86,7 +95,9 @@ final class SettingsModel: ObservableObject {
         let controller = self.controller
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let result = Result { try controller.serverCapabilities() }
+            let running = controller.agentState().pid != nil
             DispatchQueue.main.async {
+                self?.serverRunning = running
                 switch result {
                 case .success(let capabilities): self?.capabilities = capabilities
                 case .failure(let error): self?.capabilityError = error.localizedDescription
@@ -111,49 +122,80 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    func revert() { applyError = nil; applyMessage = nil; reviewWarnings = []; reload(); refreshCapabilities() }
+    func revert() {
+        guard !isApplying else { return }
+        applyError = nil; applyMessage = nil; reviewWarnings = []; reviewedDraft = nil
+        reload(); refreshCapabilities()
+    }
 
     /// Write every changed key, then kickstart once (if the server is running).
     func apply(acceptWarnings: Bool = false) {
+        guard !isApplying, !isSample, isDirty else { return }
         guard !audioRoute.needsDevice else {
             applyError = L("Choose an output device in Media before applying changes.")
             return
         }
-        guard !isApplying, let expected = savedData, capabilities?.canValidate == true else {
+        guard let expected = savedData, capabilities?.canValidate == true else {
             applyError = "A server with configuration validation is required. Reload the settings after updating the server."
             return
         }
-        let changes = draft.filter { saved[$0.key] != $0.value }
-        let controller = self.controller
-        let wasRunning = controller.agentState().pid != nil
-        let acceptedWarnings = acceptWarnings ? reviewWarnings : []
+        apply(using: SettingsApply(url: controller.configURL, pid: controller.configurationPID,
+                                   validate: controller.validateConfiguration, restart: controller.restartAndVerifyConfiguration),
+              expected: expected, acceptWarnings: acceptWarnings)
+    }
+
+    func apply(using operation: SettingsApply, expected: Data, acceptWarnings: Bool = false) {
+        guard !isApplying, isDirty else { return }
+        let snapshot = draft
+        let changes = snapshot.filter { saved[$0.key] != $0.value }
+        let accepted = acceptWarnings && reviewedDraft == snapshot ? reviewWarnings : []
+        reviewWarnings = []; reviewedDraft = nil
         isApplying = true; applyError = nil; applyMessage = nil; lastAppliedAt = nil
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            var message = L("Settings saved (server stopped).")
+        DispatchQueue.global(qos: .utility).async { [self] in
+            var restarted: RestartVerification?
             let result = Result {
-                try ConfigTransaction.apply(url: controller.configURL, expected: expected, changes: changes,
+                let running = try operation.pid() != nil
+                let data = try ConfigTransaction.apply(url: operation.url, expected: expected, changes: changes,
                     validate: { candidate in
-                        let validation = try controller.validateConfiguration(candidate)
-                        if !validation.warnings.isEmpty && validation.warnings != acceptedWarnings {
-                            throw ConfigurationReview(warnings: validation.warnings)
+                        let warnings = try operation.validate(candidate).warnings
+                        if !warnings.isEmpty && warnings != accepted {
+                            throw ConfigurationReview(warnings: warnings)
                         }
                     }, activate: {
-                        if wasRunning { message = try controller.restartAndVerifyConfiguration() }
+                        guard running else { return }
+                        DispatchQueue.main.async { self.isRestarting = true }
+                        restarted = try operation.restart()
                     })
+                return try ConfigDocument(data: data)
             }
+            let running = try? operation.pid() != nil
+            let outcome = restarted
             DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.isApplying = false
-                self.serverRunning = controller.agentState().pid != nil
+                if let running { self.serverRunning = running }
                 switch result {
-                case .success:
-                    self.reload(); self.lastAppliedAt = Date(); self.applyMessage = message; self.reviewWarnings = []
+                case .success(let document):
+                    // Preserve changes made after Apply, including edits to the same key.
+                    let edits = self.draft.filter { snapshot[$0.key] != $0.value }
+                    self.savedData = document.data
+                    self.saved = document.values
+                    self.draft = document.values.merging(edits) { _, newer in newer }
+                    self.lastAppliedAt = Date()
+                    switch outcome {
+                    case nil: self.applyMessage = L("Settings saved (server stopped).")
+                    case .ready: self.applyMessage = L("Settings saved. Server listening.")
+                    case .listeningOnly: self.applyMessage = L("Server listening. Display not verified.")
+                    case .permissionRequired: self.applyMessage = L("Server listening. Check Screen Recording and Accessibility permissions.")
+                    }
                 case .failure(let error):
                     if let review = error as? ConfigurationReview {
-                        self.reviewWarnings = review.warnings
+                        if snapshot == self.draft {
+                            self.reviewedDraft = snapshot
+                            self.reviewWarnings = review.warnings
+                        }
                     } else { self.applyError = error.localizedDescription }
-                    // Keep the draft for inspection; explicit Reload adopts any external change.
                 }
+                self.isRestarting = false
+                self.isApplying = false
             }
         }
     }

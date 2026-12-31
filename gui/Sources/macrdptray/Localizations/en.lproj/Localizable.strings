@@ -302,6 +302,10 @@
 "Set Up Remote Desktop Preset" = "Set Up Remote Desktop Preset";
 "Set Up macrdp" = "Set Up macrdp";
 "Set up remote desktop" = "Set up remote desktop";
+"Saved — restarting server…" = "Saved — restarting server…";
+"Settings saved. Server listening." = "Settings saved. Server listening.";
+"Server listening. Display not verified." = "Server listening. Display not verified.";
+"Server listening. Check Screen Recording and Accessibility permissions." = "Server listening. Check Screen Recording and Accessibility permissions.";
 "Settings saved (server stopped)." = "Settings saved (server stopped).";
 "Setup Guide…" = "Setup Guide…";
 "Share the desktop" = "Share the desktop";

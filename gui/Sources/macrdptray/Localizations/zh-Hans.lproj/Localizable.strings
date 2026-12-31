@@ -302,6 +302,10 @@
 "Set Up Remote Desktop Preset" = "载入远程桌面预设";
 "Set Up macrdp" = "开始使用 macrdp";
 "Set up remote desktop" = "设置远程桌面";
+"Saved — restarting server…" = "已保存，正在重启服务…";
+"Settings saved. Server listening." = "设置已保存，服务器正在监听。";
+"Server listening. Display not verified." = "服务器正在监听，尚未验证远程画面。";
+"Server listening. Check Screen Recording and Accessibility permissions." = "服务器正在监听，请检查屏幕录制和辅助功能权限。";
 "Settings saved (server stopped)." = "设置已保存（服务器已停止）。";
 "Setup Guide…" = "开始使用…";
 "Share the desktop" = "向远程设备显示桌面";

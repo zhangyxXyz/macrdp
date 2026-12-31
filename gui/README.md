@@ -150,7 +150,8 @@ also mutes virtual devices, which can interrupt audio routed between apps.
 
 Open **Display** for the options below. Changes stay in a draft until **Save** (server
 stopped) or **Apply & restart**. Applying while running disconnects remote
-sessions. **Reload** discards the draft and reads external edits.
+sessions. You can keep editing during a save or restart. When the operation
+finishes, those edits remain in the draft. **Reload** discards the draft and reads external edits.
 Double-clicking the running controller app also opens Settings, or brings its
 existing window forward without interrupting an Apply operation.
 
@@ -192,21 +193,22 @@ The current session state comes from the server; TCP observations are labeled
 separately and do not prove a negotiated client capability. Historical log
 fingerprints are not presented as current client identity. **Advanced → Permissions**
 shows the current server’s startup checks. Restart the server after changing
-Screen Recording or Accessibility, then click **Refresh status**.
+Screen Recording or Accessibility, then click **Refresh Status**.
 
 Enable **Advanced → Live statistics endpoint** to obtain schema 2 display and
 startup status through the per-user Unix socket at
 `~/Library/Application Support/macrdp/stats.sock`. The controller never connects
 to the legacy TCP statistics port. Upgrade the server together with the controller
-if you use this opt-in feature. With it off, Apply checks that the file was saved
-and the restarted process is stable. Runtime display status stays unverified.
-When enabled, startup verification requires the new process ID, matching
-configuration revision and
-startup phase. No RDP login or display session is required to apply settings.
+if you use this opt-in feature. Apply checks that the new server process is
+listening on the configured TCP port. With statistics enabled, it also checks
+the configuration revision and startup phase. Older servers without the
+optional `startup.listening` field and servers with statistics off use a local
+`lsof` check scoped to the new PID and port. Permission warnings are shown
+separately. Remote display status requires an actual connection.
 
 Restart commands have a separate 75-second limit so native shutdown cleanup can
-finish before the 12-second startup check begins. Other configuration commands
-keep their 8-second limit. The LaunchAgent uses `ExitTimeOut=60` and
+finish before the 12-second startup check begins. Process and port checks use
+a 2-second timeout. Other configuration commands default to 8 seconds. The LaunchAgent uses `ExitTimeOut=60` and
 `ProcessType=Interactive`. Opening the controller updates an existing plist
 and preserves its environment variables. The new launchd settings take effect
 when the agent is reloaded or at the next login.

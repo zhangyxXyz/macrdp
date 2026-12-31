@@ -302,6 +302,10 @@
 "Set Up Remote Desktop Preset" = "リモートデスクトップのプリセットを読み込む";
 "Set Up macrdp" = "macrdp の設定";
 "Set up remote desktop" = "リモートデスクトップの設定";
+"Saved — restarting server…" = "保存済み、サーバを再起動中…";
+"Settings saved. Server listening." = "設定を保存しました。サーバは接続待機中です。";
+"Server listening. Display not verified." = "サーバは接続待機中です。画面は未確認です。";
+"Server listening. Check Screen Recording and Accessibility permissions." = "サーバは接続待機中です。画面収録とアクセシビリティの権限を確認してください。";
 "Settings saved (server stopped)." = "設定を保存しました（サーバ停止中）。";
 "Setup Guide…" = "設定ガイド…";
 "Share the desktop" = "デスクトップを共有";
