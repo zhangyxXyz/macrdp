@@ -1,7 +1,7 @@
 # Local acceptor changes
 
 This is ironrdp-acceptor 0.12.0 from clintcan/IronRDP commit
-`85e4fa1d57023464aedaadd64269b5cf78a6c330`. The shared changes are documented in
+`7972a21a5574aea0d402f1c9613be9154224476e`. The shared changes are documented in
 `../../docs/ironrdp-divergences.md`. See `../AUTH-SECURITY.md` for the standalone
 authentication patches.
 
