@@ -8356,6 +8356,21 @@ mod tests {
     }
 
     #[test]
+    fn idle_time_alone_does_not_reactivate_or_drop_an_eligible_client() {
+        // Exercise the detector every 50 ms across two simulated hours.
+        // Include both clients that send no QoE and ones that went idle
+        // after presenting a valid desktop, with one last zero timing.
+        let two_hours = 2 * 60 * 60 * 1_000;
+        for mstsc in [true, false] {
+            assert_eq!(replay_first_fire_as(&[], two_hours, mstsc), None);
+            assert_eq!(
+                replay_first_fire_as(&[(200, 3), (400, 8), (600, 1), (800, 0)], two_hours, mstsc),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn healthy_mstsc_with_few_nonzero_reports_is_not_recovered() {
         assert_eq!(replay_first_fire(&HEALTHY_X45_09, 4800), None);
         assert_eq!(replay_first_fire(&HEALTHY_X46_08, 5305), None);

@@ -7,9 +7,8 @@
 //! and waits (`virtual_display::wake_displays_and_wait`). Waking is what a
 //! local keypress does: it never unlocks the Mac.
 //!
-//! Nothing here keeps the displays awake afterwards. By default macrdp runs
-//! `caffeinate -d` for its whole life, and `--allow-sleep` means the user
-//! wants the Mac to sleep.
+//! This hook only requests wake. Detach has a separate idle-display
+//! assertion in display_power while the authenticated session is served.
 
 use ironrdp_server::ConnectionHandler;
 
