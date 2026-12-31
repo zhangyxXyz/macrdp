@@ -39,7 +39,7 @@ How it behaves:
 
 ### Known limitations
 
-- **A black screen on reconnect** can result from retained EGFX surfaces. In this fork, QoE recovery defaults off. A zero-millisecond render report alone cannot establish a black screen. To test recovery explicitly, use `BLANK_RECOVERY=1` and review the [recovery controls](configuration.md#experimental-blank-recovery-and-auto-reconnect).
+- **A black screen on reconnect** can result from retained EGFX surfaces. Automatic recovery defaults on for eligible clients, including Windows App on macOS. A zero-millisecond render report can occur on a working desktop. If you see false recoveries, set `BLANK_RECOVERY=0` and review the [recovery controls](configuration.md#experimental-blank-recovery-and-auto-reconnect).
 - H.264 is **macOS-only** (VideoToolbox) and still maturing — bitrate and keyframe behavior are tunable (above), but dirty-region *encoding* is not yet done: every frame is a full encode (dirty rects are used only to time on-demand keyframes, not to encode sub-regions; with lossless text the AVC420 regions limit what the client copies, not what is encoded). H.264's own inter-prediction keeps unchanged regions cheap regardless.
 
 ### Color conversion: scalar vs vImage

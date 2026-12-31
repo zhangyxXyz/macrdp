@@ -25,7 +25,7 @@ See [macOS gotchas](macos-gotchas.md) for battery and closed-lid limitations.
 paces TCP H.264 captures against client frame acknowledgements. Default `0` keeps
 it off. Over the threshold, captures are dropped with a 10 fps trickle; TCP flush
 re-sends remain exempt, and the UDP threshold is unchanged. This is not a hard
-queue-size bound. It is independent of the fork's default-off QoE blank recovery.
+queue-size bound. It is independent of automatic QoE blank recovery.
 Upstream reports Windows App and mstsc checks; enabled 4K/200% behavior in this
 fork remains unverified. See [CLI options](cli.md).
 

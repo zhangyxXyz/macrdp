@@ -698,8 +698,7 @@ fn hold_legacy_for_egfx(
 /// quirk note in `docs/known-quirks.md`.
 #[derive(Clone, Copy, Debug)]
 struct BlankRecoveryParams {
-    /// Explicit experimental opt-in. QoE render timing cannot prove that the
-    /// client's desktop is blank, so no automatic recovery is allowed by default.
+    /// Global switch. Client and link checks can still disarm recovery.
     enabled: bool,
     /// QoE reports that must accumulate (all with `time_diff_dr == 0`) before
     /// the session is declared blank. Upstream delivers ~8 `on_qoe_metrics`
@@ -958,10 +957,10 @@ fn blank_action(attempt: u32, max_attempts: u32) -> BlankAction {
 
 /// MS-RDPEGFX 2.2.2.21 defines timeDiffEDR as an integer millisecond timing,
 /// including zero for overflow, not a presentation-success flag. Normal mstsc
-/// sessions can report repeated zeros. Keep the legacy recovery heuristic only
-/// for operators who explicitly opt in after observing an actual blank screen.
-fn blank_recovery_opted_in(value: Option<&str>) -> bool {
-    value.and_then(crate::config_bool::parse).unwrap_or(false)
+/// sessions can report repeated zeros. Respect the explicit disable switch
+/// even on a client that would be eligible for recovery.
+fn blank_recovery_enabled(value: Option<&str>) -> bool {
+    value.and_then(crate::config_bool::parse).unwrap_or(true)
 }
 
 fn blank_recovery_action(attempt: u32, params: &BlankRecoveryParams) -> BlankAction {
@@ -1161,13 +1160,13 @@ fn should_latch_presented_clean(
 /// Decide whether to run a blank-recovery attempt. Pure (counters + Durations,
 /// not a clock) so it's unit-testable without timing.
 ///
-/// This is an opt-in heuristic, not a protocol-level blank-screen detector.
+/// QoE recovery is heuristic.
 /// Repeated zero `timeDiffEDR` was observed alongside stale mstsc surfaces, but
 /// also in normally visible, interactive sessions. The field is an integer
 /// millisecond timing and the protocol reserves zero for overflow too;
 /// MS-RDPEGFX 3.2.5.21 limits these metrics to informational/debugging use.
 /// The explicit enabled check is part of this decision so every recovery path,
-/// including retries and the final drop, remains disabled without opt-in.
+/// including retries and the final drop, respects BLANK_RECOVERY=0.
 ///
 /// Each clause guards a distinct failure mode:
 /// - `zero_streak >= min_qoe_reports`: enough evidence, and implies the client
@@ -2042,7 +2041,7 @@ pub struct Gfx {
     /// so a congested link sheds packet load that bitrate cuts alone can't. Default 10
     /// fps (100 ms); `MACRDP_ADAPTIVE_FLOOR_FPS` overrides. See [`frame_drop_at_floor`].
     adaptive_min_fps_interval: Duration,
-    /// Experimental recovery parameters, disabled without explicit opt-in.
+    /// Experimental recovery parameters, enabled by default.
     /// QoE timing alone is not evidence of a blank desktop.
     blank_params: BlankRecoveryParams,
     /// How long capture holds back legacy bitmap updates on a new connection
@@ -2282,20 +2281,18 @@ impl Gfx {
         let normal_keyframe_frames =
             (f64::from(fps) * f64::from(keyframe_secs)).round().max(1.0) as u32;
         let stretched_keyframe_frames = stretched_keyframe_interval(fps, normal_keyframe_frames);
-        // Automatic QoE-based recovery is experimental and OFF by default:
-        // healthy, interactive mstsc sessions can also report zero EDR.
-        // Only explicit opt-in may activate the historical thresholds below.
+        // Match upstream defaults. The platform and RTT gates still apply.
         // min_qoe 24 ≈ 3 s of active decoding (callbacks arrive ~8/s, per DVC
         // batch — measured live). max_attempts 1 = drop straight away (the
         // remap was live-verified never to heal mstsc; ≥2 re-enables
         // remap-first). max_consecutive_drops caps the cross-connection
         // drop → reconnect → blank → drop loop on a truly-stuck client.
         let blank_recovery_enabled =
-            blank_recovery_opted_in(std::env::var("MACRDP_BLANK_RECOVERY").ok().as_deref());
+            blank_recovery_enabled(std::env::var("MACRDP_BLANK_RECOVERY").ok().as_deref());
         if blank_recovery_enabled {
-            warn!("EXPERIMENTAL QoE-based blank recovery explicitly enabled; QoE timing does not prove missing presentation and this heuristic may reactivate or disconnect a healthy session");
+            warn!("EXPERIMENTAL QoE-based blank recovery enabled; QoE timing does not prove missing presentation and this heuristic may reactivate or disconnect a healthy session");
         } else {
-            info!("Automatic QoE-based blank recovery disabled (default); zero render timing alone will not reactivate or disconnect the session");
+            info!("Automatic QoE-based blank recovery disabled by configuration; zero render timing alone will not reactivate or disconnect the session");
         }
         // These two RTT knobs allow an explicit 0 (= "disable"), unlike env_u32
         // whose zero-filter falls back to the default.
@@ -2886,9 +2883,7 @@ impl Gfx {
             if ctx.surface_id.is_none() || ctx.encoder.is_none() {
                 self.setup_locked(ctx)?;
             }
-            // Opt-in historical QoE heuristic. Zero timing is not proof of a
-            // blank screen; only an explicitly enabled experiment may use it
-            // to remap/reactivate or drop a connection.
+            // Zero timing alone does not establish a blank screen.
             // Decision here (under ctx), action after the guard drops.
             // `qoe_reports` resets so a re-fire needs a fresh all-zero window.
             // With several monitors too (live 2026-11-25: mstsc reconnected
@@ -3079,7 +3074,7 @@ impl Gfx {
                             window_zeros,
                             window_best_render_run = window_best_run,
                             "EXPERIMENTAL QoE blank-recovery heuristic matched; \
-                             timing metrics do not prove a blank desktop — running opted-in recovery"
+                             timing metrics do not prove a blank desktop — running automatic recovery"
                         );
                     }
                 }
@@ -4480,7 +4475,7 @@ impl Gfx {
             .clone()
             .ok_or_else(|| anyhow!("EGFX blank drop: server-event sender not set"))?;
         warn!(
-            "EXPERIMENTAL QoE blank recovery: dropping the connection after explicit opt-in; \
+            "EXPERIMENTAL QoE blank recovery: dropping the connection after the configured recovery decision; \
              the client may auto-reconnect, but a blank desktop is not proven"
         );
         sender
@@ -6711,8 +6706,6 @@ mod tests {
 
     fn blank_params() -> BlankRecoveryParams {
         BlankRecoveryParams {
-            // These tests intentionally exercise the explicitly enabled legacy
-            // heuristic. The default-off policy is covered separately below.
             enabled: true,
             min_qoe_reports: 120,
             // 3 = the production default; the sustained-disarm tests assert
@@ -6850,34 +6843,24 @@ mod tests {
     }
 
     #[test]
-    fn blank_recovery_requires_an_explicit_recognized_opt_in() {
-        assert!(!blank_recovery_opted_in(None));
-        for value in [
-            "",
-            "0",
-            "false",
-            "off",
-            "no",
-            "2",
-            "enabled",
-            "tru",
-            " default ",
-        ] {
-            assert!(!blank_recovery_opted_in(Some(value)), "{value}");
-        }
+    fn blank_recovery_defaults_on_and_accepts_an_explicit_override() {
+        assert!(blank_recovery_enabled(None));
         for value in ["1", "true", "on", "yes", " TRUE ", "On", " YES "] {
-            assert!(blank_recovery_opted_in(Some(value)), "{value}");
+            assert!(blank_recovery_enabled(Some(value)), "{value}");
+        }
+        for value in ["0", "false", "off", "no", " Off ", "NO"] {
+            assert!(!blank_recovery_enabled(Some(value)), "{value}");
         }
     }
 
     #[test]
-    fn normal_sessions_with_repeated_zero_qoe_never_recover_without_opt_in() {
+    fn explicit_disable_blocks_recovery_even_with_repeated_zero_qoe() {
         // The reported incident: a visible, interactive mstsc session emits
         // repeated zero timings. Feed the real decision function far beyond
         // every count/time threshold, including the post-attempt drop path.
-        for setting in [None, Some("0"), Some("false"), Some("unknown"), Some("")] {
+        for setting in [Some("0"), Some("false"), Some("off"), Some("no")] {
             let mut params = production_like_blank_params();
-            params.enabled = blank_recovery_opted_in(setting);
+            params.enabled = blank_recovery_enabled(setting);
             params.reactivate = true;
             let mut evidence = QoeEvidence::default();
             for _ in 0..1_000 {
@@ -6903,9 +6886,9 @@ mod tests {
     }
 
     #[test]
-    fn explicit_opt_in_preserves_the_experimental_reactivate_then_drop_path() {
+    fn default_recovery_tries_reactivation_before_dropping() {
         let mut params = production_like_blank_params();
-        params.enabled = blank_recovery_opted_in(Some("yes"));
+        params.enabled = blank_recovery_enabled(None);
         params.reactivate = true;
         let mut evidence = QoeEvidence::default();
         for _ in 0..200 {

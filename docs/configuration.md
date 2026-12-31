@@ -455,13 +455,13 @@ copy-paste collector configs: **`docs/siem-forwarding.md`**.
 
 ### Experimental blank recovery and auto-reconnect
 
-The fork defaults to **blank recovery off**. A zero-millisecond QoE sample
-can occur while the desktop is visible. Enable the heuristic only for a
-specific experiment. It may reactivate a session or force a reconnect.
-Client auto-reconnect cookies have a separate control.
+Recovery defaults on for eligible clients. The server checks the client
+platform, EGFX capabilities and link latency. If a visible desktop repeatedly
+reactivates or disconnects, set `BLANK_RECOVERY=0`. The reconnect cookie
+has a separate control.
 
 ```
-BLANK_RECOVERY=0              # opt in with 1                                    [env: MACRDP_BLANK_RECOVERY]
+BLANK_RECOVERY=1              # set to 0 to disable automatic recovery            [env: MACRDP_BLANK_RECOVERY]
 BLANK_RECOVERY_REACTIVATE=1   # 1 = reactivate-in-place (heals mstsc); 0 = drop-only  [MACRDP_BLANK_RECOVERY_REACTIVATE]
 BLANK_RECOVERY_MAX_RTT_MS=80  # stand down at/above this link RTT (0 = always armed)  [MACRDP_BLANK_RECOVERY_MAX_RTT_MS]
 AUTO_RECONNECT=1              # 0 = don't provision the auto-reconnect cookie         [MACRDP_AUTO_RECONNECT]

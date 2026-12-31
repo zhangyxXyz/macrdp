@@ -810,11 +810,9 @@ restarts the server. An **interactive** run (stdout a TTY)
 exits with the error as before. Override with
 `MACRDP_PARK_ON_AUTH_FAILURE=1` (always wait) or `0` (always exit).
 
-Experimental QoE-based blank recovery is **off by default**, including for
-H.264 sessions. The matching `config.env` keys omit the `MACRDP_` prefix.
-Only `MACRDP_BLANK_RECOVERY=1` (or `true`, `on`, `yes`, case-insensitive) opts in;
-unset, empty, false, and unrecognized values keep it disabled. Use
-`BLANK_RECOVERY=0` in `config.env` to explicitly preserve this choice.
+QoE-based blank recovery is **on by default** for eligible H.264 clients.
+Set `BLANK_RECOVERY=0` in `config.env` to disable it, including the automatic
+disconnect fallback. Existing explicit settings still take precedence.
 
 **Zero QoE render timing does not prove a black screen.** MS-RDPEGFX defines
 `timeDiffEDR` as an integer millisecond timing, also using zero for overflow,
@@ -824,18 +822,18 @@ reactivate and then disconnect such a healthy session. See
 [the field definition](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/17aaf205-23fe-467f-a629-447f428fdda0)
 and [server processing guidance](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/06a92ec4-1048-4e5f-b2f9-bc114da00d88).
 
-If explicitly enabled for an experiment, the historical heuristic first tries
-core Deactivation–Reactivation, then may drop the connection. It skips clients
-advertising EGFX capabilities newer than `0x000B0101`, including observed
-Windows and iOS versions of Windows App. Its thresholds do not turn QoE timing
-into reliable presentation evidence. With recovery
+The heuristic first tries core Deactivation–Reactivation, then may drop
+the connection. It skips non-macOS clients advertising EGFX capabilities
+newer than `0x000B0101`, including observed Windows and iOS versions of
+Windows App. A macOS client advertising the same versions remains eligible.
+The link RTT gate applies to every client. With recovery
 disabled, the manual **Ctrl+Alt+Shift+R** resync remains available; for a genuinely
 blank mstsc surface, fully close and reopen its window. Auto-reconnect cookies
 are independent of this heuristic and remain enabled by default.
 
 ```
-MACRDP_BLANK_RECOVERY=0                # default OFF; 1/true/on/yes explicitly enables the experimental heuristic
-MACRDP_BLANK_RECOVERY_REACTIVATE=1     # only with recovery opted in: try reactivation first; 0 = drop-only
+MACRDP_BLANK_RECOVERY=1                # default ON; 0/false/off/no disables automatic recovery
+MACRDP_BLANK_RECOVERY_REACTIVATE=1     # try reactivation first; 0 = drop-only
 MACRDP_BLANK_RECOVERY_MAX_RTT_MS=80    # withhold recovery at/above this link RTT (0 = no gate)
 MACRDP_BLANK_RECOVERY_MIN_QOE=24       # all-zero QoE reports for the count path (~3 s of active decode) — never/barely-presented sessions only; an ESTABLISHED session uses ESTABLISHED_MIN_QOE instead
 MACRDP_BLANK_RECOVERY_MIN_RENDER_REPORTS=3  # CONSECUTIVE nonzero decode+render reports that count as "presenting" and disarm the detector (a shorter blip doesn't, and a lapse back to zero re-arms it); for a client whose newest EGFX version is V10.6 or older (mstsc), this many nonzero reports IN TOTAL before any recovery attempt latch the detector off for the connection (Windows 10 mstsc mixes zero reports into healthy ones); other clients need them in a row
