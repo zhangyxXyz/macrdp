@@ -164,7 +164,7 @@ whether authentication succeeded. Missing measurements appear as unknown.
 - **Change Account Password…**: update the stored password after you change your Mac password.
   With `PASSWORD_FILE` in `config.env` the server reads the password from that file instead,
   and this section shows the file rather than the button.
-- **Set Up Remote Desktop preset**: one click for the typical unattended setup (a virtual display,
+- **Set Up Remote Desktop Preset**: one click for the typical unattended setup (a virtual display,
   the Mac's own screen switched off while connected, H.264 video, the app switcher). Review the
   result, then save the draft.
 
@@ -261,10 +261,10 @@ the Mac can use the desktop while it is unlocked.
   sign-in limits and the audit log see the actual client rather than the Mac itself. Leave it off
   unless your relay's instructions ask for it. Setting one up, with an HAProxy example:
   [The local relay socket](relay-socket.md).
-- **Extra flags**, **Edit config.env directly…**, **Open Logs**: for settings not in the window,
+- **Extra flags**, **Edit config.env Directly…**, **Open Logs**: for settings not in the window,
   and for troubleshooting (see [Configuration](configuration.md) for every option).
 - **Permissions** shows the server's Screen Recording and Accessibility status.
-  **Refresh status** checks again without prompting. **Setup Guide…** opens the
+  **Refresh Status** checks again without prompting. **Setup Guide…** opens the
   [step-by-step instructions](#first-start) and the app icon you can drag into System Settings.
   Full Disk Access is optional for sharing protected files from the Mac.
 
@@ -274,7 +274,7 @@ the Mac can use the desktop while it is unlocked.
 *Move windows to the remote session* and *Make the remote display the main one* on. You get your
 windows, Dock and menu bar remotely; when you leave, everything comes back to the Mac's screen.
 
-**An unattended Mac (a Mac mini in a cupboard, say).** Use **Set Up Remote Desktop preset** in
+**An unattended Mac (a Mac mini in a cupboard, say).** Use **Set Up Remote Desktop Preset** in
 Connection, or: *Headless virtual display* on and *Blank (lockable)*. Turn on *Lock while away* if
 the Mac could be reached by someone in person. Keep it on power, with the lid open if it's a
 laptop: a sleeping Mac doesn't answer connections, and macOS won't stay awake on battery or with
@@ -301,7 +301,7 @@ PC's **Edit › Devices & Audio** (names vary a little by platform).
 | **Drives** | Drive redirection | Drives (pick which) | a volume in Finder, read-write |
 | **Microphone** | Microphone redirection + **Install macrdp Microphone…** once | Record from this computer | **Remote Microphone** in FaceTime, Zoom… |
 | **Webcam** | Camera redirection + **Enable macrdp Camera…** once | Video capture devices | **Remote Camera** in FaceTime, Photo Booth, Zoom… |
-| **Smart card** | Smart-card redirection + **Install smart-card handler…** once | Smart cards | usable by Mac apps that support smart cards |
+| **Smart card** | Smart-card redirection + **Install Smart-Card Handler…** once | Smart cards | usable by Mac apps that support smart cards |
 
 Notes:
 - **Microphone**: installing the driver needs an administrator password and restarts the Mac's
@@ -327,7 +327,7 @@ Notes:
   running.
 - **Smart card**: macOS only loads the handler when a particular USB device is plugged in, so an
   unattended Mac needs one left attached. See [Smart-card redirection](smart-card-redirection.md).
-  For upgrades to handler protocol 2, click **Update smart-card handler…**
+  For upgrades to handler protocol 2, click **Update Smart-Card Handler…**
   when prompted. A USB trigger device is still needed for the handler.
 - Generic USB forwarding requires a separate server entitlement. The standard
   fork archive uses the camera and microphone channels for those devices.

@@ -17,7 +17,7 @@
 "Account password for %@" = "Account password for %@";
 "Active clients will disconnect. Make sure you can finish setup on this Mac." = "Active clients will disconnect. Make sure you can finish setup on this Mac.";
 "Adaptive bitrate (lower under congestion)" = "Adaptive bitrate (lower under congestion)";
-"Add app…" = "Add app…";
+"Add App…" = "Add App…";
 "Adjust virtual display scaling in Display." = "Adjust virtual display scaling in Display.";
 "Advanced" = "Advanced";
 "After a short reconnect delay, Detach mode confirms the lock before restoring the displays. Automatic unlock uses your password. Anyone at the Mac can access the unlocked desktop." = "After a short reconnect delay, Detach mode confirms the lock before restoring the displays. Automatic unlock uses your password. Anyone at the Mac can access the unlocked desktop.";
@@ -66,10 +66,10 @@
 "Check that the server is running and try again." = "Check that the server is running and try again.";
 "Check these display overrides in Advanced → Extra flags before applying changes. They will be preserved. %@" = "Check these display overrides in Advanced → Extra flags before applying changes. They will be preserved. %@";
 "Choose a device…" = "Choose a device…";
-"Choose an app to keep Ctrl unmapped in" = "Choose an app to keep Ctrl unmapped in";
+"Choose an App to Keep Ctrl Unmapped In" = "Choose an App to Keep Ctrl Unmapped In";
 "Choose an output device in Media before applying changes." = "Choose an output device in Media before applying changes.";
 "Choose the USB trigger device" = "Choose the USB trigger device";
-"Clear list" = "Clear list";
+"Clear List" = "Clear List";
 "Client identity" = "Client identity";
 "Client support for live resolution changes is unknown until it sends a request." = "Client support for live resolution changes is unknown until it sends a request.";
 "Client-requested pixels" = "Client-requested pixels";
@@ -115,7 +115,7 @@
 "Driver not installed" = "Driver not installed";
 "Dutch" = "Dutch";
 "Edit" = "Edit";
-"Edit config.env directly…" = "Edit config.env directly…";
+"Edit config.env Directly…" = "Edit config.env Directly…";
 "Enable a headless virtual display, detach the physical screen and turn on H.264 and the app switcher. Review Display and Media, then click Apply." = "Enable a headless virtual display, detach the physical screen and turn on H.264 and the app switcher. Review Display and Media, then click Apply.";
 "Enable both permissions in System Settings. The server will restart automatically." = "Enable both permissions in System Settings. The server will restart automatically.";
 "Enable macrdp Camera…" = "Enable macrdp Camera…";
@@ -150,14 +150,14 @@
 "Install failed" = "Install failed";
 "Install macrdp Microphone…" = "Install macrdp Microphone…";
 "Install macrdp.app first, then run this again." = "Install macrdp.app first, then run this again.";
-"Install smart-card handler…" = "Install smart-card handler…";
+"Install Smart-Card Handler…" = "Install Smart-Card Handler…";
 "Installer not found" = "Installer not found";
 "Installing the microphone driver requires administrator access and briefly interrupts sound. Other accounts on this Mac can listen to the live stream." = "Installing the microphone driver requires administrator access and briefly interrupts sound. Other accounts on this Mac can listen to the live stream.";
 "Invalid setting" = "Invalid setting";
 "It no longer appears as an input device." = "It no longer appears as an input device.";
 "Italian" = "Italian";
 "Keep Ctrl unmapped in these apps (e.g. editors with an embedded terminal, so Ctrl+C stays SIGINT). Standalone terminals are auto-excluded." = "Keep Ctrl unmapped in these apps (e.g. editors with an embedded terminal, so Ctrl+C stays SIGINT). Standalone terminals are auto-excluded.";
-"Keep default trigger" = "Keep default trigger";
+"Keep Default Trigger" = "Keep Default Trigger";
 "Keep local screen on" = "Keep local screen on";
 "Keep macrdp.app and the controller in the same folder." = "Keep macrdp.app and the controller in the same folder.";
 "Keeps this Mac display size when clients connect or resize. The client may fit the image to its window." = "Keeps this Mac display size when clients connect or resize. The client may fit the image to its window.";
@@ -183,7 +183,7 @@
 "Mac workspace (points)" = "Mac workspace (points)";
 "Make the remote display the main one while connected" = "Make the remote display the main one while connected";
 "Maximum wait for a sleeping display to wake after a client authenticates. Auto-unlock continues as soon as the display is ready." = "Maximum wait for a sleeping display to wake after a client authenticates. Auto-unlock continues as soon as the display is ready.";
-"Measures bandwidth and latency so clients can estimate connection quality." = "Measures bandwidth and latency so clients can estimate connection quality.";
+"Measures round-trip time with small probes and bandwidth from large pictures, and reports them to clients that show connection quality, such as mstsc and Windows App. Without it they can warn “Your network might be slow” on a fast network." = "Measures round-trip time with small probes and bandwidth from large pictures, and reports them to clients that show connection quality, such as mstsc and Windows App. Without it they can warn “Your network might be slow” on a fast network.";
 "Media" = "Media";
 "Memory" = "Memory";
 "Microphone" = "Microphone";
@@ -250,7 +250,7 @@
 "Recheck" = "Recheck";
 "Redo" = "Redo";
 "Refresh name" = "Refresh name";
-"Refresh status" = "Refresh status";
+"Refresh Status" = "Refresh Status";
 "Reload" = "Reload";
 "Reload the current device name and discard edits to this field" = "Reload the current device name and discard edits to this field";
 "Remote display — reported by server" = "Remote display — reported by server";
@@ -299,8 +299,8 @@
 "Server startup" = "Server startup";
 "Server stopped" = "Server stopped";
 "Set Account Password…" = "Set Account Password…";
-"Set Up Remote Desktop preset" = "Set Up Remote Desktop preset";
-"Set up macrdp" = "Set up macrdp";
+"Set Up Remote Desktop Preset" = "Set Up Remote Desktop Preset";
+"Set Up macrdp" = "Set Up macrdp";
 "Set up remote desktop" = "Set up remote desktop";
 "Settings saved (server stopped)." = "Settings saved (server stopped).";
 "Setup Guide…" = "Setup Guide…";
@@ -374,7 +374,7 @@
 "Update Password" = "Update Password";
 "Update macrdp Microphone to use this." = "Update macrdp Microphone to use this.";
 "Update macrdp Microphone…" = "Update macrdp Microphone…";
-"Update smart-card handler…" = "Update smart-card handler…";
+"Update Smart-Card Handler…" = "Update Smart-Card Handler…";
 "Update the Mac login password in your Keychain." = "Update the Mac login password in your Keychain.";
 "Update the server to a build supporting modifier layouts to change this setting." = "Update the server to a build supporting modifier layouts to change this setting.";
 "Update the server to configure the display wake timeout." = "Update the server to configure the display wake timeout.";
@@ -406,7 +406,7 @@
 "macOS needs your approval for the camera extension. In System Settings → Privacy & Security, find the system software message for your developer and click Allow. Reconnect the client with webcam redirection enabled." = "macOS needs your approval for the camera extension. In System Settings → Privacy & Security, find the system software message for your developer and click Allow. Reconnect the client with webcam redirection enabled.";
 "macrdp Camera enabled" = "macrdp Camera enabled";
 "macrdp Settings" = "macrdp Settings";
-"macrdp now uses a more private connection to the smart-card driver. Update the driver to keep using redirected cards. macOS will ask for administrator approval once." = "macrdp now uses a more private connection to the smart-card driver. Update the driver to keep using redirected cards. macOS will ask for administrator approval once.";
+"This version of macrdp comes with an updated smart-card driver. Update the driver to keep using redirected cards. macOS will ask for administrator approval once." = "This version of macrdp comes with an updated smart-card driver. Update the driver to keep using redirected cards. macOS will ask for administrator approval once.";
 "macrdp server app" = "macrdp server app";
 "macrdp uses your Mac account to verify RDP sign-ins. To start in the background, it stores your password in your login Keychain on this Mac only." = "macrdp uses your Mac account to verify RDP sign-ins. To start in the background, it stores your password in your login Keychain on this Mac only.";
 "macrdp will listen on all interfaces (0.0.0.0), so other devices on your network can connect. Access still requires TLS and your macOS account password — enable only on a network you trust." = "macrdp will listen on all interfaces (0.0.0.0), so other devices on your network can connect. Access still requires TLS and your macOS account password — enable only on a network you trust.";

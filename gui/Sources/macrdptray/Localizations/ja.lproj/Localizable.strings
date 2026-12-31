@@ -17,7 +17,7 @@
 "Account password for %@" = "%@ のアカウントパスワード";
 "Active clients will disconnect. Make sure you can finish setup on this Mac." = "現在のリモート接続が切断されます。この Mac で設定を完了できることを確認してください。";
 "Adaptive bitrate (lower under congestion)" = "混雑時にビットレートを自動で下げる";
-"Add app…" = "アプリを追加…";
+"Add App…" = "アプリを追加…";
 "Adjust virtual display scaling in Display." = "仮想ディスプレイの拡大率は「ディスプレイ」で設定できます。";
 "Advanced" = "詳細";
 "After a short reconnect delay, Detach mode confirms the lock before restoring the displays. Automatic unlock uses your password. Anyone at the Mac can access the unlocked desktop." = "切り離しモードでは再接続を少し待ち、ロックを確認してから実際のディスプレイを復元します。自動ロック解除にはパスワードを使います。解除中は Mac の前にいる人も操作できます。";
@@ -66,10 +66,10 @@
 "Check that the server is running and try again." = "サーバの起動を確認してから、もう一度お試しください。";
 "Check these display overrides in Advanced → Extra flags before applying changes. They will be preserved. %@" = "適用する前に「詳細 → 追加オプション」のディスプレイ設定を確認してください。以下の指定は維持されます。%@";
 "Choose a device…" = "装置を選択…";
-"Choose an app to keep Ctrl unmapped in" = "Ctrl を変換しないアプリを選択";
+"Choose an App to Keep Ctrl Unmapped In" = "Ctrl を変換しないアプリを選択";
 "Choose an output device in Media before applying changes." = "変更を適用する前に、「メディア」で出力装置を選択してください。";
 "Choose the USB trigger device" = "ドライバの読み込みに使う USB デバイスを選択";
-"Clear list" = "リストを消去";
+"Clear List" = "リストを消去";
 "Client identity" = "クライアント識別情報";
 "Client support for live resolution changes is unknown until it sends a request." = "動的な解像度変更に対応するかどうかは、クライアントの要求が届いてから判明します。";
 "Client-requested pixels" = "要求されたピクセル数";
@@ -115,7 +115,7 @@
 "Driver not installed" = "ドライバ未インストール";
 "Dutch" = "オランダ語";
 "Edit" = "編集";
-"Edit config.env directly…" = "config.env を直接編集…";
+"Edit config.env Directly…" = "config.env を直接編集…";
 "Enable a headless virtual display, detach the physical screen and turn on H.264 and the app switcher. Review Display and Media, then click Apply." = "仮想ディスプレイを作成し、Mac の画面を切り離して、H.264 とアプリ切り替え表示を有効にします。「ディスプレイ」と「メディア」の設定を確認してから「適用」をクリックしてください。";
 "Enable both permissions in System Settings. The server will restart automatically." = "システム設定で両方の権限を許可すると、サーバが自動で再起動します。";
 "Enable macrdp Camera…" = "macrdp Camera を有効にする…";
@@ -150,14 +150,14 @@
 "Install failed" = "インストールできませんでした";
 "Install macrdp Microphone…" = "macrdp Microphone をインストール…";
 "Install macrdp.app first, then run this again." = "先に macrdp.app をインストールして、もう一度お試しください。";
-"Install smart-card handler…" = "スマートカードドライバをインストール…";
+"Install Smart-Card Handler…" = "スマートカードドライバをインストール…";
 "Installer not found" = "インストーラが見つかりません";
 "Installing the microphone driver requires administrator access and briefly interrupts sound. Other accounts on this Mac can listen to the live stream." = "マイクドライバのインストールには管理者権限が必要で、音声が一時的に途切れます。この Mac のほかのアカウントも音声を聞くことができます。";
 "Invalid setting" = "無効な設定";
 "It no longer appears as an input device." = "入力デバイスの一覧に表示されなくなりました。";
 "Italian" = "イタリア語";
 "Keep Ctrl unmapped in these apps (e.g. editors with an embedded terminal, so Ctrl+C stays SIGINT). Standalone terminals are auto-excluded." = "次のアプリでは Ctrl の割り当てを変えません。例えばエディタ内のターミナルで Ctrl+C を押すと従来どおり SIGINT を送信できます。単体のターミナルアプリは自動的に除外されます。";
-"Keep default trigger" = "デフォルト設定を維持";
+"Keep Default Trigger" = "デフォルト設定を維持";
 "Keep local screen on" = "Mac の画面をオンのままにする";
 "Keep macrdp.app and the controller in the same folder." = "macrdp.app とコントローラを同じフォルダに入れてください。";
 "Keeps this Mac display size when clients connect or resize. The client may fit the image to its window." = "接続時やウインドウのサイズ変更時も Mac の表示サイズを維持します。クライアント側でウインドウに合わせて拡大縮小できます。";
@@ -183,7 +183,7 @@
 "Mac workspace (points)" = "Mac の作業領域（ポイント）";
 "Make the remote display the main one while connected" = "接続中はリモート画面をメインにする";
 "Maximum wait for a sleeping display to wake after a client authenticates. Auto-unlock continues as soon as the display is ready." = "認証後、ディスプレイの復帰を待つ最大時間です。復帰するとすぐに自動ロック解除を続けます。";
-"Measures bandwidth and latency so clients can estimate connection quality." = "帯域幅と遅延を測定し、クライアントが接続品質を推定できるようにします。";
+"Measures round-trip time with small probes and bandwidth from large pictures, and reports them to clients that show connection quality, such as mstsc and Windows App. Without it they can warn “Your network might be slow” on a fast network." = "少量のデータで往復時間を、大きな画面の送信で帯域幅を測定し、mstsc や Windows App などに通知します。オフにすると、高速な回線でも速度低下の警告が出ることがあります。";
 "Media" = "メディア";
 "Memory" = "メモリ";
 "Microphone" = "マイク";
@@ -250,7 +250,7 @@
 "Recheck" = "再確認";
 "Redo" = "やり直す";
 "Refresh name" = "名前を更新";
-"Refresh status" = "状態を更新";
+"Refresh Status" = "状態を更新";
 "Reload" = "再読み込み";
 "Reload the current device name and discard edits to this field" = "デバイス名を再読み込みし、この欄の変更を破棄します";
 "Remote display — reported by server" = "リモート表示（サーバからの報告）";
@@ -299,8 +299,8 @@
 "Server startup" = "サーバの起動状態";
 "Server stopped" = "サーバ停止中";
 "Set Account Password…" = "パスワードを設定…";
-"Set Up Remote Desktop preset" = "リモートデスクトップのプリセットを読み込む";
-"Set up macrdp" = "macrdp の設定";
+"Set Up Remote Desktop Preset" = "リモートデスクトップのプリセットを読み込む";
+"Set Up macrdp" = "macrdp の設定";
 "Set up remote desktop" = "リモートデスクトップの設定";
 "Settings saved (server stopped)." = "設定を保存しました（サーバ停止中）。";
 "Setup Guide…" = "設定ガイド…";
@@ -374,7 +374,7 @@
 "Update Password" = "パスワードを更新";
 "Update macrdp Microphone to use this." = "macrdp Microphone を更新してください。";
 "Update macrdp Microphone…" = "macrdp Microphone を更新…";
-"Update smart-card handler…" = "スマートカードドライバを更新…";
+"Update Smart-Card Handler…" = "スマートカードドライバを更新…";
 "Update the Mac login password in your Keychain." = "キーチェーン内の Mac のログインパスワードを更新してください。";
 "Update the server to a build supporting modifier layouts to change this setting." = "修飾キー配置に対応したバージョンにサーバを更新してください。";
 "Update the server to configure the display wake timeout." = "ディスプレイの復帰待ち時間を設定するにはサーバを更新してください。";
@@ -406,7 +406,7 @@
 "macOS needs your approval for the camera extension. In System Settings → Privacy & Security, find the system software message for your developer and click Allow. Reconnect the client with webcam redirection enabled." = "カメラ機能拡張には承認が必要です。「システム設定 → プライバシーとセキュリティ」で該当する開発元のシステムソフトウェアに関するメッセージを探し、「許可」をクリックしてください。クライアントでカメラのリダイレクトを有効にして再接続してください。";
 "macrdp Camera enabled" = "macrdp Camera を有効にしました";
 "macrdp Settings" = "macrdp 設定";
-"macrdp now uses a more private connection to the smart-card driver. Update the driver to keep using redirected cards. macOS will ask for administrator approval once." = "macrdp とスマートカードドライバの通信でプライバシー保護が強化されました。カードのリダイレクトを引き続き使うにはドライバを更新してください。管理者の承認が 1 回必要です。";
+"This version of macrdp comes with an updated smart-card driver. Update the driver to keep using redirected cards. macOS will ask for administrator approval once." = "このバージョンの macrdp には更新されたスマートカードドライバが含まれています。カードのリダイレクトを引き続き使うにはドライバを更新してください。管理者の承認が 1 回必要です。";
 "macrdp server app" = "macrdp サーバアプリ";
 "macrdp uses your Mac account to verify RDP sign-ins. To start in the background, it stores your password in your login Keychain on this Mac only." = "macrdp は Mac のアカウントで RDP ログインを認証します。バックグラウンドで起動できるように、パスワードはこの Mac のログインキーチェーンにのみ保存されます。";
 "macrdp will listen on all interfaces (0.0.0.0), so other devices on your network can connect. Access still requires TLS and your macOS account password — enable only on a network you trust." = "macrdp はすべてのネットワークインターフェイス（0.0.0.0）で接続を待ち受け、同じネットワーク上のほかのデバイスからも接続できるようになります。接続には引き続き TLS と macOS のアカウントパスワードが必要です。信頼できるネットワークでのみ有効にしてください。";

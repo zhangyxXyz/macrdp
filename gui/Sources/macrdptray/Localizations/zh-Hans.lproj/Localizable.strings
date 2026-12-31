@@ -17,7 +17,7 @@
 "Account password for %@" = "%@ 的账户密码";
 "Active clients will disconnect. Make sure you can finish setup on this Mac." = "当前远程连接会断开。请确保你能在这台 Mac 上完成设置。";
 "Adaptive bitrate (lower under congestion)" = "自适应码率（拥塞时降低）";
-"Add app…" = "添加应用…";
+"Add App…" = "添加应用…";
 "Adjust virtual display scaling in Display." = "请在“显示”中调整虚拟显示器缩放。";
 "Advanced" = "高级";
 "After a short reconnect delay, Detach mode confirms the lock before restoring the displays. Automatic unlock uses your password. Anyone at the Mac can access the unlocked desktop." = "断开屏幕模式会短暂等待重连，确认锁屏后再恢复实体显示器。自动解锁会使用你的密码。解锁后，在场的人都能操作这台 Mac。";
@@ -66,10 +66,10 @@
 "Check that the server is running and try again." = "无法请求服务端检查，请确认服务已启动。";
 "Check these display overrides in Advanced → Extra flags before applying changes. They will be preserved. %@" = "应用前请检查“高级 → 附加参数”中的以下显示选项。系统会保留这些参数。%@";
 "Choose a device…" = "选择设备…";
-"Choose an app to keep Ctrl unmapped in" = "选择保留 Ctrl 原有功能的应用";
+"Choose an App to Keep Ctrl Unmapped In" = "选择保留 Ctrl 原有功能的应用";
 "Choose an output device in Media before applying changes." = "应用更改前，请先在「媒体」中选择输出设备。";
 "Choose the USB trigger device" = "选择用于加载驱动的 USB 设备";
-"Clear list" = "清空列表";
+"Clear List" = "清空列表";
 "Client identity" = "客户端身份";
 "Client support for live resolution changes is unknown until it sends a request." = "客户端发出请求后才能确认是否支持动态调整分辨率。";
 "Client-requested pixels" = "客户端请求的像素尺寸";
@@ -115,7 +115,7 @@
 "Driver not installed" = "尚未安装驱动程序";
 "Dutch" = "荷兰语";
 "Edit" = "编辑";
-"Edit config.env directly…" = "直接编辑 config.env…";
+"Edit config.env Directly…" = "直接编辑 config.env…";
 "Enable a headless virtual display, detach the physical screen and turn on H.264 and the app switcher. Review Display and Media, then click Apply." = "预设会启用虚拟屏、断开本机屏幕，并开启 H.264 和应用切换浮层。请先检查“显示”和“媒体”，再点“应用”。";
 "Enable both permissions in System Settings. The server will restart automatically." = "请在系统设置中开启两项权限。全部开启后，服务会自动重启。";
 "Enable macrdp Camera…" = "启用 macrdp Camera…";
@@ -150,14 +150,14 @@
 "Install failed" = "安装失败";
 "Install macrdp Microphone…" = "安装 macrdp Microphone…";
 "Install macrdp.app first, then run this again." = "请先安装 macrdp.app，然后重试。";
-"Install smart-card handler…" = "安装智能卡驱动…";
+"Install Smart-Card Handler…" = "安装智能卡驱动…";
 "Installer not found" = "找不到安装程序";
 "Installing the microphone driver requires administrator access and briefly interrupts sound. Other accounts on this Mac can listen to the live stream." = "安装麦克风驱动需要管理员权限，声音会短暂中断。这台 Mac 上的其他账户也可以收听实时音频。";
 "Invalid setting" = "设置无效";
 "It no longer appears as an input device." = "输入设备列表中将不再显示它。";
 "Italian" = "意大利语";
 "Keep Ctrl unmapped in these apps (e.g. editors with an embedded terminal, so Ctrl+C stays SIGINT). Standalone terminals are auto-excluded." = "在以下应用中保留 Ctrl 原有功能。例如，在带内置终端的编辑器中，Ctrl+C 仍发送 SIGINT。独立终端应用会自动排除。";
-"Keep default trigger" = "保留默认设置";
+"Keep Default Trigger" = "保留默认设置";
 "Keep local screen on" = "保持本机屏幕开启";
 "Keep macrdp.app and the controller in the same folder." = "请将 macrdp.app 和控制器放在同一文件夹。";
 "Keeps this Mac display size when clients connect or resize. The client may fit the image to its window." = "客户端连接或调整窗口时，这台 Mac 的显示尺寸保持不变。客户端可以缩放画面以适应窗口。";
@@ -183,7 +183,7 @@
 "Mac workspace (points)" = "Mac 工作区（点）";
 "Make the remote display the main one while connected" = "连接期间将远程屏幕设为主屏";
 "Maximum wait for a sleeping display to wake after a client authenticates. Auto-unlock continues as soon as the display is ready." = "客户端通过认证后，等待显示器唤醒的最长时间。显示器就绪后会立即继续自动解锁。";
-"Measures bandwidth and latency so clients can estimate connection quality." = "测量带宽和延迟，帮助客户端评估连接质量。";
+"Measures round-trip time with small probes and bandwidth from large pictures, and reports them to clients that show connection quality, such as mstsc and Windows App. Without it they can warn “Your network might be slow” on a fast network." = "用少量数据测量往返延迟，用较大的画面更新测量带宽，并将结果发送给 mstsc、Windows App 等客户端。关闭后，客户端可能在网络流畅时仍提示网速慢。";
 "Media" = "媒体";
 "Memory" = "内存";
 "Microphone" = "麦克风";
@@ -250,7 +250,7 @@
 "Recheck" = "重新检查";
 "Redo" = "重做";
 "Refresh name" = "刷新名称";
-"Refresh status" = "刷新状态";
+"Refresh Status" = "刷新状态";
 "Reload" = "重新载入";
 "Reload the current device name and discard edits to this field" = "重新读取设备名称并放弃对此字段的修改";
 "Remote display — reported by server" = "远程显示（服务器报告）";
@@ -299,8 +299,8 @@
 "Server startup" = "服务器启动状态";
 "Server stopped" = "服务已停止";
 "Set Account Password…" = "设置账户密码…";
-"Set Up Remote Desktop preset" = "载入远程桌面预设";
-"Set up macrdp" = "开始使用 macrdp";
+"Set Up Remote Desktop Preset" = "载入远程桌面预设";
+"Set Up macrdp" = "开始使用 macrdp";
 "Set up remote desktop" = "设置远程桌面";
 "Settings saved (server stopped)." = "设置已保存（服务器已停止）。";
 "Setup Guide…" = "开始使用…";
@@ -374,7 +374,7 @@
 "Update Password" = "更新密码";
 "Update macrdp Microphone to use this." = "请先更新 macrdp Microphone。";
 "Update macrdp Microphone…" = "更新 macrdp Microphone…";
-"Update smart-card handler…" = "更新智能卡驱动…";
+"Update Smart-Card Handler…" = "更新智能卡驱动…";
 "Update the Mac login password in your Keychain." = "请更新钥匙串中的 Mac 登录密码。";
 "Update the server to a build supporting modifier layouts to change this setting." = "请将服务器更新至支持修饰键布局的版本。";
 "Update the server to configure the display wake timeout." = "请更新服务器以设置显示器唤醒超时。";
@@ -406,7 +406,7 @@
 "macOS needs your approval for the camera extension. In System Settings → Privacy & Security, find the system software message for your developer and click Allow. Reconnect the client with webcam redirection enabled." = "macOS 需要你批准摄像头扩展。请前往“系统设置 → 隐私与安全性”，找到对应开发者的系统软件提示，点“允许”。在客户端开启摄像头重定向后重新连接。";
 "macrdp Camera enabled" = "已启用 macrdp Camera";
 "macrdp Settings" = "macrdp 设置";
-"macrdp now uses a more private connection to the smart-card driver. Update the driver to keep using redirected cards. macOS will ask for administrator approval once." = "macrdp 现已改用更注重隐私的方式连接智能卡驱动。请更新驱动以继续使用重定向的智能卡。macOS 会请求一次管理员授权。";
+"This version of macrdp comes with an updated smart-card driver. Update the driver to keep using redirected cards. macOS will ask for administrator approval once." = "此版本的 macrdp 附带了更新的智能卡驱动。请更新驱动以继续使用重定向的智能卡。macOS 会请求一次管理员授权。";
 "macrdp server app" = "macrdp 服务端应用";
 "macrdp uses your Mac account to verify RDP sign-ins. To start in the background, it stores your password in your login Keychain on this Mac only." = "macrdp 使用你的 Mac 账户验证 RDP 登录。为了在后台启动，它会将密码保存在登录钥匙串中。密码只保存在这台 Mac 上。";
 "macrdp will listen on all interfaces (0.0.0.0), so other devices on your network can connect. Access still requires TLS and your macOS account password — enable only on a network you trust." = "macrdp 将在所有网络接口（0.0.0.0）上监听，同一网络中的其他设备都可尝试连接。连接仍需 TLS 和你的 macOS 账户密码。请仅在可信网络上开启。";
