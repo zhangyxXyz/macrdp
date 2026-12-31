@@ -313,6 +313,7 @@ pub struct DisplayLifecycle {
     sequence: AtomicU64,
     layout_generation: AtomicU64,
     active: AtomicBool,
+    unlock_pending: AtomicBool,
     pending: PendingResize,
     suppress: Arc<AtomicBool>,
 }
@@ -323,6 +324,7 @@ impl DisplayLifecycle {
             sequence: AtomicU64::new(0),
             layout_generation: AtomicU64::new(0),
             active: AtomicBool::new(false),
+            unlock_pending: AtomicBool::new(false),
             pending: PendingResize::new(),
             suppress: Arc::new(AtomicBool::new(false)),
         }
@@ -340,6 +342,7 @@ impl DisplayLifecycle {
         self.layout_generation.store(0, Ordering::SeqCst);
         self.pending.clear();
         self.suppress.store(false, Ordering::SeqCst);
+        self.unlock_pending.store(true, Ordering::SeqCst);
         self.active.store(true, Ordering::SeqCst);
         if let Some(stats) = crate::stats::global() {
             stats.connected.store(true, Ordering::Relaxed);
@@ -351,8 +354,14 @@ impl DisplayLifecycle {
             });
         }
     }
+    /// Resizing or recovering a blank picture can recreate capture while the
+    /// user has deliberately locked the Mac. Only a fresh connection may unlock.
+    fn take_initial_unlock(&self) -> bool {
+        self.unlock_pending.swap(false, Ordering::SeqCst)
+    }
     pub fn end(&self) {
         self.active.store(false, Ordering::SeqCst);
+        self.unlock_pending.store(false, Ordering::SeqCst);
         self.pending.clear();
         self.suppress.store(false, Ordering::SeqCst);
         if let Some(stats) = crate::stats::global() {
@@ -1339,6 +1348,7 @@ impl RdpServerDisplay for CaptureDisplay {
         // display for loginwindow before password input, but still starts no
         // screen capture/input-size commit until preparation succeeds.
         let result = async {
+            let preparation = self.preparation.as_ref().filter(|_| self.lifecycle.take_initial_unlock());
             // Before waking or acquiring the virtual display, reject missing
             // Screen Recording access and gate any one-shot recovery trial.
             #[cfg(target_os = "macos")]
@@ -1347,7 +1357,7 @@ impl RdpServerDisplay for CaptureDisplay {
             // An Esc-sleep reconnect must wake the display before waiting on
             // topology, virtual display acquisition, or the unlock surface.
             let wake = crate::session_lock::wake_for_capture(self.display_wake_timeout, self.virtual_display.is_some()).await;
-            let bootstrap = if self.preparation.is_some() || self.virtual_display.is_some() {
+            let bootstrap = if preparation.is_some() || self.virtual_display.is_some() {
                 wake?
             } else {
                 // Mirroring may work even if IOKit did not confirm a wake.
@@ -1370,7 +1380,7 @@ impl RdpServerDisplay for CaptureDisplay {
             };
             // The blocking password worker owns an early lease until it ends,
             // even if this connection stops awaiting its result.
-            let (unlocked, lease) = if let Some(preparation) = &self.preparation {
+            let (unlocked, lease) = if let Some(preparation) = preparation {
                 if early_lease.is_some() {
                     preparation.run_with_guard(early_lease).await?
                 } else {
@@ -4711,6 +4721,27 @@ mod tests {
         assert!(!lifecycle.is_current(old));
         assert_eq!(lifecycle.token(), (old.0 + 1, 0));
         assert!(lifecycle.is_current(lifecycle.token()));
+    }
+
+    #[test]
+    fn reactivation_and_resize_cannot_repeat_connect_time_unlock() {
+        let lifecycle = DisplayLifecycle::new();
+        assert!(!lifecycle.take_initial_unlock());
+        lifecycle.begin(None);
+        assert!(lifecycle.take_initial_unlock());
+        // A blank recovery can reactivate without any layout change.
+        assert!(!lifecycle.take_initial_unlock());
+        lifecycle.request();
+        lifecycle.advance_layout();
+        assert!(!lifecycle.take_initial_unlock());
+        lifecycle.end();
+        lifecycle.begin(Some(200));
+        assert!(lifecycle.take_initial_unlock());
+        lifecycle.end();
+        // A cancelled connection must also discard an unused opportunity.
+        lifecycle.begin(None);
+        lifecycle.end();
+        assert!(!lifecycle.take_initial_unlock());
     }
 
     #[test]

@@ -3,6 +3,8 @@
 **Fork v1.1.0-dev.** H.264 and connection quality reporting are enabled by default.
 QoE blank recovery defaults on for eligible clients. Set `BLANK_RECOVERY=0`
 to turn it off if a working session unexpectedly reactivates or disconnects.
+Resizing and blank recovery within a connection leave a manually locked Mac locked.
+Automatic unlock can run only on the first capture of a fresh connection.
 Use `ENABLE_H264=0` or `NETWORK_AUTODETECT=0` to disable them individually.
 For multiple monitors, use `VIRTUAL_DISPLAY=1`, `MULTI_MONITOR=1`, client-controlled
 resolution and `PRIMARY_MODE=none`. The client must request multiple monitors.
