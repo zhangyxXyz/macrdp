@@ -1,6 +1,12 @@
 # Signing this fork’s Apple Silicon releases
 
-The [release workflow](../.github/workflows/release.yml) packages two apps
+For `v1.1.0-dev`, both apps are built locally from the tagged commit,
+signed with Developer ID, notarized together and stapled before packaging.
+The release ZIP records the revision in `SOURCE_COMMIT` and the local build
+in `BUILD_INFO.json`. Check the downloaded ZIP against `SHA256SUMS` and verify
+both apps using the Gatekeeper commands below.
+
+For `v0.*.*-dev` tags, the [release workflow](../.github/workflows/release.yml) packages two apps
 from the same source commit. The `build` job creates the ad-hoc signing inputs.
 Only the `sign` job has access to the environment secrets, and only `publish` can
 write the release. The workflow keeps the intermediate Actions artifacts for
