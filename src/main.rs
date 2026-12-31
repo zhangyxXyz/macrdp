@@ -4514,6 +4514,8 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
     // --multi-monitor: written by `MonitorLayoutHook` when a client connects.
     let session_layout: multi_monitor::SessionLayout = Arc::default();
     let active_monitors: multi_monitor::ActiveMonitors = Arc::default();
+    // Written by `MacClientHook` per connection, read by blank recovery.
+    let mac_client = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(target_os = "macos")]
     let gfx = args.enable_h264.then(|| {
         h264::Gfx::new(
@@ -4531,6 +4533,7 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
             link_rtt_ms.clone(),
         )
         .with_session_layout(session_layout.clone())
+        .with_mac_client(mac_client.clone())
         .with_lossless_text(lossless_text)
     });
 
@@ -4778,6 +4781,7 @@ async fn async_main(mut args: Args, document: Option<config::Document>) -> Resul
     hooks.push(Box::new(conn_hooks::KeyboardLayoutHook(
         keyboard_layout_klid,
     )));
+    hooks.push(Box::new(conn_hooks::MacClientHook(mac_client)));
     hooks.push(Box::new(conn_hooks::InputResetHook(
         input::modifier_reset_handle(),
     )));
