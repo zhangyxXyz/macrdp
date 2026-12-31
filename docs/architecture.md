@@ -30,7 +30,9 @@ src/session_lock.rs  Display sleep observation, bounded wake before virtual
                   readiness, and immediate locking with state confirmation.
 src/display_power.rs  Detach idle-display assertions for the served RDP
                   connection and for display restoration.
-src/capture.rs    ScreenCaptureKit → BgrA32 BitmapUpdate, dirty-rect driven
+src/capture.rs    ScreenCaptureKit → EGFX or legacy BitmapUpdate.
+  capture/bitmap.rs  Compare output pixels before strip splitting for scaled
+                  captures, missing samples and fragmented damage.
 src/cursor.rs     NSCursor → RGBAPointer, hashed for change detection
 src/input.rs      RDP scancodes/mouse PDUs → CGEvent synthesis (US ANSI by
                   default; non-US via src/keyboard_layout.rs),

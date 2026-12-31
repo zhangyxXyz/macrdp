@@ -2050,6 +2050,8 @@ impl CaptureDisplay {
     }
 }
 
+mod bitmap;
+
 /// Max pixels per emitted legacy `BitmapUpdate`. The bitmap encoder packs a
 /// whole rect into one update PDU (one RLE rectangle per ~`65535/(w*4)`
 /// rows); mstsc renders a single ~1280×720 (≈0.9 MP) update but DROPS a
@@ -2067,11 +2069,11 @@ const MAX_BITMAP_UPDATE_PIXELS: u32 = 1280 * 720;
 /// display's `native` (points) and `backing` (HiDPI pixels) sizes. Pure (no
 /// platform deps) so it's unit-tested on every target; complements the input
 /// side ([`crate::input`]'s `map_client_to_display`, which consumes the
-/// resulting letterbox flag). Returns `(force_full_frame, letterbox)`:
+/// resulting letterbox flag). Returns `(scaled, letterbox)`:
 ///
-/// - `force_full_frame`: SCK is scaling — the configured size matches neither
+/// - `scaled`: SCK is scaling — the configured size matches neither
 ///   native points NOR backing pixels — so its dirty-rects arrive in source
-///   coords and misalign; we must send whole frames. A 1:1 native OR backing
+///   coords and misalign; compare output pixels. A 1:1 native OR backing
 ///   capture (the `--hidpi` path) keeps dirty-rects valid, so it's `false`.
 /// - `letterbox`: preserve the Mac's aspect ratio with black bars instead of
 ///   stretching to fill — only when scaling on the auto-size path and `--stretch`
@@ -2083,9 +2085,9 @@ fn capture_scaling_mode(
     auto_size: bool,
     stretch: bool,
 ) -> (bool, bool) {
-    let force_full_frame = !(native == configured || backing == configured);
-    let letterbox = force_full_frame && auto_size && !stretch;
-    (force_full_frame, letterbox)
+    let scaled = !(native == configured || backing == configured);
+    let letterbox = scaled && auto_size && !stretch;
+    (scaled, letterbox)
 }
 
 /// Whether SCK needs a 1/fps minimum frame interval. On a display refreshing
@@ -2147,17 +2149,17 @@ pub(crate) mod macos {
     /// trips easily; backpressure flaps under heavy local CPU/IO last
     /// tens of ms and are filtered out. 1 second is comfortably between.
     pub(crate) const SUPPRESS_DEBOUNCE: Duration = Duration::from_secs(1);
-    /// How long after a capture starts a pre-EGFX frame is kept for
-    /// re-sending over H.264. The pipeline is normally ready ~100-250 ms
-    /// after the first frame; this only bounds the copy for a client that
-    /// never opens the graphics channel.
-    const EGFX_PENDING_FRAME_WINDOW: Duration = Duration::from_secs(5);
 
     /// Samples kept for a consumer that falls behind; the oldest is dropped.
     const SAMPLE_BUFFER: usize = 4;
 
     struct SampleQueue<S = CMSampleBuffer> {
         samples: std::collections::VecDeque<S>,
+        /// On the bitmap path keep the newest paint while the writer drains.
+        latest_only: bool,
+        // A missing image affects the next drawable sample, never a queued
+        // picture preceding it. Empty buffers cannot satisfy a capture trial.
+        missing_image: bool,
         /// What changed in samples dropped because the consumer fell behind.
         lost: LostDamage,
         stopped: Option<CaptureStop>,
@@ -2167,6 +2169,8 @@ pub(crate) mod macos {
         fn default() -> Self {
             Self {
                 samples: std::collections::VecDeque::new(),
+                latest_only: false,
+                missing_image: false,
                 lost: LostDamage::Nothing,
                 stopped: None,
             }
@@ -2175,15 +2179,17 @@ pub(crate) mod macos {
 
     /// What `SampleQueue` needs from a sample when it has to drop one.
     trait SampleDamage {
-        /// False for an idle sample, which changed nothing.
-        fn changed(&self) -> bool;
+        /// A content sample missing its image must not displace a usable one.
+        fn has_image(&self) -> bool {
+            true
+        }
         /// The sample's dirty rects (`None`: unknown).
         fn damage(&self) -> Option<Vec<CGRect>>;
     }
 
     impl SampleDamage for CMSampleBuffer {
-        fn changed(&self) -> bool {
-            self.frame_status().is_none_or(|s| s.has_content())
+        fn has_image(&self) -> bool {
+            self.image_buffer().is_some()
         }
         fn damage(&self) -> Option<Vec<CGRect>> {
             self.dirty_rects()
@@ -2191,18 +2197,50 @@ pub(crate) mod macos {
     }
 
     impl<S: SampleDamage> SampleQueue<S> {
-        /// Queue a sample from SCK, dropping the oldest when the consumer has
-        /// fallen behind and keeping what it changed.
-        fn push(&mut self, sample: S) {
-            if self.samples.len() >= SAMPLE_BUFFER {
+        /// Fold any backlog already present at the first legacy paint.
+        fn set_latest_only(&mut self, on: bool) {
+            self.latest_only = on;
+            if on && self.samples.len() > 1 {
+                self.samples.drain(..self.samples.len() - 1);
+                self.lost = LostDamage::Full;
+            }
+        }
+
+        /// The seed obtained while validating a replacement stream is only
+        /// needed if no newer picture arrived while the switch was in flight.
+        fn requeue_seed(&mut self, first: S) {
+            if self.samples.is_empty() {
+                self.samples.push_front(first);
+            }
+            self.lost = LostDamage::Full;
+        }
+
+        /// Queue only renderable samples. An idle or missing sample must
+        /// never evict the last picture or unblock a pending stream reopen.
+        fn push(&mut self, status: Option<SCFrameStatus>, sample: S) -> bool {
+            if status.is_some_and(|s| !s.has_content()) {
+                return false;
+            }
+            if !sample.has_image() {
+                self.missing_image = true;
+                return false;
+            }
+            if std::mem::take(&mut self.missing_image)
+                || (self.latest_only && !self.samples.is_empty())
+            {
+                // Resume from the latest complete picture after a gap. Earlier
+                // dirty rectangles can no longer describe all changes.
+                self.lost = LostDamage::Full;
+                self.samples.clear();
+            } else if self.samples.len() >= SAMPLE_BUFFER {
                 if let Some(dropped) = self.samples.pop_front() {
-                    // Once the next frame goes out whole, rects add nothing.
-                    if dropped.changed() && !self.lost.is_full() {
+                    if !self.lost.is_full() {
                         self.lost.add(dropped.damage());
                     }
                 }
             }
             self.samples.push_back(sample);
+            true
         }
 
         /// The oldest queued sample, with what changed in samples dropped
@@ -2213,7 +2251,7 @@ pub(crate) mod macos {
         }
     }
 
-    /// Past this many lost rects, the next legacy frame goes out whole.
+    /// Past this many lost rects, compare the entire output for damage.
     const MAX_LOST_RECTS: usize = 64;
 
     /// The changed areas of samples dropped before the consumer saw them.
@@ -2227,7 +2265,7 @@ pub(crate) mod macos {
         #[default]
         Nothing,
         Rects(Vec<CGRect>),
-        /// A dropped sample had no dirty rects: send the whole frame.
+        /// Damage is unknown. Compare the whole frame in output space.
         Full,
     }
 
@@ -2267,7 +2305,7 @@ pub(crate) mod macos {
 
         /// The rects to send for a sample whose own dirty rects are
         /// `current`, adding what was lost before it. `None` means the
-        /// whole frame.
+        /// whole frame must be checked.
         fn merge(self, current: Option<Vec<CGRect>>) -> Option<Vec<CGRect>> {
             match (self, current) {
                 (Self::Full, _) | (_, None) => None,
@@ -2298,14 +2336,10 @@ pub(crate) mod macos {
         fn offer(&self, status: Option<SCFrameStatus>, sample: CMSampleBuffer) {
             // Idle/blank notifications can follow the only drawable frame of
             // a static lock screen. Never evict that frame for an empty sample.
-            if status.is_some_and(|s| !s.has_content()) || sample.image_buffer().is_none() {
-                return;
-            }
             let mut q = self.queue.lock().unwrap();
-            if q.stopped.is_some() {
+            if q.stopped.is_some() || !q.push(status, sample) {
                 return;
             }
-            q.push(sample);
             drop(q);
             self.ready.notify_one();
         }
@@ -2465,31 +2499,90 @@ pub(crate) mod macos {
             }
         }
 
-        /// A stand-in for an SCK sample: its dirty rects, or `None` for an
-        /// idle sample.
-        struct Fake(Option<Option<Vec<CGRect>>>);
+        /// A stand-in for an SCK sample with optional dirty rects.
+        struct Fake(Option<Vec<CGRect>>);
 
         impl SampleDamage for Fake {
-            fn changed(&self) -> bool {
-                self.0.is_some()
-            }
             fn damage(&self) -> Option<Vec<CGRect>> {
-                self.0.clone().flatten()
+                self.0.clone()
             }
         }
 
         fn fake(x: f64) -> Fake {
-            Fake(Some(Some(vec![r(x)])))
+            Fake(Some(vec![r(x)]))
+        }
+
+        #[test]
+        fn bitmap_backlog_keeps_the_latest_paint_even_when_the_screen_goes_idle() {
+            let mut q = SampleQueue::<Fake>::default();
+            q.push(None, fake(1.0));
+            q.push(None, fake(2.0));
+            q.set_latest_only(true);
+            for i in 3..=20 {
+                q.push(None, fake(f64::from(i)));
+            }
+            for _ in 0..10 {
+                q.push(Some(SCFrameStatus::Idle), Fake(None));
+            }
+            let (sample, lost) = q.pop().unwrap();
+            assert_eq!(sample.damage(), Some(vec![r(20.0)]));
+            assert_eq!(lost, LostDamage::Full);
+            assert!(q.pop().is_none());
+            q.push(None, fake(21.0));
+            assert_eq!(q.pop().unwrap().1, LostDamage::Nothing);
+            // An EGFX takeover restores the original FIFO.
+            q.set_latest_only(false);
+            q.push(None, fake(22.0));
+            q.push(None, fake(23.0));
+            assert_eq!(q.pop().unwrap().0.damage(), Some(vec![r(22.0)]));
+        }
+
+        #[test]
+        fn missing_images_keep_the_last_picture_and_force_a_later_comparison() {
+            struct Frame(bool);
+            impl SampleDamage for Frame {
+                fn has_image(&self) -> bool {
+                    self.0
+                }
+                fn damage(&self) -> Option<Vec<CGRect>> {
+                    None
+                }
+            }
+            let mut q = SampleQueue::<Frame>::default();
+            q.set_latest_only(true);
+            q.push(None, Frame(true));
+            for _ in 0..10 {
+                q.push(None, Frame(false));
+            }
+            let (last, lost) = q.pop().unwrap();
+            assert!(last.has_image());
+            assert_eq!(lost, LostDamage::Nothing);
+            assert!(q.pop().is_none());
+
+            q.push(None, Frame(true));
+            let (paint, lost) = q.pop().unwrap();
+            assert!(paint.has_image());
+            assert_eq!(lost, LostDamage::Full);
+        }
+
+        #[test]
+        fn idle_samples_cannot_evict_the_last_picture_during_negotiation() {
+            let mut q = SampleQueue::<Fake>::default();
+            q.push(None, fake(3.0));
+            for _ in 0..20 {
+                q.push(Some(SCFrameStatus::Idle), Fake(None));
+            }
+            assert_eq!(q.pop().unwrap().0.damage(), Some(vec![r(3.0)]));
         }
 
         #[test]
         fn a_sample_dropped_from_a_full_queue_reaches_the_next_frames_update() {
             let mut q = SampleQueue::<Fake>::default();
             for x in 1..=SAMPLE_BUFFER {
-                q.push(fake(x as f64));
+                q.push(None, fake(x as f64));
             }
             // The consumer fell behind: the oldest (x = 1) is dropped.
-            q.push(fake(9.0));
+            q.push(None, fake(9.0));
 
             let (sample, lost) = q.pop().unwrap();
             assert_eq!(sample.damage(), Some(vec![r(2.0)]));
@@ -2502,22 +2595,44 @@ pub(crate) mod macos {
         /// A full queue whose oldest sample is `first`, then one more push.
         fn overflow(first: Fake) -> SampleQueue<Fake> {
             let mut q = SampleQueue::<Fake>::default();
-            q.push(first);
+            q.push(None, first);
             for x in 2..=SAMPLE_BUFFER {
-                q.push(fake(x as f64));
+                q.push(None, fake(x as f64));
             }
-            q.push(fake(9.0));
+            q.push(None, fake(9.0));
             q
         }
 
         #[test]
         fn dropping_an_idle_sample_loses_nothing() {
-            assert_eq!(overflow(Fake(None)).lost, LostDamage::Nothing);
+            let mut q = SampleQueue::<Fake>::default();
+            for n in 0..SAMPLE_BUFFER {
+                q.push(None, fake(n as f64));
+            }
+            assert!(!q.push(Some(SCFrameStatus::Idle), Fake(None)));
+            assert_eq!(q.lost, LostDamage::Nothing);
+        }
+
+        #[test]
+        fn requeued_seed_never_displaces_a_newer_paint() {
+            let mut q = SampleQueue::<Fake>::default();
+            q.requeue_seed(fake(0.0));
+            assert_eq!(q.pop().unwrap().1, LostDamage::Full);
+            for n in 1..=SAMPLE_BUFFER {
+                q.push(None, fake(n as f64));
+            }
+            q.requeue_seed(fake(0.0));
+            assert_eq!(q.samples.len(), SAMPLE_BUFFER);
+            q.set_latest_only(true);
+            let (paint, lost) = q.pop().unwrap();
+            assert_eq!(paint.damage(), Some(vec![r(SAMPLE_BUFFER as f64)]));
+            assert_eq!(lost, LostDamage::Full);
+            assert!(q.pop().is_none());
         }
 
         #[test]
         fn dropping_a_sample_with_unknown_rects_sends_the_next_frame_whole() {
-            let (sample, lost) = overflow(Fake(Some(None))).pop().unwrap();
+            let (sample, lost) = overflow(Fake(None)).pop().unwrap();
             assert_eq!(lost.merge(sample.damage()), None);
         }
 
@@ -2525,9 +2640,6 @@ pub(crate) mod macos {
         fn once_the_next_frame_goes_whole_further_drops_are_not_inspected() {
             struct Unread;
             impl SampleDamage for Unread {
-                fn changed(&self) -> bool {
-                    true
-                }
                 fn damage(&self) -> Option<Vec<CGRect>> {
                     panic!("rects read after the lost damage was already Full")
                 }
@@ -2537,7 +2649,7 @@ pub(crate) mod macos {
                 ..Default::default()
             };
             for _ in 0..=SAMPLE_BUFFER {
-                q.push(Unread);
+                q.push(None, Unread);
             }
             assert_eq!(q.lost, LostDamage::Full);
         }
@@ -2592,6 +2704,153 @@ pub(crate) mod macos {
         }
     }
 
+    /// One baseline per capture. In BGRA mode keep a reference to the last
+    /// surface (the same extra SCK slot used for EGFX's flush frame). In
+    /// NV12 mode swap the two conversion buffers to avoid a frame copy.
+    #[derive(Default)]
+    struct LegacyBitmap {
+        previous: Option<CVPixelBuffer>,
+        converted: Vec<u8>,
+        scratch: Vec<u8>,
+    }
+
+    impl LegacyBitmap {
+        fn reset(&mut self, stream: &DisplayStream) {
+            if self.previous.is_some() {
+                *self = Self::default();
+                stream.samples.queue.lock().unwrap().set_latest_only(false);
+            }
+        }
+
+        /// A late EGFX handoff commits only after the pipeline accepts the
+        /// picture. A failed submission must leave the latest bitmap and its
+        /// unsent strips intact, even when no more frames arrive.
+        fn promote(
+            &mut self,
+            stream: &DisplayStream,
+            pending: &mut std::collections::VecDeque<DisplayUpdate>,
+            submit: impl FnOnce(&CVPixelBuffer) -> Result<bool>,
+        ) -> Result<Option<CVPixelBuffer>> {
+            let Some(pb) = self.previous.as_ref() else {
+                return Ok(None);
+            };
+            if !submit(pb)? {
+                return Ok(None);
+            }
+            let frame = pb.clone();
+            self.reset(stream);
+            pending.retain(|u| !matches!(u, DisplayUpdate::Bitmap(_)));
+            Ok(Some(frame))
+        }
+
+        fn enqueue(
+            &mut self,
+            pb: &CVPixelBuffer,
+            nv12: bool,
+            native: Option<&[crate::refine::TileRect]>,
+            stream: &DisplayStream,
+            pending: &mut std::collections::VecDeque<DisplayUpdate>,
+        ) -> Result<()> {
+            let guard = pb
+                .lock(CVPixelBufferLockFlags::READ_ONLY)
+                .map_err(|e| anyhow!("CVPixelBuffer::lock OSStatus {e}"))?;
+            let w = u16::try_from(guard.width()).context("pixel buffer width > u16")?;
+            let h = u16::try_from(guard.height()).context("pixel buffer height > u16")?;
+            let (src, stride): (&[u8], usize) = if nv12 {
+                nv12_to_bgra(&guard, &mut self.scratch)?;
+                (&self.scratch, usize::from(w) * 4)
+            } else {
+                (guard.as_slice(), guard.bytes_per_row())
+            };
+            let rects = {
+                let prev = self
+                    .previous
+                    .as_ref()
+                    .filter(|p| p.width() == pb.width() && p.height() == pb.height());
+                if nv12 {
+                    bitmap::damage(
+                        prev.map(|_| self.converted.as_slice()),
+                        src,
+                        stride,
+                        w,
+                        h,
+                        None,
+                    )
+                } else {
+                    let locked = prev
+                        .and_then(|p| p.lock(CVPixelBufferLockFlags::READ_ONLY).ok())
+                        .filter(|p| p.bytes_per_row() == stride);
+                    bitmap::damage(
+                        locked.as_ref().map(|p| p.as_slice()),
+                        src,
+                        stride,
+                        w,
+                        h,
+                        native,
+                    )
+                }
+            };
+            // Drain all these strips before taking the next sample. An EGFX
+            // promotion can discard queued strips, and resets this baseline.
+            for r in rects {
+                for (x, y, w, h) in split_strips(r.x, r.y, r.w, r.h) {
+                    if let Some(update) = rect_update(src, stride, x, y, w, h) {
+                        pending.push_back(update);
+                    }
+                }
+            }
+            if nv12 {
+                std::mem::swap(&mut self.converted, &mut self.scratch);
+            }
+            if self.previous.is_none() {
+                stream.samples.queue.lock().unwrap().set_latest_only(true);
+            }
+            self.previous = Some(pb.clone());
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_failed_promotion_keeps_legacy_updates_until_egfx_accepts_the_frame() {
+        let stream = DisplayStream {
+            stream: None,
+            samples: Arc::default(),
+        };
+        let mut bitmap = LegacyBitmap::default();
+        let mut pending = std::collections::VecDeque::from([DisplayUpdate::DefaultPointer]);
+        let picture = CVPixelBuffer::create(16, 16, 0x42475241).unwrap();
+        bitmap
+            .enqueue(&picture, false, None, &stream, &mut pending)
+            .unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(bitmap
+            .promote(&stream, &mut pending, |_| Err(anyhow!("test")))
+            .is_err());
+        assert!(bitmap
+            .promote(&stream, &mut pending, |_| Ok(false))
+            .unwrap()
+            .is_none());
+        assert!(stream.samples.queue.lock().unwrap().latest_only);
+        assert!(matches!(pending.back(), Some(DisplayUpdate::Bitmap(_))));
+        assert!(bitmap
+            .promote(&stream, &mut pending, |_| Ok(true))
+            .unwrap()
+            .is_some());
+        assert!(bitmap.previous.is_none());
+        assert!(!stream.samples.queue.lock().unwrap().latest_only);
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(
+            pending.front(),
+            Some(DisplayUpdate::DefaultPointer)
+        ));
+        // A stream restart or mode change must repaint even identical pixels.
+        bitmap
+            .enqueue(&picture, false, None, &stream, &mut pending)
+            .unwrap();
+        assert!(matches!(pending.back(), Some(DisplayUpdate::Bitmap(_))));
+    }
+
     pub struct ScreenCaptureUpdates {
         pub(super) trial: Option<crate::permissions::Trial>,
         stream: DisplayStream,
@@ -2600,22 +2859,12 @@ pub(crate) mod macos {
         virtual_display: Option<crate::display_session::SharedDisplay>,
         stream_config: SCStreamConfiguration,
         pending: std::collections::VecDeque<DisplayUpdate>,
-        // Force a full-frame seed on the first sample so the client's
-        // bitmap cache starts in a known-good state; SCK's dirty rects
-        // for frame 0 may not cover everything.
-        seeded: bool,
-        // The "first frame delivered" debug line has been logged for this
-        // capture stream. Separate from `seeded`, which on the EGFX path stays
-        // false until the encoder takes a frame, so the line repeated per frame.
+        /// The bitmap baseline is independent of the EGFX flush/refine frame.
+        legacy: LegacyBitmap,
         first_frame_logged: bool,
-        // When the configured desktop size differs from the Mac's native
-        // display, SCK scales the output internally but emits dirty rects
-        // in *source* coordinates — they don't line up with the output
-        // buffer. RemoteFx (mstsc) renders the resulting mis-positioned
-        // tile updates as a black canvas. Force a full-frame BitmapUpdate
-        // every tick in that case; the upstream encoder's framebuffer diff
-        // then keeps the actual bandwidth reasonable.
-        force_full_frame: bool,
+        /// SCK scales into the session size, so damage hints are in source
+        /// coordinates. Compare the output pixels instead.
+        scaled: bool,
         cursor: CursorState,
         /// Last time the cursor shape was polled (`None` = never → poll
         /// immediately so the client gets its initial pointer). Each poll is a
@@ -2626,7 +2875,7 @@ pub(crate) mod macos {
         /// watch) still animate — just at ~15 fps (the identity-gate variant
         /// froze them entirely; see the cursor-animation feedback note).
         last_cursor_poll: Option<Instant>,
-        /// EGFX/H.264 frame sink; `None` with `--no-h264`.
+        /// EGFX frame sink; `None` with `--no-h264`.
         gfx: Option<crate::h264::Gfx>,
         /// On-demand-keyframe tuning (`--keyframe-on-change`). When disabled, no
         /// dirty-area work is done for keyframe decisions.
@@ -2667,14 +2916,10 @@ pub(crate) mod macos {
         /// Color limit for the lossless text refinement (see
         /// `crate::refine::color_share`): looser when SCK scales the picture.
         refine_color_share: usize,
-        /// A frame captured while the EGFX pipeline was still being negotiated
-        /// is waiting in `last_frame` to be re-sent over H.264 once it comes up
-        /// (see `promote_frame_to_egfx`).
+        /// EGFX may still take over the current legacy picture. Its reference
+        /// already lives in `legacy.previous`, even on a static screen.
         egfx_pending_frame: bool,
-        /// When this capture started; bounds how long a frame is held for
-        /// `egfx_pending_frame` (a client that never opens the graphics
-        /// channel would otherwise have every legacy frame retained), and the
-        /// legacy hold of `Gfx::hold_legacy` is measured from it.
+        /// Start of the legacy hold while EGFX negotiates.
         started_at: Instant,
         /// Capturing NV12 for the encoder (`--capture-nv12`). Frames that still
         /// ship as legacy bitmaps (before EGFX is ready, or a client without
@@ -2683,9 +2928,6 @@ pub(crate) mod macos {
         /// Do not repeatedly start replacement streams if SCK is unavailable
         /// or the connection cancels the update future before the first frame.
         last_bgra_attempt: Option<Instant>,
-        /// BGRA converted from an NV12 frame for the legacy bitmap path.
-        /// Reused across frames; stays empty unless that path runs.
-        nv12_bgra: Vec<u8>,
         /// Shared "client minimized" flag — see [`super::CaptureDisplay::display_suppressed`].
         /// `None` disables the gate.
         display_suppressed: Option<SuppressedFlag>,
@@ -2706,7 +2948,7 @@ pub(crate) mod macos {
         /// (cargo build) and the audio mute thrashes — both audible as
         /// stutter even though no real minimize happened.
         suppressed_since: Option<Instant>,
-        /// True once the EGFX/H.264 encoder has accepted at least one
+        /// True once the EGFX encoder has accepted at least one
         /// frame for this session (i.e., `gfx.submit_bgra` returned
         /// `Ok(true)`). The suppress gate is a no-op until this is set —
         /// mstsc's normal connect handshake includes a
@@ -2726,7 +2968,7 @@ pub(crate) mod macos {
         /// ends without EGFX.
         held_frame: bool,
         /// Changes from samples whose areas weren't sent yet (dropped by the
-        /// sample buffer or skipped here); added to the next legacy frame.
+        /// sample buffer or skipped here), checked on the next legacy frame.
         lost_damage: LostDamage,
         /// When capturing a virtual display, the RDP session drives the cursor
         /// into that display's slot of the global coordinate space (to the
@@ -2808,7 +3050,7 @@ pub(crate) mod macos {
     }
 
     impl ScreenCaptureUpdates {
-        /// Once H.264 is up, re-send the frame captured before it was, and
+        /// Once EGFX is up, re-send the frame captured before it was, and
         /// drop the legacy bitmap strips still queued for that frame.
         ///
         /// The first frame of a connection is usually captured ~100 ms before
@@ -2818,41 +3060,45 @@ pub(crate) mod macos {
         /// desktop painted strip by strip. The client draws the H.264 surface
         /// over the whole desktop anyway, so the unsent strips are dropped.
         fn promote_frame_to_egfx(&mut self) {
-            if !self.egfx_pending_frame {
+            if !self.egfx_pending_frame || self.legacy.previous.is_none() {
                 return;
             }
             let Some(gfx) = self.gfx.as_ref() else {
                 self.egfx_pending_frame = false;
                 return;
             };
+            // Check pending first. A client becoming ready between the
+            // two checks must still take over on a static desktop.
+            if gfx.pipeline_pending() {
+                return;
+            }
             if !gfx.pipeline_ready() {
-                if !gfx.pipeline_pending() {
-                    self.egfx_pending_frame = false; // declined, or the client left
-                }
+                self.egfx_pending_frame = false; // declined, or the client left
                 return;
             }
             let queued = self.pending.len();
-            self.pending
-                .retain(|update| !matches!(update, DisplayUpdate::Bitmap(_)));
-            let Some(pb) = self.last_frame.as_ref() else {
-                self.egfx_pending_frame = false;
-                return;
-            };
-            match submit_to_gfx(gfx, pb, self.nv12, true, false) {
-                Ok(true) => {
+            match self.legacy.promote(&self.stream, &mut self.pending, |pb| {
+                submit_to_gfx(gfx, pb, self.nv12, true, false)
+            }) {
+                Ok(Some(frame)) => {
                     self.egfx_pending_frame = false;
-                    self.seeded = true;
                     self.first_egfx_frame_sent = true;
                     self.flush_remaining = self.flush_frames;
+                    self.last_frame = Some(frame);
+                    self.lost_damage = LostDamage::Nothing;
                     tracing::info!(
                         dropped_bitmap_updates = queued - self.pending.len(),
                         "EGFX ready — re-sent the pre-EGFX frame over H.264"
                     );
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(e) => {
+                    // Keep sending the strips. On a static screen retry once
+                    // via the normal held-frame timeout after they drain.
                     self.egfx_pending_frame = false;
-                    tracing::warn!(error = ?e, "EGFX submit_bgra failed");
+                    self.held_frame = true;
+                    self.last_frame = self.legacy.previous.clone();
+                    tracing::warn!(error = ?e, "EGFX promotion failed, keeping legacy updates");
                 }
             }
         }
@@ -2906,50 +3152,26 @@ pub(crate) mod macos {
             match submit_to_gfx(gfx, pb, self.nv12, true, false) {
                 Ok(true) => {
                     self.held_frame = false;
-                    self.seeded = true;
+                    self.legacy.reset(&self.stream);
                     self.first_egfx_frame_sent = true;
                     self.flush_remaining = self.flush_frames;
+                    self.lost_damage = LostDamage::Nothing;
                     tracing::debug!("EGFX ready — submitted the frame held during the negotiation");
                 }
-                Ok(false) if gfx.hold_legacy(self.started_at) => {}
+                Ok(false) if gfx.hold_legacy(self.started_at) || gfx.pipeline_ready() => {}
                 Ok(false) => {
                     // Hold over without EGFX: send the held frame as a full
                     // legacy picture (converted back to BGRA in NV12 mode).
                     self.held_frame = false;
-                    let guard = match pb.lock(CVPixelBufferLockFlags::READ_ONLY) {
-                        Ok(g) => g,
-                        Err(e) => {
-                            tracing::warn!(error = ?e, "held frame: CVPixelBuffer::lock failed");
-                            return;
-                        }
-                    };
-                    let (Ok(w), Ok(h)) =
-                        (u16::try_from(guard.width()), u16::try_from(guard.height()))
-                    else {
-                        return;
-                    };
-                    let (src, stride): (&[u8], usize) = if self.nv12 {
-                        if let Err(e) = nv12_to_bgra(&guard, &mut self.nv12_bgra) {
-                            tracing::warn!(error = ?e, "held frame: NV12 to BGRA failed");
-                            return;
-                        }
-                        (&self.nv12_bgra, usize::from(w) * 4)
-                    } else {
-                        (guard.as_slice(), guard.bytes_per_row())
-                    };
-                    for (sx, sy, sw, sh) in split_strips(0, 0, w, h) {
-                        if let Some(update) = rect_update(src, stride, sx, sy, sw, sh) {
-                            self.pending.push_back(update);
-                        }
-                    }
-                    self.seeded = true;
-                    // EGFX may still come up after the hold: keep the frame
-                    // (already in `last_frame`) for `promote_frame_to_egfx`.
-                    if gfx.pipeline_pending()
-                        && self.started_at.elapsed() < EGFX_PENDING_FRAME_WINDOW
+                    if let Err(e) =
+                        self.legacy
+                            .enqueue(pb, self.nv12, None, &self.stream, &mut self.pending)
                     {
-                        self.egfx_pending_frame = true;
+                        tracing::warn!(error = ?e, "held frame: bitmap conversion failed");
+                        return;
                     }
+                    self.egfx_pending_frame = !gfx.egfx_declined();
+                    self.last_frame = None; // retained by the bitmap baseline
                     tracing::debug!("legacy hold over — sent the held frame as legacy");
                 }
                 Err(e) => {
@@ -3017,7 +3239,7 @@ pub(crate) mod macos {
             // (the `--hidpi` path) is a 1:1 native capture — SCK delivers the
             // panel's own pixels and its dirty-rects line up with our
             // framebuffer. Only a size matching neither (explicit
-            // --width/--height that asks SCK to scale) forces full frames,
+            // --width/--height that asks SCK to scale) forces output comparisons,
             // because then dirty-rects arrive in source coords and misalign.
             let mode = core_graphics::display::CGDisplay::new(display.display_id()).display_mode();
             let (backing_w, backing_h) =
@@ -3035,10 +3257,10 @@ pub(crate) mod macos {
                         })
                         .unwrap_or((native_w, native_h))
                 };
-            // See `capture_scaling_mode`: full frames when SCK scales (configured
+            // See `capture_scaling_mode`: compare pixels when SCK scales (configured
             // size matches neither native points nor backing pixels), and
             // letterbox vs stretch on the auto-size path.
-            let (force_full_frame, letterbox) = capture_scaling_mode(
+            let (scaled, letterbox) = capture_scaling_mode(
                 (native_w, native_h),
                 (backing_w, backing_h),
                 (width, height),
@@ -3052,8 +3274,8 @@ pub(crate) mod macos {
                     (backing_w, backing_h),
                     letterbox,
                 ));
-            if force_full_frame {
-                tracing::warn!(
+            if scaled {
+                tracing::info!(
                     requested_w = width,
                     requested_h = height,
                     native_w,
@@ -3061,9 +3283,7 @@ pub(crate) mod macos {
                     backing_w,
                     backing_h,
                     aspect_mode = if letterbox { "letterbox" } else { "stretch" },
-                    "configured size != native points or backing; SCK dirty rects are in \
-                     source coords and would misalign — sending full frames every tick \
-                     (higher bandwidth)"
+                    "SCK scales the capture; comparing output pixels for legacy bitmap damage"
                 );
             }
 
@@ -3180,9 +3400,9 @@ pub(crate) mod macos {
                 virtual_display,
                 stream_config: config,
                 pending: std::collections::VecDeque::new(),
-                seeded: false,
+                legacy: LegacyBitmap::default(),
                 first_frame_logged: false,
-                force_full_frame,
+                scaled,
                 cursor,
                 last_cursor_poll: None,
                 gfx,
@@ -3198,7 +3418,6 @@ pub(crate) mod macos {
                 started_at: Instant::now(),
                 nv12,
                 last_bgra_attempt: None,
-                nv12_bgra: Vec::new(),
                 display_suppressed,
                 was_suppressed: false,
                 suppressed_since: None,
@@ -3246,7 +3465,6 @@ pub(crate) mod macos {
                 Ok(Ok(Some((id, stream, first)))) => {
                     self.stream_config = config;
                     self.nv12 = false;
-                    self.nv12_bgra = Vec::new();
                     self.replace_stream(id, stream);
                     self.requeue_seed(first);
                     tracing::info!(
@@ -3263,9 +3481,12 @@ pub(crate) mod macos {
         }
 
         fn requeue_seed(&self, first: CMSampleBuffer) {
-            let mut queue = self.stream.samples.queue.lock().unwrap();
-            queue.samples.truncate(SAMPLE_BUFFER - 1);
-            queue.samples.push_front(first);
+            self.stream
+                .samples
+                .queue
+                .lock()
+                .unwrap()
+                .requeue_seed(first);
         }
 
         fn replace_stream(&mut self, id: u32, stream: DisplayStream) {
@@ -3279,7 +3500,12 @@ pub(crate) mod macos {
             }
             self.stream = stream;
             self.first_frame_logged = false;
-            self.seeded = false;
+            // The new stream owns a new sample queue. Its first image must
+            // paint the whole desktop, even when the dimensions are unchanged.
+            self.legacy.reset(&self.stream);
+            self.pending
+                .retain(|u| !matches!(u, DisplayUpdate::Bitmap(_)));
+            self.lost_damage = LostDamage::Nothing;
             self.last_frame = None;
             self.held_frame = false;
             self.egfx_pending_frame = false;
@@ -3483,7 +3709,7 @@ pub(crate) mod macos {
         });
     }
 
-    /// Hand one captured frame to the H.264 pipeline: the buffer itself in NV12
+    /// Hand one captured frame to the EGFX pipeline: the buffer itself in NV12
     /// mode, its locked BGRA bytes otherwise. A flush re-submits the last
     /// frame, so no tile changed (lossless text refinement, see
     /// `crate::refine`). Same return contract as
@@ -3933,7 +4159,7 @@ pub(crate) mod macos {
                 self.lost_damage.absorb(lost);
 
                 let Some(pixel_buffer) = sample.image_buffer() else {
-                    // Its changes would be lost: send the next frame whole.
+                    // Its changes would be lost: compare the full next frame.
                     self.lost_damage.add(None);
                     continue;
                 };
@@ -3962,7 +4188,7 @@ pub(crate) mod macos {
                         pb_width,
                         pb_height,
                         pixel_format = format_args!("{:#010x}", pixel_buffer.pixel_format()),
-                        force_full_frame = self.force_full_frame,
+                        scaled = self.scaled,
                         "capture: first frame delivered"
                     );
                     if self.nv12 {
@@ -3970,7 +4196,7 @@ pub(crate) mod macos {
                     }
                 }
 
-                // EGFX/H.264 path: submit the full frame to the encoder. Once
+                // EGFX path: submit the full frame to the encoder. Once
                 // EGFX has negotiated (`Ok(true)`), it owns the display — skip
                 // the legacy BitmapUpdate emission entirely (cursor still flows
                 // via the poll at the top of the loop). Before negotiation, or
@@ -4087,7 +4313,8 @@ pub(crate) mod macos {
                     match submitted {
                         Ok(true) => {
                             self.held_frame = false;
-                            self.seeded = true;
+                            self.egfx_pending_frame = false;
+                            self.legacy.reset(&self.stream);
                             // A whole frame went out: nothing lost is pending.
                             self.lost_damage = LostDamage::Nothing;
                             // First-EGFX-frame milestone: arms the suppress
@@ -4111,22 +4338,14 @@ pub(crate) mod macos {
                         // frozen on a legacy picture sent just before EGFX starts;
                         // see `hold_legacy_for_egfx`). Keep it: on a static screen
                         // no other frame may come (see `held_frame`).
-                        Ok(false) if gfx.hold_legacy(self.started_at) => {
+                        Ok(false) if gfx.hold_legacy(self.started_at) || gfx.pipeline_ready() => {
+                            self.legacy.reset(&self.stream);
                             self.last_frame = Some(pixel_buffer.clone());
                             self.held_frame = true;
                             continue;
                         }
                         Ok(false) => {
-                            // Not ready yet: this frame goes out as legacy
-                            // bitmaps, but retain it to re-send over H.264
-                            // once the pipeline comes up (a retain, not a
-                            // copy — see `last_frame`).
-                            if gfx.pipeline_pending()
-                                && self.started_at.elapsed() < EGFX_PENDING_FRAME_WINDOW
-                            {
-                                self.last_frame = Some(pixel_buffer.clone());
-                                self.egfx_pending_frame = true;
-                            }
+                            self.egfx_pending_frame = !gfx.egfx_declined();
                         }
                         Err(e) => tracing::warn!(error = ?e, "EGFX submit_bgra failed"),
                     }
@@ -4134,67 +4353,36 @@ pub(crate) mod macos {
 
                 // This frame goes out as legacy, so a held one is obsolete.
                 self.held_frame = false;
+                self.last_frame = None;
+                self.flush_remaining = 0;
 
-                // Legacy bitmap path: needs the pixels as BGRA on the CPU.
-                let guard = pixel_buffer
-                    .lock(CVPixelBufferLockFlags::READ_ONLY)
-                    .map_err(|e| anyhow!("CVPixelBuffer::lock OSStatus {e}"))?;
-                let (src, stride_bytes): (&[u8], usize) = if self.nv12 {
-                    nv12_to_bgra(&guard, &mut self.nv12_bgra)?;
-                    (&self.nv12_bgra, usize::from(pb_width) * 4)
-                } else {
-                    (guard.as_slice(), guard.bytes_per_row())
-                };
-
-                // Decide the rect set to emit. On the first frame we always
-                // send the full frame so the client's bitmap cache is seeded.
-                // After that, SCK's dirty_rects tells us what changed; if the
-                // attachment is missing (older macOS, no key), fall back to
-                // the full frame.
+                // Restrict comparison to native SCK damage, including dropped samples.
+                // One invalid hint invalidates the entire list.
                 let lost = std::mem::take(&mut self.lost_damage);
-                let dirty = if !self.seeded || self.force_full_frame {
-                    None
+                let native = if !self.scaled && !self.nv12 && self.legacy.previous.is_some() {
+                    lost.merge(sample.dirty_rects()).and_then(|rects| {
+                        rects
+                            .into_iter()
+                            .map(|r| {
+                                bitmap::native_rect(
+                                    r.x, r.y, r.width, r.height, pb_width, pb_height,
+                                )
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    })
                 } else {
-                    lost.merge(sample.dirty_rects())
+                    None
                 };
-
-                let rects: Vec<(u16, u16, u16, u16)> = match dirty {
-                    Some(list) if !list.is_empty() => list
-                        .into_iter()
-                        .filter_map(|r| {
-                            let origin = r.origin();
-                            let size = r.size();
-                            let x = origin.x.max(0.0).round() as u32;
-                            let y = origin.y.max(0.0).round() as u32;
-                            let w = size.width.max(0.0).round() as u32;
-                            let h = size.height.max(0.0).round() as u32;
-                            let x = u16::try_from(x.min(u32::from(pb_width))).ok()?;
-                            let y = u16::try_from(y.min(u32::from(pb_height))).ok()?;
-                            let w =
-                                u16::try_from(w.min(u32::from(pb_width.saturating_sub(x)))).ok()?;
-                            let h = u16::try_from(h.min(u32::from(pb_height.saturating_sub(y))))
-                                .ok()?;
-                            if w == 0 || h == 0 {
-                                None
-                            } else {
-                                Some((x, y, w, h))
-                            }
-                        })
-                        .collect(),
-                    _ => vec![(0, 0, pb_width, pb_height)],
-                };
-
-                // Split oversized rects into strips so each BitmapUpdate stays
-                // within the size mstsc will render (see split_strips). No-op
-                // for already-small rects.
-                for (x, y, w, h) in rects {
-                    for (sx, sy, sw, sh) in split_strips(x, y, w, h) {
-                        if let Some(update) = rect_update(src, stride_bytes, sx, sy, sw, sh) {
-                            self.pending.push_back(update);
-                        }
-                    }
+                if let Err(error) = self.legacy.enqueue(
+                    &pixel_buffer,
+                    self.nv12,
+                    native.as_deref(),
+                    &self.stream,
+                    &mut self.pending,
+                ) {
+                    self.lost_damage = LostDamage::Full;
+                    return Err(error);
                 }
-                self.seeded = true;
             }
         }
     }
@@ -5050,13 +5238,13 @@ mod tests {
     fn capture_scaling_mode_native_or_backing_is_one_to_one() {
         let native = (1512, 982);
         let backing = (3024, 1964); // Retina backing pixels
-                                    // Configured == native points: 1:1, no full frame, no letterbox.
+                                    // Configured == native points: 1:1, no scaling, no letterbox.
         assert_eq!(
             capture_scaling_mode(native, backing, (1512, 982), true, false),
             (false, false)
         );
-        // Configured == backing pixels (--hidpi): also 1:1, no full frame, no
-        // letterbox — the HiDPI exemption that must NOT force full frames.
+        // Configured == backing pixels (--hidpi): also 1:1, no scaling, no
+        // letterbox. Dirty hints are valid on this path.
         assert_eq!(
             capture_scaling_mode(native, backing, (3024, 1964), true, false),
             (false, false)
@@ -5072,12 +5260,12 @@ mod tests {
             capture_scaling_mode(native, backing, (1920, 1080), true, false),
             (true, true)
         );
-        // --stretch opts back into fill: full frames, but no letterbox.
+        // --stretch opts back into fill: scaled, but no letterbox.
         assert_eq!(
             capture_scaling_mode(native, backing, (1920, 1080), true, true),
             (true, false)
         );
-        // Explicit --width/--height (auto_size = false): full frames (SCK scales)
+        // Explicit --width/--height (auto_size = false): SCK scales
         // but the picture fills (stretch), so no letterbox.
         assert_eq!(
             capture_scaling_mode(native, backing, (1920, 1080), false, false),
